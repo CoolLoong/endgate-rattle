@@ -1,0 +1,473 @@
+use crate::joined::{ClientSettings, JoinedInfo, RegistryStatus, Route};
+use crate::leg::CloseMode;
+use crate::link::{Link, close_link, link_earliest_deadline};
+use crate::playerlist::PlayerList;
+use crate::types::{Effect, PackPlanEntry, PluginHookId, ServerTarget};
+use crate::world::WorldState;
+use endgate_auth::{GameProfile, OfferCheck, VerifiedIdentity};
+use endgate_formats::Compression;
+use endgate_protocol::{Bytes, ProtocolVersion, ResourcePackRef};
+
+ghost { from Rattle.endgate_auth.specs.Binding use binding_ok };
+
+pub const MAX_PENDING_BYTES: usize = 64 * 1024;
+pub const MAX_PENDING_ACTION_HOOKS: usize = 8;
+pub const CLOSING_FLUSH_MS: u64 = 500;
+pub const DEFAULT_LOGIN_DEADLINE_MS: u64 = 30_000;
+pub const AWAIT_KEYS_DEADLINE_MS: u64 = 10_000;
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct Handshake {
+    pub offer: OfferCheck,
+    pub deadline_ms: u64,
+    pub reconnect_exempt: bool,
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct Login {
+    pub offer: OfferCheck,
+    pub version: ProtocolVersion,
+    pub compression: Compression,
+    pub deadline_ms: u64,
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct AwaitingPluginPreLogin {
+    pub offer: OfferCheck,
+    pub version: ProtocolVersion,
+    pub compression: Compression,
+    pub connection_request: Vec<u8>,
+    pub hook_id: PluginHookId,
+    pub deadline_ms: u64,
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct ComputingLogin {
+    pub offer: OfferCheck,
+    pub version: ProtocolVersion,
+    pub compression: Compression,
+    pub job_id: u64,
+    pub deadline_ms: u64,
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct AwaitingKeys {
+    pub offer: OfferCheck,
+    pub version: ProtocolVersion,
+    pub compression: Compression,
+    pub identity: VerifiedIdentity,
+    pub deadline_ms: u64,
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct ClientHandshake {
+    pub version: ProtocolVersion,
+    pub compression: Compression,
+    pub offer: OfferCheck,
+    pub profile: GameProfile,
+    pub reconnect_target: Option<String>,
+    pub deadline_ms: u64,
+    ghost bound: { binding_ok offer profile.client_key profile.xuid profile.cpk ≡ true },
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct AwaitingPluginLogin {
+    pub handshake: ClientHandshake,
+    pub default_server: Option<String>,
+    pub route: Route,
+    pub base_packs: Vec<PackPlanEntry>,
+    pub hook_id: PluginHookId,
+    pub deadline_ms: u64,
+}
+
+#[derive(Clone, Drop)]
+pub struct ProxyPackPhase {
+    pub data: OnlineData,
+    pub target: ServerTarget,
+    pub plan: Vec<PackPlanEntry>,
+    pub required: bool,
+    pub chunk_size: u32,
+    pub already_registered: bool,
+    pub deadline_ms: u64,
+    pub hard_deadline_ms: u64,
+    pub info_requested: Vec<bool>,
+    pub chunks_sent: Vec<Vec<u64>>,
+    pub total_chunks_sent: u64,
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub enum PendingActionKind {
+    Command {
+        raw_frame: Vec<u8>,
+        command_line: String,
+    },
+    Chat {
+        raw_frame: Vec<u8>,
+        sender: String,
+    },
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct PendingActionHook {
+    pub hook_id: PluginHookId,
+    pub deadline_ms: u64,
+    pub kind: PendingActionKind,
+}
+
+impl ClientHandshake {
+    pub fn into_online_data(self, route: Route) -> OnlineData {
+        let ClientHandshake {
+            version,
+            compression,
+            offer,
+            profile,
+            reconnect_target: _,
+            deadline_ms: _,
+        } = self;
+        OnlineData {
+            version,
+            compression,
+            offer,
+            profile,
+            settings: ClientSettings::new(),
+            world: WorldState::new(),
+            player_list: PlayerList::new(),
+            joined: None,
+            packs: None,
+            proxy_packs_active: false,
+            proxy_packs_required: false,
+            packs_declined: false,
+            applied_packs: Vec::new(),
+            awaiting_first_stack: false,
+            registries: Vec::new(),
+            store_entry_raw: None,
+            proxy_respawn: false,
+            failed_commands: 0,
+            route,
+            pending_bytes: Vec::new(),
+            pending_len: 0,
+            custom_permissions: Vec::new(),
+            pending_hooks: Vec::new(),
+            hud_restore_at_ms: None,
+        }
+    }
+
+    pub fn into_online(self, route: Route, link: Link) -> Online {
+        Online {
+            data: self.into_online_data(route),
+            link,
+        }
+    }
+}
+
+impl ProxyPackPhase {
+    pub fn new(
+        data: OnlineData,
+        target: ServerTarget,
+        plan: Vec<PackPlanEntry>,
+        required: bool,
+        chunk_size: u32,
+        already_registered: bool,
+        read_timeout_ms: u64,
+        now_ms: u64,
+    ) -> ProxyPackPhase {
+        let mut total_bytes: u64 = 0;
+        let mut chunks_sent: Vec<Vec<u64>> = Vec::with_capacity(plan.len());
+        for p in plan.as_slice() {
+            if p.sha256.is_some() {
+                total_bytes = total_bytes.saturating_add(p.size);
+            }
+            chunks_sent.push(Vec::new());
+        }
+        let mut info_requested: Vec<bool> = Vec::with_capacity(plan.len());
+        info_requested.extend_with_copies(false, plan.len());
+        let rt_floor = read_timeout_ms.saturating_mul(4);
+        let floor_ms = if rt_floor > 120_000 { rt_floor } else { 120_000 };
+        let transfer_ms = (total_bytes / 16_384).saturating_mul(1_000);
+        let raw_budget = floor_ms.saturating_add(transfer_ms);
+        let budget_ms = if raw_budget > 1_800_000 {
+            1_800_000
+        } else {
+            raw_budget
+        };
+        let hard_deadline_ms = now_ms.saturating_add(budget_ms);
+        let idle_dl = crate::login::login_deadline(now_ms, read_timeout_ms);
+        let deadline_ms = if idle_dl < hard_deadline_ms {
+            idle_dl
+        } else {
+            hard_deadline_ms
+        };
+        ProxyPackPhase {
+            data,
+            target,
+            plan,
+            required,
+            chunk_size,
+            already_registered,
+            deadline_ms,
+            hard_deadline_ms,
+            info_requested,
+            chunks_sent,
+            total_chunks_sent: 0,
+        }
+    }
+
+    pub fn into_online(
+        self,
+        link: Link,
+        applied_packs: Vec<PackPlanEntry>,
+        declined: bool,
+    ) -> Online {
+        let ProxyPackPhase {
+            mut data,
+            target: _,
+            plan: _,
+            required,
+            chunk_size: _,
+            already_registered: _,
+            deadline_ms: _,
+            hard_deadline_ms: _,
+            info_requested: _,
+            chunks_sent: _,
+            total_chunks_sent: _,
+        } = self;
+        data.proxy_packs_active = true;
+        data.proxy_packs_required = required;
+        data.packs_declined = declined;
+        data.applied_packs = applied_packs;
+        data.awaiting_first_stack = true;
+        Online { data, link }
+    }
+}
+
+pub fn pack_plans_equal(a: &[PackPlanEntry], b: &[PackPlanEntry]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    'ppe_l: while i < a.len() {
+        if a[i].uuid != b[i].uuid
+            || a[i].version.as_str() != b[i].version.as_str()
+            || a[i].subpack.as_str() != b[i].subpack.as_str()
+        {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[derive(Clone, Drop)]
+pub struct OnlineData {
+    pub version: ProtocolVersion,
+    pub compression: Compression,
+    pub offer: OfferCheck,
+    pub profile: GameProfile,
+    pub settings: ClientSettings,
+    pub world: WorldState,
+    pub player_list: PlayerList,
+    pub joined: Option<JoinedInfo>,
+    pub packs: Option<Vec<ResourcePackRef>>,
+    pub proxy_packs_active: bool,
+    pub proxy_packs_required: bool,
+    pub packs_declined: bool,
+    pub applied_packs: Vec<PackPlanEntry>,
+    pub awaiting_first_stack: bool,
+    pub registries: Vec<(u32, Bytes)>,
+    pub store_entry_raw: Option<Bytes>,
+    pub proxy_respawn: bool,
+    pub failed_commands: i32,
+    pub route: Route,
+    pub pending_bytes: Vec<Vec<u8>>,
+    pub pending_len: usize,
+    pub custom_permissions: Vec<(String, i8)>,
+    pub pending_hooks: Vec<PendingActionHook>,
+    pub hud_restore_at_ms: Option<u64>,
+    ghost bound: { binding_ok offer profile.client_key profile.xuid profile.cpk ≡ true },
+    ghost pending_cap: { (pending_len ≤ 65536) × (pending_len ≡ specs.sum_lengths pending_bytes) },
+}
+
+pub struct Online {
+    pub data: OnlineData,
+    pub link: Link,
+}
+
+impl OnlineData {
+    pub fn check_registry(&mut self, id: u32, body: &Bytes) -> RegistryStatus {
+        let mut i: usize = 0;
+        'ck_reg: while i < self.registries.len() {
+            if self.registries[i].0 == id {
+                if self.registries[i].1 == *body {
+                    return RegistryStatus::Same;
+                } else {
+                    return RegistryStatus::Different;
+                }
+            }
+            i += 1;
+        }
+        if self.registries.len() < 16 {
+            self.registries.push((id, body.clone()));
+        }
+        RegistryStatus::First
+    }
+
+    pub fn check_resource_packs(&mut self, incoming: &[ResourcePackRef]) -> bool {
+        match self.packs {
+            None => {
+                let mut saved = Vec::with_capacity(incoming.len());
+                let mut i: usize = 0;
+                'rp_sv: while i < incoming.len() {
+                    saved.push(incoming[i].clone());
+                    i += 1;
+                }
+                self.packs = Some(saved);
+                true
+            }
+            Some(ref saved) => {
+                if saved.len() != incoming.len() {
+                    return false;
+                }
+                let mut i: usize = 0;
+                'rp_eq: while i < saved.len() {
+                    if saved[i] != incoming[i] {
+                        return false;
+                    }
+                    i += 1;
+                }
+                true
+            }
+        }
+    }
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct Closing {
+    pub deadline_ms: u64,
+    pub was_online: Option<(GameProfile, Option<String>)>,
+}
+
+pub enum Player {
+    Handshake(Handshake),
+    Login(Login),
+    AwaitingPluginPreLogin(AwaitingPluginPreLogin),
+    ComputingLogin(ComputingLogin),
+    AwaitingKeys(AwaitingKeys),
+    ClientHandshake(ClientHandshake),
+    AwaitingPluginLogin(AwaitingPluginLogin),
+    ResourcePacks(ProxyPackPhase),
+    Online(Online),
+    Closing(Closing),
+}
+
+pub fn close_player_links(
+    player: Player,
+    mode: CloseMode,
+    fx: &mut Vec<Effect>,
+) -> Option<(GameProfile, Option<String>)> {
+    match player {
+        Player::Handshake(_hs) => None,
+        Player::Login(_lg) => None,
+        Player::AwaitingPluginPreLogin(_ap) => None,
+        Player::ComputingLogin(_cl) => None,
+        Player::AwaitingKeys(_ak) => None,
+        Player::ClientHandshake(_ch) => None,
+        Player::AwaitingPluginLogin(_al) => None,
+        Player::ResourcePacks(rp) => {
+            if rp.already_registered {
+                Some((rp.data.profile, None))
+            } else {
+                None
+            }
+        }
+        Player::Online(on) => {
+            let Online { data, link } = on;
+            let cur = match link {
+                Link::Linked { ref cur }
+                | Link::Switching { ref cur, .. }
+                | Link::Dark { ref cur, .. }
+                | Link::AwaitingSpawn { ref cur, .. } => Some(String::from(cur.leg.server())),
+                Link::AwaitingPluginRoute { cur: Some(ref a), .. } => {
+                    Some(String::from(a.leg.server()))
+                }
+                Link::Connecting { .. }
+                | Link::Orphaned { .. }
+                | Link::AwaitingPluginRoute { cur: None, .. } => None,
+            };
+            close_link(link, mode, fx);
+            Some((data.profile, cur))
+        }
+        Player::Closing(cl) => cl.was_online,
+    }
+}
+
+pub const fn min_opt_u64(a: Option<u64>, b: Option<u64>) -> Option<u64>
+    ensures { result ≡ specs.min_opt a b }
+{
+    match (a, b) {
+        (Some(x), Some(y)) => {
+            if x < y {
+                Some(x)
+            } else {
+                Some(y)
+            }
+        }
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
+    }
+}
+
+pub fn pending_hooks_earliest_deadline(hooks: &[PendingActionHook]) -> Option<u64>
+    ensures { result ≡ specs.pending_hooks_deadline hooks.now }
+{
+    let mut acc: Option<u64> = None;
+    let mut i: usize = 0;
+    'ph_dl: while i < hooks.len() {
+        acc = min_opt_u64(acc, Some(hooks[i].deadline_ms));
+        i += 1;
+    }
+    acc
+}
+
+pub fn player_earliest_deadline(
+    player: &Player,
+    last_read_ms: u64,
+    read_timeout_ms: u64,
+) -> Option<u64>
+    ensures { result ≡ specs.player_deadline player.now last_read_ms read_timeout_ms }
+{
+    let own = match player {
+        Player::Handshake(hs) => Some(hs.deadline_ms),
+        Player::Login(lg) => Some(lg.deadline_ms),
+        Player::AwaitingPluginPreLogin(ap) => Some(ap.deadline_ms),
+        Player::ComputingLogin(cl) => Some(cl.deadline_ms),
+        Player::AwaitingKeys(ak) => Some(ak.deadline_ms),
+        Player::ClientHandshake(ch) => Some(ch.deadline_ms),
+        Player::AwaitingPluginLogin(al) => Some(al.deadline_ms),
+        Player::ResourcePacks(rp) => Some(rp.deadline_ms),
+        Player::Online(on) => min_opt_u64(
+            min_opt_u64(
+                link_earliest_deadline(&on.link),
+                pending_hooks_earliest_deadline(on.data.pending_hooks.as_slice()),
+            ),
+            on.data.hud_restore_at_ms,
+        ),
+        Player::Closing(cl) => {
+            if cl.deadline_ms == u64::MAX {
+                None
+            } else {
+                Some(cl.deadline_ms)
+            }
+        }
+    };
+    let is_closing = match player {
+        Player::Closing(_) => true,
+        _ => false,
+    };
+    let read_dl = if !is_closing && read_timeout_ms > 0 {
+        Some(last_read_ms.saturating_add(read_timeout_ms))
+    } else {
+        None
+    };
+    min_opt_u64(own, read_dl)
+}

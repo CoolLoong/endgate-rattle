@@ -1,0 +1,27 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.wire_tests.crate.given use
+    test_bitset_roundtrip_and_overflow-given, test_raw_dynamic_value-given,
+    test_raw_nbt_roundtrip_and_depth-given
+from RattleGenerated.Prelude use ◌-◌, ◌≤◌
+
+abbrev pub test_bitset_roundtrip_and_overflow {𝓁} : test_bitset_roundtrip_and_overflow-given {𝓁, _}
+test_bitset_roundtrip_and_overflow = record {
+  loop-i = λ now. now.i ≤ 40;
+  loop-i-measure = λ now. 40 - now.i;
+  loop-j = λ now. now.j ≤ 40;
+  loop-j-measure = λ now. 40 - now.j;
+}
+
+abbrev pub test_raw_nbt_roundtrip_and_depth {𝓁} : test_raw_nbt_roundtrip_and_depth-given {𝓁, _}
+test_raw_nbt_roundtrip_and_depth = record {
+  loop-i = λ now. now.i ≤ 600;
+  loop-i-measure = λ now. 600 - now.i;
+}
+
+abbrev pub test_raw_dynamic_value {𝓁} : test_raw_dynamic_value-given {𝓁, _}
+test_raw_dynamic_value = record {
+  loop-i = λ now. now.i ≤ 600;
+  loop-i-measure = λ now. 600 - now.i;
+}

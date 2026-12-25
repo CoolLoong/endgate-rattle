@@ -1,0 +1,357 @@
+#![targets("x86_64-linux")]
+#![total]
+
+pub mod actor_data;
+pub mod bitset;
+pub mod bytes;
+pub mod idmap;
+pub mod nbt;
+pub mod patch;
+pub mod reader;
+pub mod scan;
+pub mod writer;
+
+pub use actor_data::is_actor_id_data_key;
+pub use bitset::Bitset;
+pub use bytes::{BStr, Bytes};
+pub use idmap::{ActorRuntimeID, ActorUniqueID, EntityMap};
+pub use nbt::{
+    RawDynamicValue, RawNbt, RawNbtData, skip_raw_dynamic, skip_raw_nbt, skip_raw_nbt_data,
+};
+pub use patch::{Edit, Patch, splice, splice_into, write_edit};
+pub use reader::Reader;
+pub use scan::{
+    ScRuntimeUvar64, ScUniqueI64Le, ScUniqueU64Le, ScUniqueUvar64, ScUniqueVar64, Scan, Sk1, Sk2,
+    Sk4, Sk8, Sk16, SkBool, SkBytes, SkDynamic, SkNbt, SkNbtData, SkUvar32, SkUvar64, Skip,
+    lit_bool, lit_i8, lit_str, lit_u8, lit_uvar32, lit_var32, scan_map, scan_n, scan_opt,
+    skip_bitset, skip_map, skip_n, skip_opt,
+};
+pub use writer::Writer;
+
+ghost { from native.List use get_elem? as item_at };
+ghost { from Rattle.core.specs.Numbers.Bits use little_endian, of_little_endian };
+ghost { from Rattle.endgate_wire.types use Error };
+
+pub const MAX_EMPTY_ELEMENTS: usize = 1024;
+pub const MAX_NBT_DEPTH: u32 = 512;
+pub const BITSET_CAPACITY: usize = 256;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ErrorKind {
+    UnexpectedEnd,
+    VarIntTooBig,
+    TooMany,
+    OutOfRange,
+    BadLiteral,
+    BadVariant,
+    BadEnumName,
+    BadNbt,
+    BadDynamicValue,
+    BitsetOverflow,
+    TrailingBytes,
+    NotInVersion,
+}
+
+impl ErrorKind {
+    pub fn description(self) -> &'static str {
+        match self {
+            ErrorKind::UnexpectedEnd => "the packet ends too early",
+            ErrorKind::VarIntTooBig => "VarInt too big",
+            ErrorKind::TooMany => "a count claims more elements than the packet holds",
+            ErrorKind::OutOfRange => "a value does not fit its type",
+            ErrorKind::BadLiteral => "a constant has the wrong value",
+            ErrorKind::BadVariant => "a variant index is out of range",
+            ErrorKind::BadEnumName => "an enum name is unknown",
+            ErrorKind::BadNbt => "the NBT is malformed",
+            ErrorKind::BadDynamicValue => "the dynamic value is malformed",
+            ErrorKind::BitsetOverflow => "a bitset sets a bit past its size",
+            ErrorKind::TrailingBytes => "bytes are left over after the packet",
+            ErrorKind::NotInVersion => "the packet does not exist in this version",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Error {
+    kind: ErrorKind,
+    position: usize,
+}
+
+impl Error {
+    pub const fn new(kind: ErrorKind, position: usize) -> Error
+        ensures { result ≡ record { kind = kind; position = position } }
+    {
+        Error { kind, position }
+    }
+
+    pub const fn not_in_version() -> Error {
+        Error::new(ErrorKind::NotInVersion, 0)
+    }
+
+    pub const fn kind(self) -> ErrorKind
+        ensures { result ≡ self.kind }
+    {
+        self.kind
+    }
+
+    pub const fn position(self) -> usize
+        ensures { result ≡ self.position }
+    {
+        self.position
+    }
+}
+
+pub type Result<T> = core::result::Result<T, Error>;
+
+pub trait Wire: Drop {
+    fn write(&self, w: &mut Writer);
+
+    fn read(r: &mut Reader<'_>) -> Result<Self>
+        ensures {
+            (r.new.buf ≡ r.old.buf)
+            × (r.old.pos ≤ r.new.pos)
+            × (r.new.pos ≤ length r.old.buf.now)
+        };
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Uuid {
+    pub most_significant_bits: u64,
+    pub least_significant_bits: u64,
+}
+
+impl Uuid {
+    pub fn encode_to(&self, w: &mut Writer)
+        ensures {
+            w.new ≡ w.old
+                ++ little_endian 8 self.now.most_significant_bits
+                ++ little_endian 8 self.now.least_significant_bits
+        }
+    {
+        w.u64(self.most_significant_bits);
+        w.u64(self.least_significant_bits);
+    }
+
+    pub fn decode_from(r: &mut Reader<'_>) -> Result<Uuid>
+        ensures {
+            (r.new.buf ≡ r.old.buf)
+            × (r.old.pos ≤ r.new.pos)
+            × (r.new.pos ≤ length r.old.buf.now)
+            × ((u : _) → result ≡ Ok u →
+                (r.new.pos ≡ r.old.pos + 16)
+                × (u.most_significant_bits ≡ of_little_endian (take 8 (drop r.old.pos r.old.buf.now)))
+                × (u.least_significant_bits ≡ of_little_endian (take 8 (drop (r.old.pos + 8) r.old.buf.now))))
+        }
+    {
+        let most_significant_bits = r.u64()?;
+        let least_significant_bits = r.u64()?;
+        Ok(Uuid {
+            most_significant_bits,
+            least_significant_bits,
+        })
+    }
+}
+
+impl Wire for Uuid {
+    fn write(&self, w: &mut Writer) {
+        self.encode_to(w);
+    }
+
+    fn read(r: &mut Reader<'_>) -> Result<Uuid> {
+        Uuid::decode_from(r)
+    }
+}
+
+pub fn slice_range(len: usize, pos: usize, take: usize) -> Option<usize>
+    requires { pos ≤ len }
+    ensures hit { (end : ℕ) → result ≡ Some end → (pos ≤ end) × (end ≤ len) × (end ≡ pos + take) }
+    ensures miss { result ≡ None → len < pos + take }
+{
+    if take <= len - pos {
+        Some(pos + take)
+    } else {
+        None
+    }
+}
+
+pub fn read_u8_at(buf: &[u8], pos: usize) -> Option<(u8, usize)>
+    requires { pos ≤ length buf.now }
+    ensures hit {
+        (v next : ℕ) → result ≡ Some (v, next) →
+        (pos < length buf.now) × (next ≡ pos + 1) × (item_at buf.now pos ≡ Some v)
+    }
+    ensures miss { result ≡ None → length buf.now ≤ pos }
+{
+    if pos < buf.len() {
+        Some((buf[pos], pos + 1))
+    } else {
+        None
+    }
+}
+
+fn read_uvarint32_step(buf: &[u8], at: usize, step: u32) -> Result<(u32, usize)>
+    requires { (at ≤ length buf.now) × (step < 5) }
+    ensures hit {
+        (v next : ℕ) → result ≡ Ok (v, next) →
+        (at < next)
+        × (next ≤ length buf.now)
+        × (next ≤ at + (5 - step))
+        × (v < 2 ^ (32 - 7 * step))
+        × (specs.decode_uvarint (5 - step) (2 ^ (32 - 7 * step)) (drop at buf.now) ≡ Some (v, next - at))
+    }
+    ensures miss {
+        (e : Error) → result ≡ Err e →
+        specs.decode_uvarint (5 - step) (2 ^ (32 - 7 * step)) (drop at buf.now) ≡ None
+    }
+{
+    if at >= buf.len() {
+        return Err(Error::new(ErrorKind::UnexpectedEnd, at));
+    }
+    let byte = buf[at];
+    if byte < 128 {
+        let val = if step == 4 { (byte % 16) as u32 } else { byte as u32 };
+        return Ok((val, at + 1));
+    }
+    if step == 4 {
+        return Err(Error::new(ErrorKind::VarIntTooBig, at + 1));
+    }
+    let low = (byte % 128) as u32;
+    let (hi, end) = read_uvarint32_step(buf, at + 1, step + 1)?;
+    Ok((low + hi * 128, end))
+}
+
+pub fn read_uvarint32_at(buf: &[u8], pos: usize) -> Result<(u32, usize)>
+    requires { pos ≤ length buf.now }
+    ensures hit {
+        (v next : ℕ) → result ≡ Ok (v, next) →
+        (pos < next)
+        × (next ≤ length buf.now)
+        × (next ≤ pos + 5)
+        × (specs.decode_uvarint32 (drop pos buf.now) ≡ Some (v, next - pos))
+    }
+    ensures miss {
+        (e : Error) → result ≡ Err e →
+        specs.decode_uvarint32 (drop pos buf.now) ≡ None
+    }
+{
+    read_uvarint32_step(buf, pos, 0)
+}
+
+fn read_uvarint64_step(buf: &[u8], at: usize, step: u32) -> Result<(u64, usize)>
+    requires { (at ≤ length buf.now) × (step < 10) }
+    ensures hit {
+        (v next : ℕ) → result ≡ Ok (v, next) →
+        (at < next)
+        × (next ≤ length buf.now)
+        × (next ≤ at + (10 - step))
+        × (v < 2 ^ (64 - 7 * step))
+        × (specs.decode_uvarint (10 - step) (2 ^ (64 - 7 * step)) (drop at buf.now) ≡ Some (v, next - at))
+    }
+    ensures miss {
+        (e : Error) → result ≡ Err e →
+        specs.decode_uvarint (10 - step) (2 ^ (64 - 7 * step)) (drop at buf.now) ≡ None
+    }
+{
+    if at >= buf.len() {
+        return Err(Error::new(ErrorKind::UnexpectedEnd, at));
+    }
+    let byte = buf[at];
+    if byte < 128 {
+        let val = if step == 9 { (byte % 2) as u64 } else { byte as u64 };
+        return Ok((val, at + 1));
+    }
+    if step == 9 {
+        return Err(Error::new(ErrorKind::VarIntTooBig, at + 1));
+    }
+    let low = (byte % 128) as u64;
+    let (hi, end) = read_uvarint64_step(buf, at + 1, step + 1)?;
+    Ok((low + hi * 128, end))
+}
+
+pub fn read_uvarint64_at(buf: &[u8], pos: usize) -> Result<(u64, usize)>
+    requires { pos ≤ length buf.now }
+    ensures hit {
+        (v next : ℕ) → result ≡ Ok (v, next) →
+        (pos < next)
+        × (next ≤ length buf.now)
+        × (next ≤ pos + 10)
+        × (specs.decode_uvarint64 (drop pos buf.now) ≡ Some (v, next - pos))
+    }
+    ensures miss {
+        (e : Error) → result ≡ Err e →
+        specs.decode_uvarint64 (drop pos buf.now) ≡ None
+    }
+{
+    read_uvarint64_step(buf, pos, 0)
+}
+
+pub fn count_bound(remaining: usize, claimed: u64, min_size: usize) -> Option<usize>
+    ensures hit {
+        (n : ℕ) → result ≡ Some n →
+        (n ≡ claimed)
+        × (min_size ≡ 0 → n ≤ 1024)
+        × (0 < min_size → n ≤ remaining / min_size)
+    }
+    ensures miss {
+        result ≡ None →
+        ((min_size ≡ 0) × (1024 < claimed))
+        ⊎ ((0 < min_size) × (remaining / min_size < claimed))
+    }
+{
+    if min_size == 0 {
+        if claimed <= MAX_EMPTY_ELEMENTS as u64 {
+            Some(claimed as usize)
+        } else {
+            None
+        }
+    } else {
+        let limit = remaining / min_size;
+        if claimed <= limit as u64 {
+            Some(claimed as usize)
+        } else {
+            None
+        }
+    }
+}
+
+pub fn zigzag_encode32(value: i32) -> u32
+    ensures { (result ≡ specs.zigzag value) × (specs.unzigzag result ≡ value) }
+{
+    if value >= 0 {
+        (value as u32) * 2
+    } else {
+        ((-1 - value) as u32) * 2 + 1
+    }
+}
+
+pub fn zigzag_decode32(raw: u32) -> i32
+    ensures { (result ≡ specs.unzigzag raw) × (specs.zigzag result ≡ raw) }
+{
+    let half = (raw / 2) as i32;
+    if raw % 2 == 0 {
+        half
+    } else {
+        -1 - half
+    }
+}
+
+pub fn zigzag_encode64(value: i64) -> u64
+    ensures { (result ≡ specs.zigzag value) × (specs.unzigzag result ≡ value) }
+{
+    if value >= 0 {
+        (value as u64) * 2
+    } else {
+        ((-1 - value) as u64) * 2 + 1
+    }
+}
+
+pub fn zigzag_decode64(raw: u64) -> i64
+    ensures { (result ≡ specs.unzigzag raw) × (specs.zigzag result ≡ raw) }
+{
+    let half = (raw / 2) as i64;
+    if raw % 2 == 0 {
+        half
+    } else {
+        -1 - half
+    }
+}

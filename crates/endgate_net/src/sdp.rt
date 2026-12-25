@@ -1,0 +1,567 @@
+use crate::cert::parse_sha256_fingerprint;
+use crate::identity::{FINGERPRINT_PREFIX, IDENTITY_PREFIX};
+use core::str;
+use endgate_formats::push_u64_dec;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+ghost { from native.List use get_elem? };
+
+const HOST_PRIORITY: u32 = 2113937151;
+const ICE_ALPHABET: [u8; 64] = *b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SdpSetup {
+    Actpass,
+    Active,
+    Passive,
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct ParsedSdp {
+    pub ice_ufrag: String,
+    pub ice_pwd: String,
+    pub fingerprint: [u8; 32],
+    pub setup: SdpSetup,
+    pub max_message_size: Option<usize>,
+    pub candidates: Vec<SocketAddr>,
+    pub has_identity: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SdpError {
+    MissingUfrag,
+    MissingPwd,
+    MissingFingerprint,
+    InvalidFingerprint,
+    InvalidMaxMessageSize,
+    InvalidCandidate,
+}
+
+pub fn ice_credentials_from_seed(seed: &[u8; 28]) -> (String, String) {
+    let mut ub = [0u8; 4];
+    let mut i: usize = 0;
+    'uf: while i < 4 {
+        ub[i] = ICE_ALPHABET[(seed[i] & 63) as usize];
+        i += 1;
+    }
+    let mut pb = [0u8; 24];
+    let mut j: usize = 0;
+    'pw: while j < 24 {
+        pb[j] = ICE_ALPHABET[(seed[4 + j] & 63) as usize];
+        j += 1;
+    }
+    let ufrag = match str::from_utf8(&ub) {
+        Ok(s) => String::from(s),
+        Err(_) => String::from("AAAA"),
+    };
+    let pwd = match str::from_utf8(&pb) {
+        Ok(s) => String::from(s),
+        Err(_) => String::from("AAAAAAAAAAAAAAAAAAAAAAAA"),
+    };
+    (ufrag, pwd)
+}
+
+fn push_hex_u16(out: &mut String, v: u16) {
+    if v == 0 {
+        out.push_str("0");
+        return;
+    }
+    let mut nibs = [0u8; 4];
+    let mut n: usize = 0;
+    let mut cur = v;
+    'hx_e: while cur > 0 && n < 4 {
+        let d = (cur & 0xf) as u8;
+        nibs[n] = if d < 10 { b'0' + d } else { b'a' + (d - 10) };
+        cur = cur >> 4;
+        n += 1;
+    }
+    let mut i = n;
+    'hx_r: while i > 0 {
+        i -= 1;
+        let b = [nibs[i]];
+        if let Ok(s) = str::from_utf8(&b) {
+            out.push_str(s);
+        }
+    }
+}
+
+pub fn push_ip_str(out: &mut String, ip: IpAddr) {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            push_u64_dec(out, o[0] as u64);
+            out.push_str(".");
+            push_u64_dec(out, o[1] as u64);
+            out.push_str(".");
+            push_u64_dec(out, o[2] as u64);
+            out.push_str(".");
+            push_u64_dec(out, o[3] as u64);
+        }
+        IpAddr::V6(v6) => {
+            let segs = v6.segments();
+            let mut i: usize = 0;
+            'v6_s: while i < 8 {
+                if i > 0 {
+                    out.push_str(":");
+                }
+                push_hex_u16(out, segs[i]);
+                i += 1;
+            }
+        }
+    }
+}
+
+pub fn candidate_line(addr: SocketAddr, foundation: u32, ufrag: Option<&str>) -> String {
+    let mut s = String::from("candidate:");
+    push_u64_dec(&mut s, foundation as u64);
+    s.push_str(" 1 udp ");
+    push_u64_dec(&mut s, HOST_PRIORITY as u64);
+    s.push_str(" ");
+    push_ip_str(&mut s, addr.ip());
+    s.push_str(" ");
+    push_u64_dec(&mut s, addr.port() as u64);
+    s.push_str(" typ host generation 0");
+    if let Some(uf) = ufrag {
+        s.push_str(" ufrag ");
+        s.push_str(uf);
+    }
+    s.push_str(" network-id 1 network-cost 10");
+    s
+}
+
+pub fn build_vanilla_sdp_candidates(
+    session_id: u64,
+    ufrag: &str,
+    pwd: &str,
+    fingerprint_line: &str,
+    setup: SdpSetup,
+    candidates: &[SocketAddr],
+    foundation: u32,
+) -> String {
+    let media = if candidates.is_empty() {
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)), 9)
+    } else {
+        candidates[0]
+    };
+    let family = match media.ip() {
+        IpAddr::V4(_) => "IP4",
+        IpAddr::V6(_) => "IP6",
+    };
+    let setup_str = match setup {
+        SdpSetup::Actpass => "actpass",
+        SdpSetup::Active => "active",
+        SdpSetup::Passive => "passive",
+    };
+    let mut s = String::with_capacity(512);
+    s.push_str("v=0\r\no=- ");
+    push_u64_dec(&mut s, session_id >> 1);
+    s.push_str(" 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=group:BUNDLE 0\r\na=extmap-allow-mixed\r\na=msid-semantic: WMS\r\nm=application ");
+    push_u64_dec(&mut s, media.port() as u64);
+    s.push_str(" UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN ");
+    s.push_str(family);
+    s.push_str(" ");
+    push_ip_str(&mut s, media.ip());
+    s.push_str("\r\n");
+    let mut cur_found = foundation;
+    let mut i: usize = 0;
+    'cand_e: while i < candidates.len() {
+        s.push_str("a=");
+        s.push_str(candidate_line(candidates[i], cur_found, None).as_str());
+        s.push_str("\r\n");
+        cur_found = cur_found.wrapping_add(1);
+        i += 1;
+    }
+    s.push_str("a=ice-ufrag:");
+    s.push_str(ufrag);
+    s.push_str("\r\na=ice-pwd:");
+    s.push_str(pwd);
+    s.push_str("\r\na=ice-options:trickle\r\na=fingerprint:");
+    s.push_str(fingerprint_line);
+    s.push_str("\r\na=setup:");
+    s.push_str(setup_str);
+    s.push_str("\r\na=mid:0\r\na=sctp-port:5000\r\na=max-message-size:262144\r\n");
+    s
+}
+
+pub fn build_vanilla_sdp(
+    session_id: u64,
+    ufrag: &str,
+    pwd: &str,
+    fingerprint_line: &str,
+    setup: SdpSetup,
+    embedded: Option<SocketAddr>,
+    foundation: u32,
+) -> String {
+    match embedded {
+        Some(host) => {
+            let one = [host];
+            build_vanilla_sdp_candidates(
+                session_id,
+                ufrag,
+                pwd,
+                fingerprint_line,
+                setup,
+                &one,
+                foundation,
+            )
+        }
+        None => build_vanilla_sdp_candidates(
+            session_id,
+            ufrag,
+            pwd,
+            fingerprint_line,
+            setup,
+            &[],
+            foundation,
+        ),
+    }
+}
+
+fn find_byte(b: &[u8], needle: u8) -> Option<usize>
+    ensures {
+        elim result [
+          | Some idx ↦ (idx < length b.now) × (get_elem? b.now idx ≡ Some needle)
+          | None ↦ ⊤
+        ]
+    }
+{
+    let mut i: usize = 0;
+    'fb_s: while i < b.len() {
+        if b[i] == needle {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn strip_prefix_str<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let sb = s.as_bytes();
+    let pb = prefix.as_bytes();
+    if sb.len() < pb.len() {
+        return None;
+    }
+    let mut i: usize = 0;
+    'sp_s: while i < pb.len() {
+        if sb[i] != pb[i] {
+            return None;
+        }
+        i += 1;
+    }
+    if !s.is_char_boundary(pb.len()) {
+        return None;
+    }
+    let (_, rest) = s.split_at(pb.len());
+    Some(rest)
+}
+
+fn trim_ws_str<'a>(s: &'a str) -> &'a str {
+    let _ = s.is_char_boundary(0);
+    let b = s.as_bytes();
+    let mut lo: usize = 0;
+    'st_l: while lo < b.len() && (b[lo] == 32 || b[lo] == 9 || b[lo] == 13 || b[lo] == 10) {
+        lo += 1;
+    }
+    let mut hi: usize = b.len();
+    'st_r: while hi > lo && (b[hi - 1] == 32 || b[hi - 1] == 9 || b[hi - 1] == 13 || b[hi - 1] == 10) {
+        hi -= 1;
+    }
+    let (p, _) = s.split_at(hi);
+    let (_, out) = p.split_at(lo);
+    out
+}
+
+fn parse_usize_dec(b: &[u8]) -> Option<usize> {
+    if b.is_empty() || b.len() > 12 {
+        return None;
+    }
+    let mut acc: usize = 0;
+    let mut i: usize = 0;
+    'sd_us: while i < b.len() {
+        let c = b[i];
+        if c < 48 || c > 57 {
+            return None;
+        }
+        let d = (c - 48) as usize;
+        if acc > 100_000_000 {
+            return None;
+        }
+        acc = acc * 10 + d;
+        i += 1;
+    }
+    Some(acc)
+}
+
+fn parse_u16_dec(b: &[u8]) -> Option<u16> {
+    if b.is_empty() || b.len() > 5 {
+        return None;
+    }
+    let mut acc: u32 = 0;
+    let mut i: usize = 0;
+    'sd_u16: while i < b.len() {
+        let c = b[i];
+        if c < 48 || c > 57 {
+            return None;
+        }
+        acc = acc * 10 + ((c - 48) as u32);
+        if acc > 65535 {
+            return None;
+        }
+        i += 1;
+    }
+    Some(acc as u16)
+}
+
+pub fn parse_ipv4(s: &[u8]) -> Option<Ipv4Addr> {
+    let mut octs = [0u8; 4];
+    let mut idx: usize = 0;
+    let mut pos: usize = 0;
+    'v4_p: while idx < 4 {
+        if pos >= s.len() {
+            return None;
+        }
+        let rem = &s[pos..s.len()];
+        let seg_len = match find_byte(rem, 46) {
+            Some(d) => {
+                if idx == 3 {
+                    return None;
+                }
+                d
+            }
+            None => {
+                if idx != 3 {
+                    return None;
+                }
+                rem.len()
+            }
+        };
+        let v = parse_u16_dec(&rem[0..seg_len])?;
+        if v > 255 {
+            return None;
+        }
+        octs[idx] = v as u8;
+        pos = if idx < 3 { pos + seg_len + 1 } else { s.len() };
+        idx += 1;
+    }
+    Some(Ipv4Addr::new(octs[0], octs[1], octs[2], octs[3]))
+}
+
+fn parse_hex_u16(b: &[u8]) -> Option<u16> {
+    if b.is_empty() || b.len() > 4 {
+        return None;
+    }
+    let mut acc: u32 = 0;
+    let mut i: usize = 0;
+    'hx16: while i < b.len() {
+        let c = b[i];
+        let d: u32 = if c >= 48 && c <= 57 {
+            (c - 48) as u32
+        } else if c >= 97 && c <= 102 {
+            (c - 87) as u32
+        } else if c >= 65 && c <= 70 {
+            (c - 55) as u32
+        } else {
+            return None;
+        };
+        if acc > 0x0fff {
+            return None;
+        }
+        acc = acc * 16 + d;
+        i += 1;
+    }
+    Some(acc as u16)
+}
+
+pub fn parse_ipv6(s: &[u8]) -> Option<Ipv6Addr> {
+    if s.len() < 2 || s.len() > 45 {
+        return None;
+    }
+    let mut segs = [0u16; 8];
+    let mut left_n: usize = 0;
+    let mut right: [u16; 8] = [0u16; 8];
+    let mut right_n: usize = 0;
+    let mut seen_double = false;
+    let mut pos: usize = 0;
+    if s[0] == 58 {
+        if s[1] != 58 {
+            return None;
+        }
+        seen_double = true;
+        pos = 2;
+    }
+    'v6_p: while pos < s.len() {
+        let start = pos;
+        'v6_g: while pos < s.len() && s[pos] != 58 {
+            pos += 1;
+        }
+        let val = parse_hex_u16(&s[start..pos])?;
+        if !seen_double {
+            if left_n >= 8 {
+                return None;
+            }
+            segs[left_n] = val;
+            left_n += 1;
+        } else {
+            if right_n >= 8 {
+                return None;
+            }
+            right[right_n] = val;
+            right_n += 1;
+        }
+        if pos < s.len() {
+            pos += 1;
+            if pos < s.len() && s[pos] == 58 {
+                if seen_double {
+                    return None;
+                }
+                seen_double = true;
+                pos += 1;
+            } else if pos == s.len() {
+                return None;
+            }
+        }
+    }
+    if !seen_double {
+        if left_n != 8 {
+            return None;
+        }
+        return Some(Ipv6Addr::new(
+            segs[0], segs[1], segs[2], segs[3], segs[4], segs[5], segs[6], segs[7],
+        ));
+    }
+    if left_n + right_n >= 8 {
+        return None;
+    }
+    let shift = 8 - right_n;
+    let mut k: usize = 0;
+    'v6_m: while k < right_n {
+        segs[shift + k] = right[k];
+        k += 1;
+    }
+    Some(Ipv6Addr::new(
+        segs[0], segs[1], segs[2], segs[3], segs[4], segs[5], segs[6], segs[7],
+    ))
+}
+
+pub fn parse_candidate_addr(line: &str) -> Option<SocketAddr> {
+    let trimmed = trim_ws_str(line);
+    let body = match strip_prefix_str(trimmed, "a=candidate:") {
+        Some(r) => r,
+        None => strip_prefix_str(trimmed, "candidate:")?,
+    };
+    let b = body.as_bytes();
+    let mut tok_idx: usize = 0;
+    let mut pos: usize = 0;
+    let mut ip_slice: &[u8] = &[];
+    let mut port_slice: &[u8] = &[];
+    'cand_t: while pos < b.len() && tok_idx < 6 {
+        'cand_sp: while pos < b.len() && b[pos] == 32 {
+            pos += 1;
+        }
+        let start = pos;
+        'cand_w: while pos < b.len() && b[pos] != 32 {
+            pos += 1;
+        }
+        let tok = &b[start..pos];
+        if tok_idx == 2 {
+            let is_udp = tok.len() == 3
+                && (tok[0] == b'u' || tok[0] == b'U')
+                && (tok[1] == b'd' || tok[1] == b'D')
+                && (tok[2] == b'p' || tok[2] == b'P');
+            if !is_udp {
+                return None;
+            }
+        } else if tok_idx == 4 {
+            ip_slice = tok;
+        } else if tok_idx == 5 {
+            port_slice = tok;
+        }
+        tok_idx += 1;
+    }
+    if tok_idx < 6 {
+        return None;
+    }
+    let port = parse_u16_dec(port_slice)?;
+    if let Some(v4) = parse_ipv4(ip_slice) {
+        return Some(SocketAddr::new(IpAddr::V4(v4), port));
+    }
+    if let Some(v6) = parse_ipv6(ip_slice) {
+        return Some(SocketAddr::new(IpAddr::V6(v6), port));
+    }
+    None
+}
+
+pub fn parse_sdp(sdp: &str) -> Result<ParsedSdp, SdpError> {
+    let mut ufrag: Option<String> = None;
+    let mut pwd: Option<String> = None;
+    let mut fingerprint: Option<[u8; 32]> = None;
+    let mut setup = SdpSetup::Actpass;
+    let mut max_message_size: Option<usize> = None;
+    let mut candidates: Vec<SocketAddr> = Vec::new();
+    let mut has_identity = false;
+
+    let b = sdp.as_bytes();
+    let mut pos: usize = 0;
+    'sdp_l: while pos < b.len() {
+        let rem = &b[pos..b.len()];
+        let (line_end, next_pos) = match find_byte(rem, 10) {
+            Some(lf) => (pos + lf, pos + lf + 1),
+            None => (b.len(), b.len()),
+        };
+        if sdp.is_char_boundary(pos) && sdp.is_char_boundary(line_end) {
+            let (pref, _) = sdp.split_at(line_end);
+            let (_, raw_line) = pref.split_at(pos);
+            let line = trim_ws_str(raw_line);
+            if let Some(v) = strip_prefix_str(line, "a=ice-ufrag:") {
+                ufrag = Some(String::from(trim_ws_str(v)));
+            } else if let Some(v) = strip_prefix_str(line, "a=ice-pwd:") {
+                pwd = Some(String::from(trim_ws_str(v)));
+            } else if let Some(v) = strip_prefix_str(line, FINGERPRINT_PREFIX) {
+                let Some(fp) = parse_sha256_fingerprint(trim_ws_str(v)) else {
+                    return Err(SdpError::InvalidFingerprint);
+                };
+                fingerprint = Some(fp);
+            } else if let Some(v) = strip_prefix_str(line, "a=setup:") {
+                let sv = trim_ws_str(v);
+                if sv == "active" {
+                    setup = SdpSetup::Active;
+                } else if sv == "passive" {
+                    setup = SdpSetup::Passive;
+                } else {
+                    setup = SdpSetup::Actpass;
+                }
+            } else if let Some(v) = strip_prefix_str(line, "a=max-message-size:") {
+                let Some(sz) = parse_usize_dec(trim_ws_str(v).as_bytes()) else {
+                    return Err(SdpError::InvalidMaxMessageSize);
+                };
+                max_message_size = Some(sz);
+            } else if strip_prefix_str(line, "a=candidate:").is_some() {
+                if let Some(addr) = parse_candidate_addr(line) {
+                    candidates.push(addr);
+                }
+            } else if strip_prefix_str(line, IDENTITY_PREFIX).is_some() {
+                has_identity = true;
+            }
+        }
+        pos = next_pos;
+    }
+
+    let Some(ice_ufrag) = ufrag else {
+        return Err(SdpError::MissingUfrag);
+    };
+    let Some(ice_pwd) = pwd else {
+        return Err(SdpError::MissingPwd);
+    };
+    let Some(fp) = fingerprint else {
+        return Err(SdpError::MissingFingerprint);
+    };
+    Ok(ParsedSdp {
+        ice_ufrag,
+        ice_pwd,
+        fingerprint: fp,
+        setup,
+        max_message_size,
+        candidates,
+        has_identity,
+    })
+}

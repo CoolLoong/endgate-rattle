@@ -1,0 +1,222 @@
+use crate::rsa::{RsaHashAlg, rsa_verify_pkcs1_v15, strip_leading_zeros};
+use core::str;
+use crate::decode_url_safe;
+use crate::{P256VerifyingKey, P384VerifyingKey, verify_es256, verify_es384};
+use endgate_formats::{JsonValue, parse_json};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Curve {
+    P256,
+    P384,
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub enum PublicKey {
+    Rsa { modulus: Vec<u8>, exponent: Vec<u8> },
+    EcP256(P256VerifyingKey),
+    EcP384(P384VerifyingKey),
+}
+
+fn trim_trailing_eq<'a>(s: &'a str) -> &'a str {
+    let _ = s.is_char_boundary(0);
+    let b = s.as_bytes();
+    let mut end = b.len();
+    'teq: while end > 0 && b[end - 1] == 61 {
+        end -= 1;
+    }
+    let (prefix, _) = s.split_at(end);
+    prefix
+}
+
+fn decode_jwk_b64(jwk: &JsonValue, field: &str) -> Option<Vec<u8>> {
+    let val = jwk.get(field)?;
+    let s = val.as_str()?;
+    decode_url_safe(trim_trailing_eq(s))
+}
+
+impl PublicKey {
+    pub fn from_jwk(jwk: &JsonValue) -> Option<PublicKey> {
+        match jwk.get("kty")?.as_str()? {
+            "RSA" => {
+                let n_raw = decode_jwk_b64(jwk, "n")?;
+                let n_stripped = strip_leading_zeros(n_raw.as_slice());
+                let bits = n_stripped.len().saturating_mul(8);
+                if bits != 1024 && bits != 2048 && bits != 4096 {
+                    return None;
+                }
+                let e_raw = decode_jwk_b64(jwk, "e")?;
+                let e_stripped = strip_leading_zeros(e_raw.as_slice());
+                if e_stripped.is_empty() {
+                    return None;
+                }
+                let mut modulus = Vec::with_capacity(n_stripped.len());
+                modulus.extend_from_copies(n_stripped);
+                let mut exponent = Vec::with_capacity(e_stripped.len());
+                exponent.extend_from_copies(e_stripped);
+                Some(PublicKey::Rsa { modulus, exponent })
+            }
+            "EC" => {
+                let crv = jwk.get("crv")?.as_str()?;
+                let x = decode_jwk_b64(jwk, "x")?;
+                let y = decode_jwk_b64(jwk, "y")?;
+                match crv {
+                    "P-256" => {
+                        if x.len() != 32 || y.len() != 32 {
+                            return None;
+                        }
+                        let mut xb = [0u8; 32];
+                        let mut yb = [0u8; 32];
+                        xb.copy_from_slice(x.as_slice());
+                        yb.copy_from_slice(y.as_slice());
+                        let vk = P256VerifyingKey::from_xy(xb, yb)?;
+                        Some(PublicKey::EcP256(vk))
+                    }
+                    "P-384" => {
+                        if x.len() != 48 || y.len() != 48 {
+                            return None;
+                        }
+                        let mut xb = [0u8; 48];
+                        let mut yb = [0u8; 48];
+                        xb.copy_from_slice(x.as_slice());
+                        yb.copy_from_slice(y.as_slice());
+                        let vk = P384VerifyingKey::from_xy(xb, yb)?;
+                        Some(PublicKey::EcP384(vk))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    pub fn verify(&self, algorithm: &str, input: &[u8], signature: &[u8]) -> bool
+        ensures sound {
+            result ≡ true → specs.jwk_verify_sound self.now algorithm.now input.now signature.now
+        }
+    {
+        match self {
+            PublicKey::Rsa { modulus, exponent } => match algorithm {
+                "RS256" => rsa_verify_pkcs1_v15(
+                    RsaHashAlg::Sha256,
+                    modulus.as_slice(),
+                    exponent.as_slice(),
+                    input,
+                    signature,
+                    128,
+                ),
+                "RS384" => rsa_verify_pkcs1_v15(
+                    RsaHashAlg::Sha384,
+                    modulus.as_slice(),
+                    exponent.as_slice(),
+                    input,
+                    signature,
+                    256,
+                ),
+                "RS512" => rsa_verify_pkcs1_v15(
+                    RsaHashAlg::Sha512,
+                    modulus.as_slice(),
+                    exponent.as_slice(),
+                    input,
+                    signature,
+                    128,
+                ),
+                _ => false,
+            },
+            PublicKey::EcP256(vk) => match algorithm {
+                "ES256" => verify_es256(vk, input, signature),
+                _ => false,
+            },
+            PublicKey::EcP384(vk) => match algorithm {
+                "ES384" => verify_es384(vk, input, signature),
+                _ => false,
+            },
+        }
+    }
+}
+
+fn trim_trailing_slash<'a>(s: &'a str) -> &'a str {
+    let _ = s.is_char_boundary(0);
+    let b = s.as_bytes();
+    let mut end = b.len();
+    'tsl: while end > 0 && b[end - 1] == 47 {
+        end -= 1;
+    }
+    let (prefix, _) = s.split_at(end);
+    prefix
+}
+
+pub fn parse_discovery_auth_uri(body: &[u8]) -> Option<String> {
+    let Ok(text) = str::from_utf8(body) else {
+        return None;
+    };
+    let Ok(val) = parse_json(text) else {
+        return None;
+    };
+    let uri = val
+        .get("result")?
+        .get("serviceEnvironments")?
+        .get("auth")?
+        .get("prod")?
+        .get("serviceUri")?
+        .as_str()?;
+    if uri.is_empty() {
+        return None;
+    }
+    Some(String::from(trim_trailing_slash(uri)))
+}
+
+pub fn parse_openid_config(body: &[u8]) -> Option<(String, String)> {
+    let Ok(text) = str::from_utf8(body) else {
+        return None;
+    };
+    let Ok(val) = parse_json(text) else {
+        return None;
+    };
+    let jwks_uri = val.get("jwks_uri")?.as_str()?;
+    let issuer = val.get("issuer")?.as_str()?;
+    if jwks_uri.is_empty() || issuer.is_empty() {
+        return None;
+    }
+    Some((String::from(jwks_uri), String::from(issuer)))
+}
+
+fn contains_kid(keys: &[(String, PublicKey)], kid: &str) -> bool {
+    let mut i: usize = 0;
+    'ck: while i < keys.len() {
+        if keys[i].0.as_str() == kid {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+pub fn parse_jwks(body: &[u8]) -> Option<Vec<(String, PublicKey)>> {
+    let Ok(text) = str::from_utf8(body) else {
+        return None;
+    };
+    let Ok(val) = parse_json(text) else {
+        return None;
+    };
+    let arr = val.get("keys")?.as_array()?;
+    let mut out: Vec<(String, PublicKey)> = Vec::new();
+    let mut i: usize = 0;
+    'jwks_scan: while i < arr.len() {
+        let entry = &arr[i];
+        if let Some(kid_val) = entry.get("kid") {
+            if let Some(kid) = kid_val.as_str() {
+                if !kid.is_empty() && !contains_kid(out.as_slice(), kid) {
+                    if let Some(pk) = PublicKey::from_jwk(entry) {
+                        out.push((String::from(kid), pk));
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}

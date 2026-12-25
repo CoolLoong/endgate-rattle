@@ -1,0 +1,281 @@
+use crate::handlers::leg::resolve_linkless_failure_with_dyn;
+use crate::kernel::{Kernel, MAX_PARKED_OFFERS, PARKED_OFFER_TIMEOUT_MS, ParkedOffer};
+use endgate_auth::OfferVerdict;
+use endgate_formats::MAX_DECOMPRESSED;
+use endgate_protocol::consts;
+use endgate_session::{
+    Clock, CloseMode, Closing, ComputeResult, Effect, LoginCfg, LoginStep, OfferDecision, Online,
+    Player, close_player_links, close_with_disconnect, on_backend_handshake_verified,
+    on_backend_login_built, on_client_login_computed,
+};
+
+impl Kernel {
+    pub(crate) fn on_computed(&mut self, clock: Clock, res: ComputeResult, fx: &mut Vec<Effect>) {
+        match res {
+            ComputeResult::ClientLogin {
+                player,
+                job_id,
+                outcome,
+            } => {
+                let rt_ms = self.read_timeout_ms();
+                let Some(mut entry) = self.players.take(player) else {
+                    return;
+                };
+                let matches = match &entry.player {
+                    Player::ComputingLogin(cl) => cl.job_id == job_id,
+                    _ => false,
+                };
+                if !matches {
+                    self.players.put(player, entry);
+                    return;
+                }
+                let old_p = core::mem::replace(
+                    &mut entry.player,
+                    Player::Closing(Closing {
+                        deadline_ms: u64::MAX,
+                        was_online: None,
+                    }),
+                );
+                let cfg = LoginCfg {
+                    compression_threshold: self.config.get_compression_threshold(),
+                    compression_level: self.config.get_compression_level(),
+                    read_timeout_ms: rt_ms,
+                    max_decompressed: MAX_DECOMPRESSED,
+                    online_mode: self.online,
+                    server_key: &self.server_key,
+                };
+                let step = match old_p {
+                    Player::ComputingLogin(cl) => {
+                        on_client_login_computed(cl, player, outcome, &cfg, clock.mono_ms, fx)
+                    }
+                    other => {
+                        let _ = close_player_links(other, CloseMode::Abort, fx);
+                        LoginStep::DropNow
+                    }
+                };
+                match step {
+                    LoginStep::Next(next_p) => {
+                        entry.replace_player(next_p, fx);
+                        self.players.put(player, entry);
+                    }
+                    LoginStep::NeedKeys(ak) => {
+                        let _ = self.jwks.request(clock.mono_ms, false, fx);
+                        if self.jwks.is_fetching() {
+                            entry.replace_player(Player::AwaitingKeys(ak), fx);
+                        } else {
+                            let next_p = close_with_disconnect(
+                                player,
+                                ak.version,
+                                Some(ak.compression),
+                                consts::disconnect_reason_not_authenticated(ak.version),
+                                "",
+                                clock.mono_ms,
+                                None,
+                                fx,
+                            );
+                            entry.replace_player(next_p, fx);
+                        }
+                        self.players.put(player, entry);
+                    }
+                    LoginStep::Authenticated(ch) => {
+                        self.players.put(player, entry);
+                        self.on_authenticated(player, ch, clock, fx);
+                    }
+                    LoginStep::DropNow => {
+                        entry.discard(fx);
+                        self.players.release(player);
+                    }
+                }
+            }
+            ComputeResult::BackendLoginBuilt {
+                player,
+                leg,
+                job_id,
+                request,
+            } => {
+                let Some(mut entry) = self.players.take(player) else {
+                    return;
+                };
+                let is_online = match &entry.player {
+                    Player::Online(_) => true,
+                    _ => false,
+                };
+                if !is_online {
+                    self.players.put(player, entry);
+                    return;
+                }
+                let old_p = core::mem::replace(
+                    &mut entry.player,
+                    Player::Closing(Closing {
+                        deadline_ms: u64::MAX,
+                        was_online: None,
+                    }),
+                );
+                let on = match old_p {
+                    Player::Online(on) => on,
+                    other => {
+                        let _ = close_player_links(other, CloseMode::Abort, fx);
+                        self.players.put(player, entry);
+                        return;
+                    }
+                };
+                let Online { data, link } = on;
+                let (next_link, fail_opt) =
+                    on_backend_login_built(link, leg, job_id, data.version, request, fx);
+                match next_link {
+                    Some(l) => {
+                        entry.replace_player(Player::Online(Online { data, link: l }), fx);
+                        self.players.put(player, entry);
+                        if let Some(fail) = fail_opt {
+                            self.handle_failure_with_live_link(player, fail, clock, fx);
+                        }
+                    }
+                    None => {
+                        if let Some(fail) = fail_opt {
+                            let next_player = resolve_linkless_failure_with_dyn(
+                                &self.config,
+                                self.dynamic_servers.as_slice(),
+                                self.pack_catalog.as_slice(),
+                                &mut self.next_leg,
+                                player,
+                                data,
+                                fail,
+                                clock,
+                                fx,
+                            );
+                            let keep_reg = match &next_player {
+                                Player::Online(_) => true,
+                                _ => false,
+                            };
+                            if !keep_reg {
+                                self.registry.remove(player);
+                            }
+                            entry.replace_player(next_player, fx);
+                            self.players.put(player, entry);
+                            self.sync_stats_and_motd(fx);
+                        } else {
+                            self.registry.remove(player);
+                            self.players.put(player, entry);
+                            self.sync_stats_and_motd(fx);
+                        }
+                    }
+                }
+            }
+            ComputeResult::BackendHandshakeVerified {
+                player,
+                leg,
+                job_id,
+                ok,
+            } => {
+                let Some(mut entry) = self.players.take(player) else {
+                    return;
+                };
+                let is_online = match &entry.player {
+                    Player::Online(_) => true,
+                    _ => false,
+                };
+                if !is_online {
+                    self.players.put(player, entry);
+                    return;
+                }
+                let old_p = core::mem::replace(
+                    &mut entry.player,
+                    Player::Closing(Closing {
+                        deadline_ms: u64::MAX,
+                        was_online: None,
+                    }),
+                );
+                let on = match old_p {
+                    Player::Online(on) => on,
+                    other => {
+                        let _ = close_player_links(other, CloseMode::Abort, fx);
+                        self.players.put(player, entry);
+                        return;
+                    }
+                };
+                let Online { data, link } = on;
+                let (next_link, fail_opt) =
+                    on_backend_handshake_verified(link, leg, job_id, data.version, ok, fx);
+                match next_link {
+                    Some(l) => {
+                        entry.replace_player(Player::Online(Online { data, link: l }), fx);
+                        self.players.put(player, entry);
+                        if let Some(fail) = fail_opt {
+                            self.handle_failure_with_live_link(player, fail, clock, fx);
+                        }
+                    }
+                    None => {
+                        if let Some(fail) = fail_opt {
+                            let next_player = resolve_linkless_failure_with_dyn(
+                                &self.config,
+                                self.dynamic_servers.as_slice(),
+                                self.pack_catalog.as_slice(),
+                                &mut self.next_leg,
+                                player,
+                                data,
+                                fail,
+                                clock,
+                                fx,
+                            );
+                            let keep_reg = match &next_player {
+                                Player::Online(_) => true,
+                                _ => false,
+                            };
+                            if !keep_reg {
+                                self.registry.remove(player);
+                            }
+                            entry.replace_player(next_player, fx);
+                            self.players.put(player, entry);
+                            self.sync_stats_and_motd(fx);
+                        } else {
+                            self.registry.remove(player);
+                            self.players.put(player, entry);
+                            self.sync_stats_and_motd(fx);
+                        }
+                    }
+                }
+            }
+            ComputeResult::OfferVerified {
+                ticket,
+                identity,
+                from_parked,
+                verdict,
+            } => match verdict {
+                OfferVerdict::Accept(check) => {
+                    fx.push(Effect::OfferVerdict {
+                        ticket,
+                        decision: OfferDecision::Accept(check),
+                    });
+                }
+                OfferVerdict::Reject => {
+                    fx.push(Effect::OfferVerdict {
+                        ticket,
+                        decision: OfferDecision::Reject,
+                    });
+                }
+                OfferVerdict::NeedKeys => {
+                    if from_parked || self.parked_offers.len() >= MAX_PARKED_OFFERS {
+                        fx.push(Effect::OfferVerdict {
+                            ticket,
+                            decision: OfferDecision::Reject,
+                        });
+                        return;
+                    }
+                    let _ = self.jwks.request(clock.mono_ms, false, fx);
+                    if !self.jwks.is_fetching() {
+                        fx.push(Effect::OfferVerdict {
+                            ticket,
+                            decision: OfferDecision::Reject,
+                        });
+                        return;
+                    }
+                    self.parked_offers.push(ParkedOffer {
+                        ticket,
+                        identity,
+                        deadline_ms: clock.mono_ms.saturating_add(PARKED_OFFER_TIMEOUT_MS),
+                    });
+                }
+            },
+        }
+    }
+}

@@ -1,0 +1,515 @@
+use crate::frames::{send_client_frames, send_client_one};
+use crate::leg::{Active, CloseMode, Pending, Transition, close_leg};
+use crate::types::{Effect, LegId, PlayerId, PluginHookId};
+use crate::world::{fade_back_in_frame, hud_reset_frame, keep_black_frame};
+use endgate_formats::Compression;
+use endgate_protocol::ProtocolVersion;
+
+pub const KEEP_BLACK_FIRST_MS: u64 = 500;
+pub const KEEP_BLACK_EVERY_MS: u64 = 250;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Fade {
+    pub started_ms: u64,
+    pub next_keep_black_ms: u64,
+    pub spawn_deadline_ms: Option<u64>,
+}
+
+impl Fade {
+    pub const fn start(now_ms: u64, read_timeout_ms: u64) -> Fade {
+        let spawn_deadline_ms = if read_timeout_ms > 0 {
+            Some(now_ms.saturating_add(read_timeout_ms))
+        } else {
+            None
+        };
+        Fade {
+            started_ms: now_ms,
+            next_keep_black_ms: now_ms.saturating_add(KEEP_BLACK_FIRST_MS),
+            spawn_deadline_ms,
+        }
+    }
+
+    pub const fn earliest_deadline(&self) -> u64
+        ensures { result ≡ specs.fade_deadline self.now }
+    {
+        match self.spawn_deadline_ms {
+            Some(sd) => {
+                if sd < self.next_keep_black_ms {
+                    sd
+                } else {
+                    self.next_keep_black_ms
+                }
+            }
+            None => self.next_keep_black_ms,
+        }
+    }
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct Attempt {
+    pub server: String,
+    pub switching: bool,
+}
+
+pub enum ConnectStage {
+    Pending(Pending),
+    Joining(Transition, u64),
+}
+
+pub enum OrphanStage {
+    Pending(Pending),
+    Dark(Transition, Fade),
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub enum RouteHookKind {
+    ServerPreConnect {
+        target_server: String,
+        is_initial: bool,
+    },
+    KickedFromServer {
+        server: String,
+        reason: String,
+        kicked: bool,
+        was_current: bool,
+    },
+    PlayerTransfer {
+        host: String,
+        port: u16,
+        raw_frame: Vec<u8>,
+    },
+    SwitchIncompatible {
+        target_server: String,
+        reasons: u8,
+        can_stay: bool,
+        default_reason: String,
+        default_reconnect: bool,
+    },
+}
+
+pub enum Link {
+    Connecting {
+        stage: ConnectStage,
+        attempt: Attempt,
+    },
+    Linked {
+        cur: Active,
+    },
+    Switching {
+        cur: Active,
+        next: Pending,
+        attempt: Attempt,
+    },
+    Dark {
+        cur: Active,
+        next: Transition,
+        fade: Fade,
+        attempt: Attempt,
+    },
+    AwaitingSpawn {
+        cur: Active,
+        fade: Fade,
+    },
+    Orphaned {
+        stage: OrphanStage,
+        attempt: Attempt,
+    },
+    AwaitingPluginRoute {
+        cur: Option<Active>,
+        hook_id: PluginHookId,
+        deadline_ms: u64,
+        kind: RouteHookKind,
+    },
+}
+
+pub fn close_link(link: Link, mode: CloseMode, fx: &mut Vec<Effect>) {
+    match link {
+        Link::Connecting { stage, attempt: _ } => match stage {
+            ConnectStage::Pending(p) => close_leg(p.leg, mode, fx),
+            ConnectStage::Joining(t, _) => close_leg(t.leg, mode, fx),
+        },
+        Link::Linked { cur } => close_leg(cur.leg, mode, fx),
+        Link::Switching { cur, next, attempt: _ } => {
+            close_leg(cur.leg, mode, fx);
+            close_leg(next.leg, mode, fx);
+        }
+        Link::Dark {
+            cur,
+            next,
+            fade: _,
+            attempt: _,
+        } => {
+            close_leg(cur.leg, mode, fx);
+            close_leg(next.leg, mode, fx);
+        }
+        Link::AwaitingSpawn { cur, fade: _ } => close_leg(cur.leg, mode, fx),
+        Link::Orphaned { stage, attempt: _ } => match stage {
+            OrphanStage::Pending(p) => close_leg(p.leg, mode, fx),
+            OrphanStage::Dark(t, _) => close_leg(t.leg, mode, fx),
+        },
+        Link::AwaitingPluginRoute {
+            cur,
+            hook_id: _,
+            deadline_ms: _,
+            kind: _,
+        } => {
+            if let Some(a) = cur {
+                close_leg(a.leg, mode, fx);
+            }
+        }
+    }
+}
+
+pub fn link_current_server(link: &Link) -> Option<&str> {
+    match link {
+        Link::Linked { cur }
+        | Link::Switching { cur, .. }
+        | Link::Dark { cur, .. }
+        | Link::AwaitingSpawn { cur, .. } => Some(cur.leg.server()),
+        Link::AwaitingPluginRoute { cur: Some(a), .. } => Some(a.leg.server()),
+        Link::Connecting { .. }
+        | Link::Orphaned { .. }
+        | Link::AwaitingPluginRoute { cur: None, .. } => None,
+    }
+}
+
+pub const fn link_plugin_msg_ready(link: &Link) -> bool {
+    match link {
+        Link::Linked { cur }
+        | Link::Switching { cur, .. }
+        | Link::Dark { cur, .. }
+        | Link::AwaitingSpawn { cur, .. } => cur.plugin_msg_ready,
+        Link::AwaitingPluginRoute { cur: Some(a), .. } => a.plugin_msg_ready,
+        Link::Connecting { .. }
+        | Link::Orphaned { .. }
+        | Link::AwaitingPluginRoute { cur: None, .. } => false,
+    }
+}
+
+pub fn mark_leg_plugin_msg_ready(link: &mut Link, leg: LegId) {
+    match link {
+        Link::Linked { cur }
+        | Link::Switching { cur, .. }
+        | Link::Dark { cur, .. }
+        | Link::AwaitingSpawn { cur, .. } => {
+            if cur.leg.id() == leg {
+                cur.plugin_msg_ready = true;
+            }
+        }
+        Link::AwaitingPluginRoute { cur: Some(a), .. } => {
+            if a.leg.id() == leg {
+                a.plugin_msg_ready = true;
+            }
+        }
+        Link::Connecting { .. }
+        | Link::Orphaned { .. }
+        | Link::AwaitingPluginRoute { cur: None, .. } => {}
+    }
+}
+
+pub fn link_in_flight_server(link: &Link) -> Option<&str> {
+    match link {
+        Link::Connecting { attempt, .. }
+        | Link::Switching { attempt, .. }
+        | Link::Dark { attempt, .. }
+        | Link::Orphaned { attempt, .. } => Some(attempt.server.as_str()),
+        Link::Linked { .. }
+        | Link::AwaitingSpawn { .. }
+        | Link::AwaitingPluginRoute { .. } => None,
+    }
+}
+
+pub const fn link_has_next(link: &Link) -> bool {
+    match link {
+        Link::Switching { .. }
+        | Link::Dark { .. }
+        | Link::Connecting { .. }
+        | Link::Orphaned { .. }
+        | Link::AwaitingPluginRoute { .. } => true,
+        Link::Linked { .. } | Link::AwaitingSpawn { .. } => false,
+    }
+}
+
+pub const fn leg_ids(link: &Link) -> (Option<LegId>, Option<LegId>) {
+    match link {
+        Link::Connecting { stage, .. } => match stage {
+            ConnectStage::Pending(p) => (None, Some(p.leg.id())),
+            ConnectStage::Joining(t, _) => (None, Some(t.leg.id())),
+        },
+        Link::Linked { cur } | Link::AwaitingSpawn { cur, .. } => (Some(cur.leg.id()), None),
+        Link::Switching { cur, next, .. } => (Some(cur.leg.id()), Some(next.leg.id())),
+        Link::Dark { cur, next, .. } => (Some(cur.leg.id()), Some(next.leg.id())),
+        Link::Orphaned { stage, .. } => match stage {
+            OrphanStage::Pending(p) => (None, Some(p.leg.id())),
+            OrphanStage::Dark(t, _) => (None, Some(t.leg.id())),
+        },
+        Link::AwaitingPluginRoute { cur: Some(a), .. } => (Some(a.leg.id()), None),
+        Link::AwaitingPluginRoute { cur: None, .. } => (None, None),
+    }
+}
+
+pub const fn link_has_leg(link: &Link, leg: LegId) -> bool {
+    match link {
+        Link::Connecting { stage, .. } => match stage {
+            ConnectStage::Pending(p) => p.leg.id().0 == leg.0,
+            ConnectStage::Joining(t, _) => t.leg.id().0 == leg.0,
+        },
+        Link::Linked { cur } | Link::AwaitingSpawn { cur, .. } => cur.leg.id().0 == leg.0,
+        Link::Switching { cur, next, .. } => cur.leg.id().0 == leg.0 || next.leg.id().0 == leg.0,
+        Link::Dark { cur, next, .. } => cur.leg.id().0 == leg.0 || next.leg.id().0 == leg.0,
+        Link::Orphaned { stage, .. } => match stage {
+            OrphanStage::Pending(p) => p.leg.id().0 == leg.0,
+            OrphanStage::Dark(t, _) => t.leg.id().0 == leg.0,
+        },
+        Link::AwaitingPluginRoute { cur: Some(a), .. } => a.leg.id().0 == leg.0,
+        Link::AwaitingPluginRoute { cur: None, .. } => false,
+    }
+}
+
+pub const fn link_earliest_deadline(link: &Link) -> Option<u64>
+    ensures { result ≡ specs.link_deadline link.now }
+{
+    match link {
+        Link::Connecting { stage, .. } => match stage {
+            ConnectStage::Pending(p) => Some(p.deadline_ms),
+            ConnectStage::Joining(_, dl) => Some(*dl),
+        },
+        Link::Linked { .. } => None,
+        Link::Switching { next, .. } => Some(next.deadline_ms),
+        Link::Dark { fade, .. } => Some(fade.earliest_deadline()),
+        Link::AwaitingSpawn { fade, .. } => Some(fade.earliest_deadline()),
+        Link::Orphaned { stage, .. } => match stage {
+            OrphanStage::Pending(p) => Some(p.deadline_ms),
+            OrphanStage::Dark(_, fade) => Some(fade.earliest_deadline()),
+        },
+        Link::AwaitingPluginRoute { deadline_ms, .. } => Some(*deadline_ms),
+    }
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct LinkFailure {
+    pub server: String,
+    pub reason: String,
+    pub kicked: bool,
+    pub spawn_timeout: bool,
+}
+
+pub enum LinkTickResult {
+    Keep(Link),
+    Failed {
+        remaining: Option<Link>,
+        failure: LinkFailure,
+    },
+    RouteHookExpired {
+        cur: Option<Active>,
+        hook_id: PluginHookId,
+        kind: RouteHookKind,
+    },
+}
+
+pub fn tick_link(
+    link: Link,
+    player: PlayerId,
+    version: ProtocolVersion,
+    client_comp: Compression,
+    now_ms: u64,
+    fx: &mut Vec<Effect>,
+) -> LinkTickResult {
+    match link {
+        Link::Connecting { stage, attempt } => match stage {
+            ConnectStage::Pending(p) => {
+                if now_ms >= p.deadline_ms {
+                    let server = attempt.server;
+                    close_leg(p.leg, CloseMode::Abort, fx);
+                    LinkTickResult::Failed {
+                        remaining: None,
+                        failure: LinkFailure {
+                            server,
+                            reason: String::from("Timed out waiting for server to respond"),
+                            kicked: false,
+                            spawn_timeout: false,
+                        },
+                    }
+                } else {
+                    LinkTickResult::Keep(Link::Connecting {
+                        stage: ConnectStage::Pending(p),
+                        attempt,
+                    })
+                }
+            }
+            ConnectStage::Joining(t, dl) => {
+                if now_ms >= dl {
+                    let server = attempt.server;
+                    close_leg(t.leg, CloseMode::Abort, fx);
+                    LinkTickResult::Failed {
+                        remaining: None,
+                        failure: LinkFailure {
+                            server,
+                            reason: String::from("Timed out waiting for server to spawn player"),
+                            kicked: false,
+                            spawn_timeout: true,
+                        },
+                    }
+                } else {
+                    LinkTickResult::Keep(Link::Connecting {
+                        stage: ConnectStage::Joining(t, dl),
+                        attempt,
+                    })
+                }
+            }
+        },
+        Link::Linked { cur } => LinkTickResult::Keep(Link::Linked { cur }),
+        Link::Switching { cur, next, attempt } => {
+            if now_ms >= next.deadline_ms {
+                let server = attempt.server;
+                close_leg(next.leg, CloseMode::Abort, fx);
+                LinkTickResult::Failed {
+                    remaining: Some(Link::Linked { cur }),
+                    failure: LinkFailure {
+                        server,
+                        reason: String::from("Timed out waiting for server to respond"),
+                        kicked: false,
+                        spawn_timeout: false,
+                    },
+                }
+            } else {
+                LinkTickResult::Keep(Link::Switching { cur, next, attempt })
+            }
+        }
+        Link::Dark {
+            cur,
+            next,
+            mut fade,
+            attempt,
+        } => {
+            let spawn_expired = match fade.spawn_deadline_ms {
+                Some(sd) => now_ms >= sd,
+                None => false,
+            };
+            if spawn_expired {
+                let server = attempt.server;
+                close_leg(next.leg, CloseMode::Abort, fx);
+                let mut frames: Vec<Vec<u8>> = Vec::with_capacity(2);
+                frames.push(fade_back_in_frame(version).into_vec());
+                frames.push(hud_reset_frame(version).into_vec());
+                send_client_frames(player, Some(client_comp), frames.as_slice(), fx);
+                LinkTickResult::Failed {
+                    remaining: Some(Link::Linked { cur }),
+                    failure: LinkFailure {
+                        server,
+                        reason: String::from("Timed out waiting for server to spawn"),
+                        kicked: true,
+                        spawn_timeout: true,
+                    },
+                }
+            } else {
+                if now_ms >= fade.next_keep_black_ms {
+                    send_client_one(player, Some(client_comp), keep_black_frame(version), fx);
+                    fade.next_keep_black_ms = now_ms.saturating_add(KEEP_BLACK_EVERY_MS);
+                }
+                LinkTickResult::Keep(Link::Dark {
+                    cur,
+                    next,
+                    fade,
+                    attempt,
+                })
+            }
+        }
+        Link::AwaitingSpawn { cur, mut fade } => {
+            let spawn_expired = match fade.spawn_deadline_ms {
+                Some(sd) => now_ms >= sd,
+                None => false,
+            };
+            if spawn_expired {
+                let server = String::from(cur.leg.server());
+                close_leg(cur.leg, CloseMode::Abort, fx);
+                LinkTickResult::Failed {
+                    remaining: None,
+                    failure: LinkFailure {
+                        server,
+                        reason: String::from("Timed out waiting for server to spawn"),
+                        kicked: true,
+                        spawn_timeout: true,
+                    },
+                }
+            } else {
+                if now_ms >= fade.next_keep_black_ms {
+                    send_client_one(player, Some(client_comp), keep_black_frame(version), fx);
+                    fade.next_keep_black_ms = now_ms.saturating_add(KEEP_BLACK_EVERY_MS);
+                }
+                LinkTickResult::Keep(Link::AwaitingSpawn { cur, fade })
+            }
+        }
+        Link::Orphaned { stage, attempt } => match stage {
+            OrphanStage::Pending(p) => {
+                if now_ms >= p.deadline_ms {
+                    let server = attempt.server;
+                    close_leg(p.leg, CloseMode::Abort, fx);
+                    LinkTickResult::Failed {
+                        remaining: None,
+                        failure: LinkFailure {
+                            server,
+                            reason: String::from("Timed out waiting for server to respond"),
+                            kicked: false,
+                            spawn_timeout: false,
+                        },
+                    }
+                } else {
+                    LinkTickResult::Keep(Link::Orphaned {
+                        stage: OrphanStage::Pending(p),
+                        attempt,
+                    })
+                }
+            }
+            OrphanStage::Dark(t, mut fade) => {
+                let spawn_expired = match fade.spawn_deadline_ms {
+                    Some(sd) => now_ms >= sd,
+                    None => false,
+                };
+                if spawn_expired {
+                    let server = attempt.server;
+                    close_leg(t.leg, CloseMode::Abort, fx);
+                    let mut frames: Vec<Vec<u8>> = Vec::with_capacity(2);
+                    frames.push(fade_back_in_frame(version).into_vec());
+                    frames.push(hud_reset_frame(version).into_vec());
+                    send_client_frames(player, Some(client_comp), frames.as_slice(), fx);
+                    LinkTickResult::Failed {
+                        remaining: None,
+                        failure: LinkFailure {
+                            server,
+                            reason: String::from("Timed out waiting for server to spawn"),
+                            kicked: true,
+                            spawn_timeout: true,
+                        },
+                    }
+                } else {
+                    if now_ms >= fade.next_keep_black_ms {
+                        send_client_one(player, Some(client_comp), keep_black_frame(version), fx);
+                        fade.next_keep_black_ms = now_ms.saturating_add(KEEP_BLACK_EVERY_MS);
+                    }
+                    LinkTickResult::Keep(Link::Orphaned {
+                        stage: OrphanStage::Dark(t, fade),
+                        attempt,
+                    })
+                }
+            }
+        },
+        Link::AwaitingPluginRoute {
+            cur,
+            hook_id,
+            deadline_ms,
+            kind,
+        } => {
+            if now_ms >= deadline_ms {
+                LinkTickResult::RouteHookExpired { cur, hook_id, kind }
+            } else {
+                LinkTickResult::Keep(Link::AwaitingPluginRoute {
+                    cur,
+                    hook_id,
+                    deadline_ms,
+                    kind,
+                })
+            }
+        }
+    }
+}

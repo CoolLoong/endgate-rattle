@@ -1,0 +1,62 @@
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Numbers.Bits use little_endian
+from Rattle.core.specs.Numbers.Int use unsigned
+from Rattle.endgate_wire.specs.Core use encode_uvarint64, u8_of_bool, zigzag
+from Rattle.endgate_wire.types use patch-Edit as Edit, patch-Patch as Patch
+from native.List use drop, length, take
+from std.Bool use false
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use refl, ◌≡◌
+
+abbrev pub edit_bytes : Edit → List ℕ
+edit_bytes (Edit.RuntimeUvar64 v) = encode_uvarint64 v
+edit_bytes (Edit.UniqueVar64 v) = encode_uvarint64 (zigzag v)
+edit_bytes (Edit.UniqueI64Le v) = little_endian 8 (unsigned 64 v)
+edit_bytes (Edit.UniqueUvar64 v) = encode_uvarint64 v
+edit_bytes (Edit.UniqueU64Le v) = little_endian 8 v
+edit_bytes Edit.ZeroU64Le = little_endian 8 0
+edit_bytes Edit.FalseBool = [ u8_of_bool false ]
+
+abbrev pub OrderedFrom : ℕ → List Patch → ℕ → Type 0
+OrderedFrom lo [] hi = lo ≤ hi
+OrderedFrom lo (p ∷ ps) hi = (lo ≤ p.at) × (0 < p.len) × OrderedFrom (p.at + p.len) ps hi
+
+abbrev pub Ordered : List Patch → ℕ → Type 0
+Ordered ps hi = OrderedFrom 0 ps hi
+
+abbrev pub splice_spec : List ℕ → ℕ → List Patch → List ℕ
+splice_spec body cur [] = drop cur body
+splice_spec body cur (p ∷ ps) =
+    take (p.at - cur) (drop cur body) ++ edit_bytes p.edit ++ splice_spec body (p.at + p.len) ps
+
+pub ordered_mono : (lo hi hi2 : ℕ) (ps : List Patch) → OrderedFrom lo ps hi → hi ≤ hi2 → OrderedFrom lo ps hi2
+ordered_mono lo hi hi2 [] h le = omega only (h, le)
+ordered_mono lo hi hi2 (p ∷ ps) h le = (h.0, h.1, ordered_mono (p.at + p.len) hi hi2 ps h.2 le)
+
+pub ordered_push : (lo hi at len : ℕ) (e : Edit) (ps : List Patch) →
+    OrderedFrom lo ps hi → hi ≤ at → 0 < len →
+    OrderedFrom lo (ps ++ [ record { at = at; len = len; edit = e } ]) (at + len)
+ordered_push lo hi at len e [] h le pos = (omega only (h, le), pos, omega)
+ordered_push lo hi at len e (p ∷ ps) h le pos = (h.0, h.1, ordered_push (p.at + p.len) hi at len e ps h.2 le pos)
+
+pub ordered_tail : (lo : ℕ) (p : Patch) (ps : List Patch) (hi : ℕ) →
+    OrderedFrom lo (p ∷ ps) hi → OrderedFrom (p.at + p.len) ps hi
+ordered_tail lo p ps hi h = h.2
+
+pub ordered_from_le : (lo : ℕ) (ps : List Patch) (hi : ℕ) → OrderedFrom lo ps hi → lo ≤ hi
+ordered_from_le lo [] hi h = h
+ordered_from_le lo (p ∷ ps) hi h =
+    let tail_le = ordered_from_le (p.at + p.len) ps hi h.2 in
+    omega only (h.0, h.1, tail_le)
+
+pub ordered_head_bounds : (lo : ℕ) (p : Patch) (ps : List Patch) (hi : ℕ) →
+    OrderedFrom lo (p ∷ ps) hi → (lo ≤ p.at) × (0 < p.len) × (p.at + p.len ≤ hi)
+ordered_head_bounds lo p ps hi h = (h.0, h.1, ordered_from_le (p.at + p.len) ps hi h.2)
+
+pub splice_spec_nil : (body : List ℕ) → splice_spec body 0 [] ≡ body
+splice_spec_nil body = refl
+
+pub splice_spec_cons : (body : List ℕ) (cur : ℕ) (p : Patch) (ps : List Patch) →
+    splice_spec body cur (p ∷ ps)
+      ≡ take (p.at - cur) (drop cur body) ++ edit_bytes p.edit ++ splice_spec body (p.at + p.len) ps
+splice_spec_cons _ _ _ _ = refl

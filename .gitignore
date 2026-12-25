@@ -1,0 +1,10 @@
+.tools/
+target/
+bazel-*
+user.bazelrc
+*.o
+*.a
+benchmark/results/
+.console_history
+__pycache__/
+*.pyc

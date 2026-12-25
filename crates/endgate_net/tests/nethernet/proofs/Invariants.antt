@@ -1,0 +1,33 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.net_nethernet_tests.crate.given use
+    fill_entropy-given,
+    from_hex-given,
+    make_p384_key-given,
+    make_payload-given
+from RattleGenerated.Prelude use ◌-◌, ◌≤◌
+
+abbrev pub from_hex {𝓁} : from_hex-given {𝓁, _}
+from_hex = record {
+  hx = λ now. now.i ≤ now.pairs;
+  hx-measure = λ now. now.pairs - now.i;
+}
+
+abbrev pub make_payload {𝓁} : make_payload-given {𝓁, _}
+make_payload = record {
+  mp = λ now. now.i ≤ now.args.len;
+  mp-measure = λ now. now.args.len - now.i;
+}
+
+abbrev pub fill_entropy {𝓁} : fill_entropy-given {𝓁, _}
+fill_entropy = record {
+  fe = λ now. now.i ≤ 160;
+  fe-measure = λ now. 160 - now.i;
+}
+
+abbrev pub make_p384_key {𝓁} : make_p384_key-given {𝓁, _}
+make_p384_key = record {
+  pk = λ now. now.i ≤ 48;
+  pk-measure = λ now. 48 - now.i;
+}

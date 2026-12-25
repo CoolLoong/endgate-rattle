@@ -1,0 +1,299 @@
+#![targets("x86_64-linux")]
+#![total(derives)]
+#![never_panics]
+
+use endgate_formats::{Level, Levels, push_i64_dec};
+use endgate_kernel::{DEFAULT_CONFIG, PROXY_VERSION_STR, ProxyConfig, ValidationError};
+use endgate_shell::{
+    Logger, ProxyServer, ProxyStartOptions, RollingRandomAccessFileAppender,
+    TerminalConsoleAppender, generate_random_uuid_v4, monotonic_now_ns, run_console_with_signals,
+};
+use std::env;
+use std::fs::{self, File};
+use std::io::Write;
+use std::os::linux;
+use std::signal::{Signal, Signals};
+use std::sync::Arc;
+use std::thread;
+
+#[total]
+fn format_boot_seconds(elapsed_ns: u64) -> String {
+    let centis = elapsed_ns / 10_000_000;
+    let secs = centis / 100;
+    let frac = centis % 100;
+    let mut out = String::with_capacity(16);
+    push_i64_dec(
+        &mut out,
+        if secs > (i64::MAX as u64) {
+            i64::MAX
+        } else {
+            secs as i64
+        },
+    );
+    if frac != 0 {
+        out.push_str(".");
+        let tens = frac / 10;
+        let ones = frac % 10;
+        push_i64_dec(&mut out, tens as i64);
+        if ones != 0 {
+            push_i64_dec(&mut out, ones as i64);
+        }
+    }
+    out
+}
+
+#[total]
+fn format_validation_error(err: &ValidationError) -> String {
+    match err {
+        ValidationError::EmptyBind => String::from("'bind' option is empty"),
+        ValidationError::InvalidCompressionThreshold(v) => {
+            let mut s = String::from("Invalid compression threshold ");
+            push_i64_dec(&mut s, *v as i64);
+            s
+        }
+        ValidationError::InvalidCompressionLevel(v) => {
+            let mut s = String::from("Invalid compression level ");
+            push_i64_dec(&mut s, *v as i64);
+            s
+        }
+        ValidationError::InvalidLoginRatelimit(v) => {
+            let mut s = String::from("Invalid login ratelimit ");
+            push_i64_dec(&mut s, *v as i64);
+            s.push_str("ms");
+            s
+        }
+        ValidationError::InvalidCommandRateLimit(v) => {
+            let mut s = String::from("Invalid command rate limit ");
+            push_i64_dec(&mut s, *v as i64);
+            s.push_str("ms");
+            s
+        }
+        ValidationError::IncompleteTlsConfig => {
+            String::from("Both tls-certificate and tls-certificate-key must be set")
+        }
+        ValidationError::InvalidPluginTimeout(v) => {
+            let mut s = String::from("Invalid plugin timeout ");
+            push_i64_dec(&mut s, *v as i64);
+            s.push_str("ms");
+            s
+        }
+        ValidationError::InvalidServerAddress(name) => {
+            let mut s = String::from("Server ");
+            s.push_str(name.as_str());
+            s.push_str(" does not have a valid address");
+            s
+        }
+        ValidationError::UnknownFallbackServer(name) => {
+            let mut s = String::from("Fallback server ");
+            s.push_str(name.as_str());
+            s.push_str(" is not registered in your configuration");
+            s
+        }
+        ValidationError::EmptyForcedHost(host) => {
+            let mut s = String::from("Forced host ");
+            s.push_str(host.as_str());
+            s.push_str(" has no servers");
+            s
+        }
+        ValidationError::UnknownForcedHostServer(host, srv) => {
+            let mut s = String::from("Forced host ");
+            s.push_str(host.as_str());
+            s.push_str(" references unknown server ");
+            s.push_str(srv.as_str());
+            s
+        }
+        ValidationError::ModernForwardingRequiresOnlineMode => String::from(
+            "Modern player info forwarding needs online-mode. Set player-info-forwarding-mode = \"none\" to run in offline mode",
+        ),
+        ValidationError::InvalidQueryPort(v) => {
+            let mut s = String::from("Invalid query port ");
+            push_i64_dec(&mut s, *v as i64);
+            s
+        }
+        ValidationError::InvalidResourcePackChunkSize(v) => {
+            let mut s = String::from("Invalid resource pack chunk size ");
+            push_i64_dec(&mut s, *v as i64);
+            s.push_str(" (must be 65536-1048576)");
+            s
+        }
+        ValidationError::InvalidResourcePackCdnUrl => {
+            String::from("Invalid resource-packs cdn-base-url (must start with http:// or https://)")
+        }
+        ValidationError::UnknownResourcePackServer(name) => {
+            let mut s = String::from("Unknown server in [resource-packs.servers]: ");
+            s.push_str(name.as_str());
+            s
+        }
+    }
+}
+
+#[partial]
+#[unconfined]
+fn render_default_config(template: &str, metrics_id: &str) -> String {
+    let needle = b"\nid = \"\"\n";
+    let bytes = template.as_bytes();
+    if bytes.len() < needle.len() {
+        return String::from(template);
+    }
+    let limit = bytes.len() - needle.len();
+    let mut i: usize = 0;
+    while i <= limit {
+        let mut matched = true;
+        let mut k: usize = 0;
+        while k < needle.len() {
+            match bytes.get(i.saturating_add(k)) {
+                Some(b) if *b == needle[k] => {}
+                _ => {
+                    matched = false;
+                    break;
+                }
+            }
+            k += 1;
+        }
+        if matched && template.is_char_boundary(i) {
+            let (head, rest) = template.split_at(i);
+            if rest.is_char_boundary(needle.len()) {
+                let (_, tail) = rest.split_at(needle.len());
+                let mut out = String::with_capacity(bytes.len().saturating_add(metrics_id.len()));
+                out.push_str(head);
+                out.push_str("\nid = \"");
+                out.push_str(metrics_id);
+                out.push_str("\"\n");
+                out.push_str(tail);
+                return out;
+            }
+        }
+        if i == limit {
+            break;
+        }
+        i += 1;
+    }
+    String::from(template)
+}
+
+#[partial]
+#[unconfined]
+fn load_or_create_config(path: &str) -> Result<ProxyConfig, String> {
+    let text = match fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(_) => {
+            let generated = render_default_config(DEFAULT_CONFIG, generate_random_uuid_v4().as_str());
+            match File::create(path) {
+                Ok(mut f) => {
+                    if f.write_all(generated.as_bytes()).is_err() {
+                        return Err(String::from("unable to write default endgate.toml"));
+                    }
+                }
+                Err(_) => return Err(String::from("unable to create default endgate.toml")),
+            }
+            generated
+        }
+    };
+    match ProxyConfig::from_toml_str(text.as_str()) {
+        Ok(cfg) => Ok(cfg),
+        Err(_) => Err(String::from("unable to parse endgate.toml")),
+    }
+}
+
+#[partial]
+#[unconfined]
+fn main() {
+    let boot_start = monotonic_now_ns();
+    let signals = match Signals::new(&[Signal::Interrupt, Signal::Terminate, Signal::User1]) {
+        Ok(s) => Some(s),
+        Err(_) => None,
+    };
+
+    let mut config_path = String::from("endgate.toml");
+    let mut key_path = String::from("keys/server_identity_key.pem");
+
+    if let Ok(mut args) = env::try_args() {
+        let _ = args.next();
+        while let Some(arg) = args.next() {
+            if arg.as_str() == "--config" {
+                if let Some(p) = args.next() {
+                    config_path = p;
+                }
+            } else if arg.as_str() == "--key" {
+                if let Some(p) = args.next() {
+                    key_path = p;
+                }
+            }
+        }
+    }
+
+    let file_appender = match RollingRandomAccessFileAppender::new("logs/latest.log", 10) {
+        Ok(a) => Some(a),
+        Err(_) => None,
+    };
+    let logger = Arc::new(Logger::new(
+        Levels::default_info(),
+        TerminalConsoleAppender::new(),
+        file_appender,
+    ));
+    let mut boot_msg = String::from("Starting Endgate ");
+    boot_msg.push_str(PROXY_VERSION_STR);
+    boot_msg.push_str("...");
+    logger.log_now("main", Level::Info, "ProxyServer", boot_msg.as_str());
+
+    let config = match load_or_create_config(config_path.as_str()) {
+        Ok(c) => c,
+        Err(e) => {
+            logger.log_now("main", Level::Error, "ProxyServer", e.as_str());
+            logger.flush();
+            linux::exit_group(1);
+        }
+    };
+    let report = config.validate();
+    if !report.is_valid() {
+        let mut ei: usize = 0;
+        while ei < report.errors.len() {
+            let em = format_validation_error(&report.errors[ei]);
+            logger.log_now("main", Level::Error, "ProxyConfig", em.as_str());
+            ei += 1;
+        }
+        logger.log_now(
+            "main",
+            Level::Error,
+            "ProxyServer",
+            "Your configuration is invalid. Endgate will not start up until the errors are resolved.",
+        );
+        logger.flush();
+        linux::exit_group(1);
+    }
+
+    let online_mode = config.is_online_mode();
+    let opts = ProxyStartOptions {
+        config,
+        config_path: Some(config_path),
+        key_path: Some(key_path),
+        server_key: None,
+        enable_online_keys: online_mode,
+        log_to_stdout: true,
+    };
+    let proxy = match ProxyServer::start_full(opts, Some(Arc::clone(&logger)), signals) {
+        Ok(p) => Arc::new(p),
+        Err(e) => {
+            logger.log_now("main", Level::Error, "ConnectionManager", e.as_str());
+            logger.flush();
+            linux::exit_group(1);
+        }
+    };
+
+    let elapsed_ns = monotonic_now_ns().saturating_sub(boot_start);
+    let mut done_msg = String::from("Done (");
+    done_msg.push_str(format_boot_seconds(elapsed_ns).as_str());
+    done_msg.push_str("s)!");
+    logger.log_now("main", Level::Info, "Endgate", done_msg.as_str());
+
+    let proxy_c = Arc::clone(&proxy);
+    let logger_c = Arc::clone(&logger);
+    let console_h = thread::spawn(move || {
+        run_console_with_signals(&*proxy_c, None, Some(&*logger_c));
+    });
+
+    proxy.join();
+    let _ = console_h.join();
+    logger.log_now("main", Level::Info, "ProxyServer", "Stopping the proxy...");
+    logger.flush();
+}

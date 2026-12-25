@@ -1,0 +1,99 @@
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌
+pub from Rattle.endgate_crypto.specs.Base64 use
+    EachByte, decode_url_safe, encode_url_safe_no_pad
+pub from Rattle.endgate_crypto.specs.Ecdsa use
+    encode_p384_spki_base64, p384_from_spki_base64, sign_es384, verify_es384
+pub from Rattle.endgate_formats.specs.Json use bytes_eq
+from Rattle.endgate_formats.specs.Json use encode_json, json_as_str, json_object_get
+from Rattle.endgate_formats.types use json-JsonValue as JsonValue
+from Rattle.endgate_auth.types use jwt-JsonWebToken as JsonWebToken
+from native.Bool use eqb, ltb
+from native.List use drop, get_or, length, take
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+abbrev pub byte_at : List ℕ → ℕ → ℕ
+byte_at bs idx = get_or bs idx 0
+
+abbrev pub k_alg : List ℕ
+k_alg = [ 97, 108, 103 ]
+
+abbrev pub k_kid : List ℕ
+k_kid = [ 107, 105, 100 ]
+
+abbrev pub k_x5u : List ℕ
+k_x5u = [ 120, 53, 117 ]
+
+abbrev pub s_es384 : List ℕ
+s_es384 = [ 69, 83, 51, 56, 52 ]
+
+abbrev pub json_is_object : JsonValue → Bool
+json_is_object (JsonValue.Object _) = true
+json_is_object _ = false
+
+abbrev pub find_byte_rem : List ℕ → ℕ → ℕ → ℕ → Option ℕ
+find_byte_rem _ _ _ zero = none
+find_byte_rem bs target idx (suc rem) =
+    cond (eqb (get_or bs idx 0) target)
+      (some idx)
+      (find_byte_rem bs target (idx + 1) rem)
+
+abbrev pub find_byte_in : List ℕ → ℕ → ℕ → Option ℕ
+find_byte_in bs target start = find_byte_rem bs target start (length bs - start)
+
+abbrev pub strip_trailing_eq_end : List ℕ → ℕ → ℕ
+strip_trailing_eq_end _ zero = 0
+strip_trailing_eq_end bs (suc n) =
+    cond (eqb (get_or bs n 0) 61)
+      (strip_trailing_eq_end bs n)
+      (suc n)
+
+abbrev pub strip_trailing_eq : List ℕ → List ℕ
+strip_trailing_eq bs = take (strip_trailing_eq_end bs (length bs)) bs
+
+abbrev pub split_jwt_three : List ℕ → Option (List ℕ × List ℕ × List ℕ)
+split_jwt_three tok =
+    elim (find_byte_in tok 46 0) [
+      | none ↦ none
+      | some d1 ↦
+          let p0 = take d1 tok in
+          let rest1 = drop (d1 + 1) tok in
+          elim (find_byte_in rest1 46 0) [
+            | none ↦ none
+            | some d2 ↦
+                let p1 = take d2 rest1 in
+                let p2 = drop (d2 + 1) rest1 in
+                elim (find_byte_in p2 46 0) [
+                  | none ↦ some (p0, p1, p2)
+                  | some _ ↦ none
+                ]
+          ]
+    ]
+
+abbrev pub jwt_str_field : JsonValue → List ℕ → List ℕ
+jwt_str_field obj key =
+    elim (json_object_get obj key) [
+      | none ↦ []
+      | some v ↦
+          elim (json_as_str v) [
+            | none ↦ []
+            | some s ↦ s
+          ]
+    ]
+
+abbrev pub jwt_sign_es384 : List ℕ → JsonValue → JsonValue → Option (List ℕ)
+jwt_sign_es384 secret header claims =
+    let h_b64 = encode_url_safe_no_pad (encode_json header) in
+    let c_b64 = encode_url_safe_no_pad (encode_json claims) in
+    let inp = (h_b64 ++ [ 46 ]) ++ c_b64 in
+    elim (sign_es384 secret inp) [
+      | none ↦ none
+      | some sig ↦ some ((inp ++ [ 46 ]) ++ encode_url_safe_no_pad sig)
+    ]
+
+abbrev pub jwt_verify_es384 : JsonWebToken → List ℕ → List ℕ → Bool
+jwt_verify_es384 jwt vx vy =
+    cond (bytes_eq (jwt_str_field jwt.header k_alg) s_es384)
+      (verify_es384 vx vy jwt.signing_input jwt.signature)
+      false

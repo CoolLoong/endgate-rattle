@@ -1,0 +1,954 @@
+use core::str::FromStr;
+
+ghost { from Rattle.core.specs.Traits.Clone use Equal, always };
+
+pub const MAX_JSON_DEPTH: usize = 128;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JsonErrorKind {
+    UnexpectedEnd,
+    UnexpectedToken,
+    TrailingBytes,
+    DepthExceeded,
+    InvalidString,
+    InvalidEscape,
+    InvalidSurrogate,
+    InvalidNumber,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JsonError {
+    pub kind: JsonErrorKind,
+    pub position: usize,
+}
+
+impl JsonError {
+    pub const fn new(kind: JsonErrorKind, position: usize) -> JsonError
+        ensures { (result.kind ≡ kind) × (result.position ≡ position) }
+    {
+        JsonError { kind, position }
+    }
+
+    pub const fn kind(self) -> JsonErrorKind
+        ensures { result ≡ self.kind }
+    {
+        self.kind
+    }
+
+    pub const fn position(self) -> usize
+        ensures { result ≡ self.position }
+    {
+        self.position
+    }
+}
+
+#[derive(Drop)]
+pub enum JsonValue {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Uint(u64),
+    FloatBits(u64),
+    Str(String),
+    Array(Vec<JsonValue>),
+    Object(Vec<(String, JsonValue)>),
+}
+
+impl Clone for JsonValue {
+    ghost is_clone = { Equal };
+    ghost exact = { always };
+
+    fn clone(&self) -> JsonValue {
+        match self {
+            JsonValue::Null => JsonValue::Null,
+            JsonValue::Bool(b) => JsonValue::Bool(*b),
+            JsonValue::Int(n) => JsonValue::Int(*n),
+            JsonValue::Uint(u) => JsonValue::Uint(*u),
+            JsonValue::FloatBits(bits) => JsonValue::FloatBits(*bits),
+            JsonValue::Str(s) => JsonValue::Str(s.clone()),
+            JsonValue::Array(items) => {
+                let slice = items.as_slice();
+                let mut out: Vec<JsonValue> = Vec::with_capacity(slice.len());
+                let mut i: usize = 0;
+                'clone_arr: while i < slice.len() {
+                    out.push(slice[i].clone());
+                    i += 1;
+                }
+                JsonValue::Array(out)
+            }
+            JsonValue::Object(entries) => {
+                let slice = entries.as_slice();
+                let mut out: Vec<(String, JsonValue)> = Vec::with_capacity(slice.len());
+                let mut i: usize = 0;
+                'clone_obj: while i < slice.len() {
+                    out.push((slice[i].0.clone(), slice[i].1.clone()));
+                    i += 1;
+                }
+                JsonValue::Object(out)
+            }
+        }
+    }
+}
+
+impl PartialEq for JsonValue {
+    ghost eq = { specs.json_eq };
+
+    fn eq(&self, other: &JsonValue) -> bool {
+        match (self, other) {
+            (JsonValue::Null, JsonValue::Null) => true,
+            (JsonValue::Bool(a), JsonValue::Bool(b)) => *a == *b,
+            (JsonValue::Int(a), JsonValue::Int(b)) => *a == *b,
+            (JsonValue::Uint(a), JsonValue::Uint(b)) => *a == *b,
+            (JsonValue::FloatBits(a), JsonValue::FloatBits(b)) => *a == *b,
+            (JsonValue::Str(a), JsonValue::Str(b)) => a.as_str() == b.as_str(),
+            (JsonValue::Array(a), JsonValue::Array(b)) => {
+                let sa = a.as_slice();
+                let sb = b.as_slice();
+                if sa.len() != sb.len() {
+                    return false;
+                }
+                let mut i: usize = 0;
+                'eq_arr: while i < sa.len() {
+                    if !sa[i].eq(&sb[i]) {
+                        return false;
+                    }
+                    i += 1;
+                }
+                true
+            }
+            (JsonValue::Object(a), JsonValue::Object(b)) => {
+                let sa = a.as_slice();
+                let sb = b.as_slice();
+                if sa.len() != sb.len() {
+                    return false;
+                }
+                let mut i: usize = 0;
+                'eq_obj: while i < sa.len() {
+                    if !(sa[i].0.as_str() == sb[i].0.as_str()) {
+                        return false;
+                    }
+                    if !sa[i].1.eq(&sb[i].1) {
+                        return false;
+                    }
+                    i += 1;
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Eq for JsonValue {}
+
+impl JsonValue {
+    pub fn is_null(&self) -> bool
+        ensures { result ≡ specs.json_is_null self.now }
+    {
+        matches!(self, JsonValue::Null)
+    }
+
+    pub fn as_bool(&self) -> Option<bool>
+        ensures { result ≡ specs.json_as_bool self.now }
+    {
+        match self {
+            JsonValue::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+
+    pub fn as_i64(&self) -> Option<i64>
+        ensures { result ≡ specs.json_as_i64 self.now }
+    {
+        match self {
+            JsonValue::Int(n) => Some(*n),
+            JsonValue::Uint(u) => {
+                if *u <= i64::MAX as u64 {
+                    Some(*u as i64)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    pub fn as_u64(&self) -> Option<u64>
+        ensures { result ≡ specs.json_as_u64 self.now }
+    {
+        match self {
+            JsonValue::Uint(u) => Some(*u),
+            JsonValue::Int(n) => {
+                if *n >= 0 {
+                    Some(*n as u64)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    pub fn as_float_bits(&self) -> Option<u64>
+        ensures { result ≡ specs.json_as_float_bits self.now }
+    {
+        match self {
+            JsonValue::FloatBits(bits) => Some(*bits),
+            _ => None,
+        }
+    }
+
+    pub fn as_f64(&self) -> Option<f64>
+        ensures { result ≡ specs.json_as_f64 self.now }
+    {
+        match self {
+            JsonValue::FloatBits(bits) => Some(f64::from_bits(*bits)),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> Option<&str>
+        ensures {
+            elim result [
+              | Some s ↦ specs.json_as_str self.now ≡ Some s.now
+              | None ↦ specs.json_as_str self.now ≡ None
+            ]
+        }
+    {
+        match self {
+            JsonValue::Str(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn as_array(&self) -> Option<&[JsonValue]>
+        ensures {
+            elim result [
+              | Some arr ↦ specs.json_as_array self.now ≡ Some arr.now
+              | None ↦ specs.json_as_array self.now ≡ None
+            ]
+        }
+    {
+        match self {
+            JsonValue::Array(items) => Some(items.as_slice()),
+            _ => None,
+        }
+    }
+
+    pub fn as_object(&self) -> Option<&[(String, JsonValue)]>
+        ensures {
+            elim result [
+              | Some obj ↦ specs.json_as_object self.now ≡ Some obj.now
+              | None ↦ specs.json_as_object self.now ≡ None
+            ]
+        }
+    {
+        match self {
+            JsonValue::Object(entries) => Some(entries.as_slice()),
+            _ => None,
+        }
+    }
+
+    pub fn get(&self, key: &str) -> Option<&JsonValue>
+        ensures {
+            elim result [
+              | Some v ↦ specs.json_object_get self.now key.now ≡ Some v.now
+              | None ↦ specs.json_object_get self.now key.now ≡ None
+            ]
+        }
+    {
+        match self {
+            JsonValue::Object(entries) => {
+                let slice = entries.as_slice();
+                let mut i: usize = 0;
+                'lookup: while i < slice.len() {
+                    if slice[i].0.as_str() == key {
+                        return Some(&slice[i].1);
+                    }
+                    i += 1;
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+}
+
+fn ascii_digit_str(d: u8) -> &'static str
+    ensures { result.now ≡ [ 48 + (d % 10) ] }
+{
+    match d % 10 {
+        0 => "0",
+        1 => "1",
+        2 => "2",
+        3 => "3",
+        4 => "4",
+        5 => "5",
+        6 => "6",
+        7 => "7",
+        8 => "8",
+        _ => "9",
+    }
+}
+
+fn hex_lower_str(d: u8) -> &'static str
+    ensures { result.now ≡ [ specs.hex_lower_byte (d % 16) ] }
+{
+    match d % 16 {
+        0 => "0",
+        1 => "1",
+        2 => "2",
+        3 => "3",
+        4 => "4",
+        5 => "5",
+        6 => "6",
+        7 => "7",
+        8 => "8",
+        9 => "9",
+        10 => "a",
+        11 => "b",
+        12 => "c",
+        13 => "d",
+        14 => "e",
+        _ => "f",
+    }
+}
+
+fn push_u64_fuel(fuel: usize, n: u64, out: &mut String)
+    ensures { out.new ≡ out.old ++ specs.encode_nat_fuel fuel n }
+{
+    if fuel > 0 && n >= 10 {
+        push_u64_fuel(fuel - 1, n / 10, out);
+    }
+    out.push_str(ascii_digit_str((n % 10) as u8));
+}
+
+fn push_i64(n: i64, out: &mut String)
+    ensures { out.new ≡ out.old ++ specs.encode_int_dec n }
+{
+    if n >= 0 {
+        push_u64_fuel(20, n as u64, out);
+    } else {
+        out.push_str("-");
+        let mag = (-(n + 1)) as u64 + 1;
+        push_u64_fuel(20, mag, out);
+    }
+}
+
+fn push_f64_bits(bits: u64, out: &mut String)
+    ensures { out.new ≡ out.old ++ specs.encode_f64_bits bits }
+{
+    let val = f64::from_bits(bits);
+    match core::str::print_float::f64_digits(val) {
+        None => {
+            out.push_str("null");
+        }
+        Some((digits, place)) => {
+            if bits >= 0x8000_0000_0000_0000 {
+                out.push_str("-");
+            }
+            push_u64_fuel(20, digits, out);
+            if place == 309 {
+                out.push_str(".0");
+            } else if place < 309 {
+                out.push_str("e");
+                push_u64_fuel(20, (309 - place) as u64, out);
+            } else {
+                out.push_str("e-");
+                push_u64_fuel(20, (place - 309) as u64, out);
+            }
+        }
+    }
+}
+
+fn push_escaped_char(ch: char, out: &mut String)
+    ensures { out.new ≡ out.old ++ specs.escape_json_bytes (specs.utf8_of_char ch) }
+{
+    match ch as u32 {
+        34 => out.push_str("\\\""),
+        92 => out.push_str("\\\\"),
+        8 => out.push_str("\\b"),
+        12 => out.push_str("\\f"),
+        10 => out.push_str("\\n"),
+        13 => out.push_str("\\r"),
+        9 => out.push_str("\\t"),
+        code if code < 32 => {
+            let b = code as u8;
+            out.push_str("\\u00");
+            out.push_str(hex_lower_str(b / 16));
+            out.push_str(hex_lower_str(b % 16));
+        }
+        _ => out.push(ch),
+    }
+}
+
+fn push_escaped_str(s: &str, out: &mut String)
+    ensures { out.new ≡ out.old ++ specs.escape_json_bytes s.now }
+{
+    let mut chars = s.chars();
+    'escape_loop: while let Some(ch) = chars.next() {
+        push_escaped_char(ch, out);
+    }
+}
+
+fn write_json(val: &JsonValue, out: &mut String)
+    ensures { out.new ≡ out.old ++ specs.encode_json val.now }
+{
+    match val {
+        JsonValue::Null => out.push_str("null"),
+        JsonValue::Bool(b) => {
+            if *b {
+                out.push_str("true");
+            } else {
+                out.push_str("false");
+            }
+        }
+        JsonValue::Int(n) => push_i64(*n, out),
+        JsonValue::Uint(u) => push_u64_fuel(20, *u, out),
+        JsonValue::FloatBits(bits) => push_f64_bits(*bits, out),
+        JsonValue::Str(s) => {
+            out.push_str("\"");
+            push_escaped_str(s.as_str(), out);
+            out.push_str("\"");
+        }
+        JsonValue::Array(items) => {
+            out.push_str("[");
+            let slice = items.as_slice();
+            let mut idx: usize = 0;
+            'arr_items: while idx < slice.len() {
+                if idx > 0 {
+                    out.push_str(",");
+                }
+                write_json(&slice[idx], out);
+                idx += 1;
+            }
+            out.push_str("]");
+        }
+        JsonValue::Object(entries) => {
+            out.push_str("{");
+            let slice = entries.as_slice();
+            let mut idx: usize = 0;
+            'obj_items: while idx < slice.len() {
+                if idx > 0 {
+                    out.push_str(",");
+                }
+                out.push_str("\"");
+                push_escaped_str(slice[idx].0.as_str(), out);
+                out.push_str("\":");
+                write_json(&slice[idx].1, out);
+                idx += 1;
+            }
+            out.push_str("}");
+        }
+    }
+}
+
+pub fn to_json_string(val: &JsonValue) -> String
+    ensures {
+        (result ≡ specs.encode_json val.now)
+        × (0 < length result)
+    }
+{
+    let mut out = String::new();
+    write_json(val, &mut out);
+    out
+}
+
+fn is_json_ws(b: u8) -> bool
+    ensures { result ≡ specs.is_json_ws b }
+{
+    b == 32 || b == 9 || b == 10 || b == 13
+}
+
+fn skip_json_ws(bytes: &[u8], pos: usize) -> usize
+    requires { pos ≤ length bytes.now }
+    ensures {
+        (pos ≤ result)
+        × (result ≤ length bytes.now)
+        × (drop result bytes.now ≡ specs.skip_json_ws_list (drop pos bytes.now))
+    }
+{
+    let mut p = pos;
+    'ws: while p < bytes.len() && is_json_ws(bytes[p]) {
+        p += 1;
+    }
+    p
+}
+
+fn parse_hex_nibble(b: u8) -> Option<u32>
+    ensures { (v : ℕ) → result ≡ Some v → v < 16 }
+{
+    if b >= 48 && b <= 57 {
+        Some((b - 48) as u32)
+    } else if b >= 97 && b <= 102 {
+        Some((b - 97 + 10) as u32)
+    } else if b >= 65 && b <= 70 {
+        Some((b - 65 + 10) as u32)
+    } else {
+        None
+    }
+}
+
+fn parse_hex4(bytes: &[u8], pos: usize) -> Result<u32, JsonError>
+    requires { pos ≤ length bytes.now }
+    ensures {
+        elim result [
+          | Ok code ↦ (pos + 4 ≤ length bytes.now) × (code < 65536)
+          | Err err ↦ (pos ≤ err.position) × (err.position ≤ length bytes.now)
+        ]
+    }
+{
+    if bytes.len() - pos < 4 {
+        return Err(JsonError::new(JsonErrorKind::UnexpectedEnd, bytes.len()));
+    }
+    let Some(h0) = parse_hex_nibble(bytes[pos]) else {
+        return Err(JsonError::new(JsonErrorKind::InvalidEscape, pos));
+    };
+    let Some(h1) = parse_hex_nibble(bytes[pos + 1]) else {
+        return Err(JsonError::new(JsonErrorKind::InvalidEscape, pos + 1));
+    };
+    let Some(h2) = parse_hex_nibble(bytes[pos + 2]) else {
+        return Err(JsonError::new(JsonErrorKind::InvalidEscape, pos + 2));
+    };
+    let Some(h3) = parse_hex_nibble(bytes[pos + 3]) else {
+        return Err(JsonError::new(JsonErrorKind::InvalidEscape, pos + 3));
+    };
+    Ok(h0 * 4096 + h1 * 256 + h2 * 16 + h3)
+}
+
+fn parse_json_string(bytes: &[u8], start: usize) -> Result<(String, usize), JsonError>
+    requires { start < length bytes.now }
+    ensures {
+        elim result [
+          | Ok pair ↦ (start < pair.1) × (pair.1 ≤ length bytes.now)
+          | Err err ↦ (start ≤ err.position) × (err.position ≤ length bytes.now)
+        ]
+    }
+{
+    if bytes[start] != 34 {
+        return Err(JsonError::new(JsonErrorKind::UnexpectedToken, start));
+    }
+    let mut out = String::new();
+    let mut pos = start + 1;
+    'str_loop: while pos < bytes.len() {
+        let b = bytes[pos];
+        if b == 34 {
+            return Ok((out, pos + 1));
+        }
+        if b < 32 {
+            return Err(JsonError::new(JsonErrorKind::InvalidString, pos));
+        }
+        if b == 92 {
+            let esc_pos = pos;
+            pos += 1;
+            if pos >= bytes.len() {
+                return Err(JsonError::new(JsonErrorKind::UnexpectedEnd, pos));
+            }
+            match bytes[pos] {
+                34 => {
+                    out.push_str("\"");
+                    pos += 1;
+                }
+                92 => {
+                    out.push_str("\\");
+                    pos += 1;
+                }
+                47 => {
+                    out.push_str("/");
+                    pos += 1;
+                }
+                98 => {
+                    out.push('\x08');
+                    pos += 1;
+                }
+                102 => {
+                    out.push('\x0c');
+                    pos += 1;
+                }
+                110 => {
+                    out.push_str("\n");
+                    pos += 1;
+                }
+                114 => {
+                    out.push_str("\r");
+                    pos += 1;
+                }
+                116 => {
+                    out.push_str("\t");
+                    pos += 1;
+                }
+                117 => {
+                    pos += 1;
+                    let code = parse_hex4(bytes, pos)?;
+                    pos += 4;
+                    if code >= 0xD800 && code <= 0xDBFF {
+                        if bytes.len() - pos < 2 || bytes[pos] != 92 || bytes[pos + 1] != 117 {
+                            return Err(JsonError::new(JsonErrorKind::InvalidSurrogate, esc_pos));
+                        }
+                        pos += 2;
+                        let low = parse_hex4(bytes, pos)?;
+                        pos += 4;
+                        if low < 0xDC00 || low > 0xDFFF {
+                            return Err(JsonError::new(JsonErrorKind::InvalidSurrogate, esc_pos));
+                        }
+                        let scalar = 0x10000 + (code - 0xD800) * 0x400 + (low - 0xDC00);
+                        let Some(ch) = char::from_u32(scalar) else {
+                            return Err(JsonError::new(JsonErrorKind::InvalidSurrogate, esc_pos));
+                        };
+                        out.push(ch);
+                    } else if code >= 0xDC00 && code <= 0xDFFF {
+                        return Err(JsonError::new(JsonErrorKind::InvalidSurrogate, esc_pos));
+                    } else {
+                        let Some(ch) = char::from_u32(code) else {
+                            return Err(JsonError::new(JsonErrorKind::InvalidEscape, esc_pos));
+                        };
+                        out.push(ch);
+                    }
+                }
+                _ => return Err(JsonError::new(JsonErrorKind::InvalidEscape, esc_pos)),
+            }
+        } else if b < 128 {
+            if let Some(ch) = char::from_u32(b as u32) {
+                out.push(ch);
+            }
+            pos += 1;
+        } else {
+            let tail = bytes.split_at(pos).1;
+            match core::str::first_char(tail) {
+                Ok(ch) => {
+                    let step = ch.len_utf8();
+                    if step == 0 || step > bytes.len() - pos {
+                        return Err(JsonError::new(JsonErrorKind::InvalidString, pos));
+                    }
+                    out.push(ch);
+                    pos += step;
+                }
+                Err(_) => return Err(JsonError::new(JsonErrorKind::InvalidString, pos)),
+            }
+        }
+    }
+    Err(JsonError::new(JsonErrorKind::UnexpectedEnd, bytes.len()))
+}
+
+fn parse_json_number(input: &str, start: usize) -> Result<(JsonValue, usize), JsonError>
+    requires { start < length input.now }
+    ensures {
+        elim result [
+          | Ok pair ↦
+              (start < pair.1)
+              × (pair.1 ≤ length input.now)
+              × (specs.json_depth pair.0 ≡ 0)
+          | Err err ↦ (start ≤ err.position) × (err.position ≤ length input.now)
+        ]
+    }
+{
+    let bytes = input.as_bytes();
+    let mut pos = start;
+    let has_minus = if bytes[pos] == 45 {
+        pos += 1;
+        if pos >= bytes.len() {
+            return Err(JsonError::new(JsonErrorKind::InvalidNumber, start));
+        }
+        true
+    } else {
+        false
+    };
+
+    let digits_start = pos;
+    if bytes[pos] == 48 {
+        pos += 1;
+        if pos < bytes.len() && bytes[pos] >= 48 && bytes[pos] <= 57 {
+            return Err(JsonError::new(JsonErrorKind::InvalidNumber, pos));
+        }
+    } else if bytes[pos] >= 49 && bytes[pos] <= 57 {
+        pos += 1;
+        'int_digits: while pos < bytes.len() && bytes[pos] >= 48 && bytes[pos] <= 57 {
+            pos += 1;
+        }
+    } else {
+        return Err(JsonError::new(JsonErrorKind::InvalidNumber, start));
+    }
+    let digits_end = pos;
+
+    let mut is_float = false;
+    if pos < bytes.len() && bytes[pos] == 46 {
+        is_float = true;
+        pos += 1;
+        if pos >= bytes.len() || bytes[pos] < 48 || bytes[pos] > 57 {
+            return Err(JsonError::new(JsonErrorKind::InvalidNumber, pos));
+        }
+        pos += 1;
+        'frac_digits: while pos < bytes.len() && bytes[pos] >= 48 && bytes[pos] <= 57 {
+            pos += 1;
+        }
+    }
+
+    if pos < bytes.len() && (bytes[pos] == 101 || bytes[pos] == 69) {
+        is_float = true;
+        pos += 1;
+        if pos < bytes.len() && (bytes[pos] == 43 || bytes[pos] == 45) {
+            pos += 1;
+        }
+        if pos >= bytes.len() || bytes[pos] < 48 || bytes[pos] > 57 {
+            return Err(JsonError::new(JsonErrorKind::InvalidNumber, pos));
+        }
+        pos += 1;
+        'exp_digits: while pos < bytes.len() && bytes[pos] >= 48 && bytes[pos] <= 57 {
+            pos += 1;
+        }
+    }
+
+    if !is_float {
+        let mut mag: u64 = 0;
+        let mut overflow = false;
+        let mut idx = digits_start;
+        'acc_int: while idx < digits_end {
+            let d = if bytes[idx] >= 48 {
+                (bytes[idx] - 48) as u64
+            } else {
+                0
+            };
+            if mag > (u64::MAX - d) / 10 {
+                overflow = true;
+            } else {
+                mag = mag * 10 + d;
+            }
+            idx += 1;
+        }
+        if !overflow {
+            if has_minus {
+                if mag == 0 {
+                    return Ok((JsonValue::Int(0), pos));
+                } else if mag <= i64::MAX as u64 {
+                    return Ok((JsonValue::Int(-(mag as i64)), pos));
+                } else if mag == (i64::MAX as u64) + 1 {
+                    return Ok((JsonValue::Int(i64::MIN), pos));
+                }
+            } else if mag <= i64::MAX as u64 {
+                return Ok((JsonValue::Int(mag as i64), pos));
+            } else {
+                return Ok((JsonValue::Uint(mag), pos));
+            }
+        }
+    }
+
+    if !input.is_char_boundary(start) {
+        return Err(JsonError::new(JsonErrorKind::InvalidNumber, start));
+    }
+    let after_start = input.split_at(start).1;
+    let span_len = pos - start;
+    if !after_start.is_char_boundary(span_len) {
+        return Err(JsonError::new(JsonErrorKind::InvalidNumber, pos));
+    }
+    let token = after_start.split_at(span_len).0;
+    match f64::from_str(token) {
+        Ok(val) => {
+            if val.is_finite() {
+                Ok((JsonValue::FloatBits(val.to_bits()), pos))
+            } else {
+                Err(JsonError::new(JsonErrorKind::InvalidNumber, start))
+            }
+        }
+        Err(_) => Err(JsonError::new(JsonErrorKind::InvalidNumber, start)),
+    }
+}
+
+fn parse_json_value(
+    input: &str,
+    pos: usize,
+    depth: usize,
+) -> Result<(JsonValue, usize), JsonError>
+    requires { pos ≤ length input.now }
+    ensures bounds {
+        elim result [
+          | Ok pair ↦
+              (pos < pair.1)
+              × (pair.1 ≤ length input.now)
+              × (depth ≤ 128)
+              × (specs.json_depth pair.0 + depth ≤ 128)
+          | Err err ↦ (pos ≤ err.position) × (err.position ≤ length input.now)
+        ]
+    }
+    ensures null_lit {
+        (depth ≤ 128) × (drop pos input.now ≡ [ 110, 117, 108, 108 ]) →
+        result ≡ Ok (specs.json_null, pos + 4)
+    }
+    ensures true_lit {
+        (depth ≤ 128) × (drop pos input.now ≡ [ 116, 114, 117, 101 ]) →
+        result ≡ Ok (specs.json_bool true, pos + 4)
+    }
+    ensures false_lit {
+        (depth ≤ 128) × (drop pos input.now ≡ [ 102, 97, 108, 115, 101 ]) →
+        result ≡ Ok (specs.json_bool false, pos + 5)
+    }
+    ensures empty_arr_lit {
+        (depth < 128) × (drop pos input.now ≡ [ 91, 93 ]) →
+        result ≡ Ok (specs.json_empty_array, pos + 2)
+    }
+    ensures empty_obj_lit {
+        (depth < 128) × (drop pos input.now ≡ [ 123, 125 ]) →
+        result ≡ Ok (specs.json_empty_object, pos + 2)
+    }
+{
+    let bytes = input.as_bytes();
+    let p = skip_json_ws(bytes, pos);
+    if p >= bytes.len() {
+        return Err(JsonError::new(JsonErrorKind::UnexpectedEnd, p));
+    }
+    if depth > MAX_JSON_DEPTH {
+        return Err(JsonError::new(JsonErrorKind::DepthExceeded, p));
+    }
+
+    match bytes[p] {
+        110 => {
+            if bytes.len() - p >= 4
+                && bytes[p + 1] == 117
+                && bytes[p + 2] == 108
+                && bytes[p + 3] == 108
+            {
+                Ok((JsonValue::Null, p + 4))
+            } else {
+                Err(JsonError::new(JsonErrorKind::UnexpectedToken, p))
+            }
+        }
+        116 => {
+            if bytes.len() - p >= 4
+                && bytes[p + 1] == 114
+                && bytes[p + 2] == 117
+                && bytes[p + 3] == 101
+            {
+                Ok((JsonValue::Bool(true), p + 4))
+            } else {
+                Err(JsonError::new(JsonErrorKind::UnexpectedToken, p))
+            }
+        }
+        102 => {
+            if bytes.len() - p >= 5
+                && bytes[p + 1] == 97
+                && bytes[p + 2] == 108
+                && bytes[p + 3] == 115
+                && bytes[p + 4] == 101
+            {
+                Ok((JsonValue::Bool(false), p + 5))
+            } else {
+                Err(JsonError::new(JsonErrorKind::UnexpectedToken, p))
+            }
+        }
+        34 => {
+            let (s, next) = parse_json_string(bytes, p)?;
+            Ok((JsonValue::Str(s), next))
+        }
+        91 => {
+            if depth >= MAX_JSON_DEPTH {
+                return Err(JsonError::new(JsonErrorKind::DepthExceeded, p));
+            }
+            let mut items: Vec<JsonValue> = Vec::new();
+            let mut cur = skip_json_ws(bytes, p + 1);
+            if cur >= bytes.len() {
+                return Err(JsonError::new(JsonErrorKind::UnexpectedEnd, cur));
+            }
+            if bytes[cur] == 93 {
+                return Ok((JsonValue::Array(items), cur + 1));
+            }
+            'arr_loop: while cur < bytes.len() {
+                let (item, after_item) = parse_json_value(input, cur, depth + 1)?;
+                items.push(item);
+                let next_ws = skip_json_ws(bytes, after_item);
+                if next_ws >= bytes.len() {
+                    return Err(JsonError::new(JsonErrorKind::UnexpectedEnd, next_ws));
+                }
+                if bytes[next_ws] == 93 {
+                    return Ok((JsonValue::Array(items), next_ws + 1));
+                }
+                if bytes[next_ws] != 44 {
+                    return Err(JsonError::new(JsonErrorKind::UnexpectedToken, next_ws));
+                }
+                cur = next_ws + 1;
+                if cur >= bytes.len() {
+                    return Err(JsonError::new(JsonErrorKind::UnexpectedEnd, cur));
+                }
+            }
+            Err(JsonError::new(JsonErrorKind::UnexpectedEnd, bytes.len()))
+        }
+        123 => {
+            if depth >= MAX_JSON_DEPTH {
+                return Err(JsonError::new(JsonErrorKind::DepthExceeded, p));
+            }
+            let mut entries: Vec<(String, JsonValue)> = Vec::new();
+            let mut cur = skip_json_ws(bytes, p + 1);
+            if cur >= bytes.len() {
+                return Err(JsonError::new(JsonErrorKind::UnexpectedEnd, cur));
+            }
+            if bytes[cur] == 125 {
+                return Ok((JsonValue::Object(entries), cur + 1));
+            }
+            'obj_loop: while cur < bytes.len() {
+                let key_pos = skip_json_ws(bytes, cur);
+                if key_pos >= bytes.len() {
+                    return Err(JsonError::new(JsonErrorKind::UnexpectedEnd, key_pos));
+                }
+                if bytes[key_pos] != 34 {
+                    return Err(JsonError::new(JsonErrorKind::UnexpectedToken, key_pos));
+                }
+                let (key, after_key) = parse_json_string(bytes, key_pos)?;
+                let colon_pos = skip_json_ws(bytes, after_key);
+                if colon_pos >= bytes.len() {
+                    return Err(JsonError::new(JsonErrorKind::UnexpectedEnd, colon_pos));
+                }
+                if bytes[colon_pos] != 58 {
+                    return Err(JsonError::new(JsonErrorKind::UnexpectedToken, colon_pos));
+                }
+                let (val, after_val) = parse_json_value(input, colon_pos + 1, depth + 1)?;
+                entries.push((key, val));
+                let next_ws = skip_json_ws(bytes, after_val);
+                if next_ws >= bytes.len() {
+                    return Err(JsonError::new(JsonErrorKind::UnexpectedEnd, next_ws));
+                }
+                if bytes[next_ws] == 125 {
+                    return Ok((JsonValue::Object(entries), next_ws + 1));
+                }
+                if bytes[next_ws] != 44 {
+                    return Err(JsonError::new(JsonErrorKind::UnexpectedToken, next_ws));
+                }
+                cur = next_ws + 1;
+                if cur >= bytes.len() {
+                    return Err(JsonError::new(JsonErrorKind::UnexpectedEnd, cur));
+                }
+            }
+            Err(JsonError::new(JsonErrorKind::UnexpectedEnd, bytes.len()))
+        }
+        b if b == 45 || (b >= 48 && b <= 57) => parse_json_number(input, p),
+        _ => Err(JsonError::new(JsonErrorKind::UnexpectedToken, p)),
+    }
+}
+
+pub fn parse_json(input: &str) -> Result<JsonValue, JsonError>
+    ensures bounds {
+        elim result [
+          | Ok val ↦ (0 < length input.now) × (specs.json_depth val ≤ 128)
+          | Err err ↦ err.position ≤ length input.now
+        ]
+    }
+    ensures null_lit {
+        input.now ≡ specs.encode_json specs.json_null → result ≡ Ok specs.json_null
+    }
+    ensures true_lit {
+        input.now ≡ specs.encode_json (specs.json_bool true) → result ≡ Ok (specs.json_bool true)
+    }
+    ensures false_lit {
+        input.now ≡ specs.encode_json (specs.json_bool false) → result ≡ Ok (specs.json_bool false)
+    }
+    ensures empty_arr_lit {
+        input.now ≡ specs.encode_json specs.json_empty_array → result ≡ Ok specs.json_empty_array
+    }
+    ensures empty_obj_lit {
+        input.now ≡ specs.encode_json specs.json_empty_object → result ≡ Ok specs.json_empty_object
+    }
+{
+    let (val, end_pos) = parse_json_value(input, 0, 0)?;
+    let tail_pos = skip_json_ws(input.as_bytes(), end_pos);
+    if tail_pos != input.len() {
+        return Err(JsonError::new(JsonErrorKind::TrailingBytes, tail_pos));
+    }
+    Ok(val)
+}

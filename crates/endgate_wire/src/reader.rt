@@ -1,0 +1,641 @@
+use crate::{
+    BStr, Bytes, Error, ErrorKind, Result, count_bound, read_u8_at, read_uvarint32_at,
+    read_uvarint64_at, slice_range, zigzag_decode32, zigzag_decode64,
+};
+
+ghost { from native.List use get_elem? as item_at };
+ghost { from Rattle.core.specs.Numbers.Bits use of_big_endian, of_little_endian, to_f32 };
+ghost { from Rattle.core.specs.Numbers.Int use signed };
+ghost { from Rattle.endgate_wire.types use Error, ErrorKind };
+ghost { from RattleIeee.Bits use of_bits };
+ghost { from RattleIeee.Float use binary64 };
+ghost { from RattleIntegers.Integer use pos, ◌<ℤ◌, ◌≤ℤ◌ };
+
+#[derive(Drop)]
+pub struct Reader<'a> {
+    pub(crate) buf: &'a Bytes,
+    pub(crate) pos: usize,
+    ghost pos_valid: { pos ≤ length buf.now },
+}
+
+impl<'a> Reader<'a> {
+    pub fn new(buf: &'a Bytes) -> Reader<'a>
+        ensures { (result.buf ≡ buf) × (result.pos ≡ 0) }
+    {
+        Reader { buf, pos: 0 }
+    }
+
+    pub fn remaining(&self) -> usize
+        ensures { result ≡ length self.now.buf.now - self.now.pos }
+    {
+        self.buf.len() - self.pos
+    }
+
+    pub fn position(&self) -> usize
+        ensures { result ≡ self.now.pos }
+    {
+        self.pos
+    }
+
+    pub fn error(&self, kind: ErrorKind) -> Error
+        ensures { result ≡ record { kind = kind; position = self.now.pos } }
+    {
+        Error::new(kind, self.pos)
+    }
+
+    pub fn finish(&self) -> Result<()>
+        ensures ok { result ≡ Ok tt → length self.now.buf.now ≡ self.now.pos }
+        ensures err {
+            (e : Error) → result ≡ Err e →
+            (self.now.pos < length self.now.buf.now)
+            × (e ≡ record { kind = ErrorKind.TrailingBytes; position = self.now.pos })
+        }
+    {
+        if self.remaining() == 0 {
+            Ok(())
+        } else {
+            Err(self.error(ErrorKind::TrailingBytes))
+        }
+    }
+
+    fn take2(&mut self) -> Result<[u8; 2]>
+        ensures {
+            (self.new.buf ≡ self.old.buf)
+            × (self.old.pos ≤ self.new.pos)
+            × (self.new.pos ≤ length self.old.buf.now)
+            × ((v : _) → result ≡ Ok v →
+                (self.new.pos ≡ self.old.pos + 2)
+                × (v ≡ take 2 (drop self.old.pos self.old.buf.now)))
+            × ((e : Error) → result ≡ Err e → length self.old.buf.now < self.old.pos + 2)
+        }
+    {
+        let raw = self.buf.as_slice();
+        match slice_range(raw.len(), self.pos, 2) {
+            Some(end) => {
+                let p = self.pos;
+                let out = [raw[p], raw[p + 1]];
+                self.pos = end;
+                Ok(out)
+            }
+            None => Err(self.error(ErrorKind::UnexpectedEnd)),
+        }
+    }
+
+    fn take4(&mut self) -> Result<[u8; 4]>
+        ensures {
+            (self.new.buf ≡ self.old.buf)
+            × (self.old.pos ≤ self.new.pos)
+            × (self.new.pos ≤ length self.old.buf.now)
+            × ((v : _) → result ≡ Ok v →
+                (self.new.pos ≡ self.old.pos + 4)
+                × (v ≡ take 4 (drop self.old.pos self.old.buf.now)))
+            × ((e : Error) → result ≡ Err e → length self.old.buf.now < self.old.pos + 4)
+        }
+    {
+        let raw = self.buf.as_slice();
+        match slice_range(raw.len(), self.pos, 4) {
+            Some(end) => {
+                let p = self.pos;
+                let out = [raw[p], raw[p + 1], raw[p + 2], raw[p + 3]];
+                self.pos = end;
+                Ok(out)
+            }
+            None => Err(self.error(ErrorKind::UnexpectedEnd)),
+        }
+    }
+
+    fn take8(&mut self) -> Result<[u8; 8]>
+        ensures {
+            (self.new.buf ≡ self.old.buf)
+            × (self.old.pos ≤ self.new.pos)
+            × (self.new.pos ≤ length self.old.buf.now)
+            × ((v : _) → result ≡ Ok v →
+                (self.new.pos ≡ self.old.pos + 8)
+                × (v ≡ take 8 (drop self.old.pos self.old.buf.now)))
+            × ((e : Error) → result ≡ Err e → length self.old.buf.now < self.old.pos + 8)
+        }
+    {
+        let raw = self.buf.as_slice();
+        match slice_range(raw.len(), self.pos, 8) {
+            Some(end) => {
+                let p = self.pos;
+                let out = [
+                    raw[p],
+                    raw[p + 1],
+                    raw[p + 2],
+                    raw[p + 3],
+                    raw[p + 4],
+                    raw[p + 5],
+                    raw[p + 6],
+                    raw[p + 7],
+                ];
+                self.pos = end;
+                Ok(out)
+            }
+            None => Err(self.error(ErrorKind::UnexpectedEnd)),
+        }
+    }
+
+    pub fn u8(&mut self) -> Result<u8>
+        ensures {
+            (self.new.buf ≡ self.old.buf)
+            × (self.old.pos ≤ self.new.pos)
+            × (self.new.pos ≤ length self.old.buf.now)
+            × ((v : _) → result ≡ Ok v →
+                (self.old.pos < self.new.pos)
+                × (self.new.pos ≡ self.old.pos + 1)
+                × (item_at self.old.buf.now self.old.pos ≡ Some v))
+            × ((e : Error) → result ≡ Err e →
+                (length self.old.buf.now ≤ self.old.pos)
+                × (self.new.pos ≡ self.old.pos))
+        }
+    {
+        match read_u8_at(self.buf.as_slice(), self.pos) {
+            Some((v, next)) => {
+                self.pos = next;
+                Ok(v)
+            }
+            None => Err(self.error(ErrorKind::UnexpectedEnd)),
+        }
+    }
+
+    pub fn i8(&mut self) -> Result<i8>
+        ensures {
+            (self.new.buf ≡ self.old.buf)
+            × (self.old.pos ≤ self.new.pos)
+            × (self.new.pos ≤ length self.old.buf.now)
+            × ((v : _) → result ≡ Ok v →
+                (self.old.pos < self.new.pos)
+                × (self.new.pos ≡ self.old.pos + 1)
+                × ((b : ℕ) → item_at self.old.buf.now self.old.pos ≡ Some b → v ≡ signed 8 b))
+        }
+    {
+        Ok(self.u8()?.cast_signed())
+    }
+
+    pub fn bool(&mut self) -> Result<bool>
+        ensures {
+            (self.new.buf ≡ self.old.buf)
+            × (self.old.pos ≤ self.new.pos)
+            × (self.new.pos ≤ length self.old.buf.now)
+            × ((v : _) → result ≡ Ok v →
+                (self.old.pos < self.new.pos)
+                × (self.new.pos ≡ self.old.pos + 1)
+                × ((b : ℕ) → item_at self.old.buf.now self.old.pos ≡ Some b → (v ≡ true ↔ ¬ (b ≡ 0))))
+        }
+    {
+        Ok(self.u8()? != 0)
+    }
+
+    pub fn u16(&mut self) -> Result<u16>
+        ensures {
+            (self.new.buf ≡ self.old.buf)
+            × (self.old.pos ≤ self.new.pos)
+            × (self.new.pos ≤ length self.old.buf.now)
+            × ((v : _) → result ≡ Ok v →
+                (self.old.pos < self.new.pos)
+                × (self.new.pos ≡ self.old.pos + 2)
+                × (v ≡ of_little_endian (take 2 (drop self.old.pos self.old.buf.now))))
+        }
+    {
+        Ok(u16::from_le_bytes(self.take2()?))
+    }
+
+    pub fn i16(&mut self) -> Result<i16>
+        ensures {
+            (self.new.buf ≡ self.old.buf)
+            × (self.old.pos ≤ self.new.pos)
+            × (self.new.pos ≤ length self.old.buf.now)
+            × ((v : _) → result ≡ Ok v →
+                (self.old.pos < self.new.pos)
+                × (self.new.pos ≡ self.old.pos + 2)
+                × (v ≡ signed 16 (of_little_endian (take 2 (drop self.old.pos self.old.buf.now)))))
+        }
+    {
+        Ok(i16::from_le_bytes(self.take2()?))
+    }
+
+    pub fn u32(&mut self) -> Result<u32>
+        ensures {
+            (self.new.buf ≡ self.old.buf)
+            × (self.old.pos ≤ self.new.pos)
+            × (self.new.pos ≤ length self.old.buf.now)
+            × ((v : _) → result ≡ Ok v →
+                (self.old.pos < self.new.pos)
+                × (self.new.pos ≡ self.old.pos + 4)
+                × (v ≡ of_little_endian (take 4 (drop self.old.pos self.old.buf.now))))
+        }
+    {
+        Ok(u32::from_le_bytes(self.take4()?))
+    }
+
+    pub fn i32(&mut self) -> Result<i32>
+        ensures {
+            (self.new.buf ≡ self.old.buf)
+            × (self.old.pos ≤ self.new.pos)
+            × (self.new.pos ≤ length self.old.buf.now)
+            × ((v : _) → result ≡ Ok v →
+                (self.old.pos < self.new.pos)
+                × (self.new.pos ≡ self.old.pos + 4)
+                × (v ≡ signed 32 (of_little_endian (take 4 (drop self.old.pos self.old.buf.now)))))
+        }
+    {
+        Ok(i32::from_le_bytes(self.take4()?))
+    }
+
+    pub fn u64(&mut self) -> Result<u64>
+        ensures {
+            (self.new.buf ≡ self.old.buf)
+            × (self.old.pos ≤ self.new.pos)
+            × (self.new.pos ≤ length self.old.buf.now)
+            × ((v : _) → result ≡ Ok v →
+                (self.old.pos < self.new.pos)
+                × (self.new.pos ≡ self.old.pos + 8)
+                × (v ≡ of_little_endian (take 8 (drop self.old.pos self.old.buf.now))))
+        }
+    {
+        Ok(u64::from_le_bytes(self.take8()?))
+    }
+
+    pub fn i64(&mut self) -> Result<i64>
+        ensures {
+            (self.new.buf ≡ self.old.buf)
+            × (self.old.pos ≤ self.new.pos)
+            × (self.new.pos ≤ length self.old.buf.now)
+            × ((v : _) → result ≡ Ok v →
+                (self.old.pos < self.new.pos)
+                × (self.new.pos ≡ self.old.pos + 8)
+                × (v ≡ signed 64 (of_little_endian (take 8 (drop self.old.pos self.old.buf.now)))))
+        }
+    {
+        Ok(i64::from_le_bytes(self.take8()?))
+    }
+
+    pub fn f32(&mut self) -> Result<f32>
+        ensures {
+            (self.new.buf ≡ self.old.buf)
+            × (self.old.pos ≤ self.new.pos)
+            × (self.new.pos ≤ length self.old.buf.now)
+            × ((v : _) → result ≡ Ok v →
+                (self.old.pos < self.new.pos)
+                × (self.new.pos ≡ self.old.pos + 4)
+                × (v ≡ to_f32 (of_little_endian (take 4 (drop self.old.pos self.old.buf.now)))))
+        }
+    {
+        Ok(f32::from_le_bytes(self.take4()?))
+    }
+
+    pub fn f64(&mut self) -> Result<f64>
+        ensures {
+            (self.new.buf ≡ self.old.buf)
+            × (self.old.pos ≤ self.new.pos)
+            × (self.new.pos ≤ length self.old.buf.now)
+            × ((v : _) → result ≡ Ok v →
+                (self.old.pos < self.new.pos)
+                × (self.new.pos ≡ self.old.pos + 8)
+                × (v ≡ of_bits binary64 (of_little_endian (take 8 (drop self.old.pos self.old.buf.now)))))
+        }
+    {
+        Ok(f64::from_le_bytes(self.take8()?))
+    }
+
+    pub fn u16_be(&mut self) -> Result<u16>
+        ensures {
+            (self.new.buf ≡ self.old.buf)
+            × (self.old.pos ≤ self.new.pos)
+            × (self.new.pos ≤ length self.old.buf.now)
+            × ((v : _) → result ≡ Ok v →
+                (self.old.pos < self.new.pos)
+                × (self.new.pos ≡ self.old.pos + 2)
+                × (v ≡ of_big_endian (take 2 (drop self.old.pos self.old.buf.now))))
+        }
+    {
+        Ok(u16::from_be_bytes(self.take2()?))
+    }
+
+    pub fn i16_be(&mut self) -> Result<i16>
+        ensures {
+            (self.new.buf ≡ self.old.buf)
+            × (self.old.pos ≤ self.new.pos)
+            × (self.new.pos ≤ length self.old.buf.now)
+            × ((v : _) → result ≡ Ok v →
+                (self.old.pos < self.new.pos)
+                × (self.new.pos ≡ self.old.pos + 2)
+                × (v ≡ signed 16 (of_big_endian (take 2 (drop self.old.pos self.old.buf.now)))))
+        }
+    {
+        Ok(i16::from_be_bytes(self.take2()?))
+    }
+
+    pub fn u32_be(&mut self) -> Result<u32>
+        ensures {
+            (self.new.buf ≡ self.old.buf)
+            × (self.old.pos ≤ self.new.pos)
+            × (self.new.pos ≤ length self.old.buf.now)
+            × ((v : _) → result ≡ Ok v →
+                (self.old.pos < self.new.pos)
+                × (self.new.pos ≡ self.old.pos + 4)
+                × (v ≡ of_big_endian (take 4 (drop self.old.pos self.old.buf.now))))
+        }
+    {
+        Ok(u32::from_be_bytes(self.take4()?))
+    }
+
+    pub fn i32_be(&mut self) -> Result<i32>
+        ensures {
+            (self.new.buf ≡ self.old.buf)
+            × (self.old.pos ≤ self.new.pos)
+            × (self.new.pos ≤ length self.old.buf.now)
+            × ((v : _) → result ≡ Ok v →
+                (self.old.pos < self.new.pos)
+                × (self.new.pos ≡ self.old.pos + 4)
+                × (v ≡ signed 32 (of_big_endian (take 4 (drop self.old.pos self.old.buf.now)))))
+        }
+    {
+        Ok(i32::from_be_bytes(self.take4()?))
+    }
+
+    pub fn u64_be(&mut self) -> Result<u64>
+        ensures {
+            (self.new.buf ≡ self.old.buf)
+            × (self.old.pos ≤ self.new.pos)
+            × (self.new.pos ≤ length self.old.buf.now)
+            × ((v : _) → result ≡ Ok v →
+                (self.old.pos < self.new.pos)
+                × (self.new.pos ≡ self.old.pos + 8)
+                × (v ≡ of_big_endian (take 8 (drop self.old.pos self.old.buf.now))))
+        }
+    {
+        Ok(u64::from_be_bytes(self.take8()?))
+    }
+
+    pub fn i64_be(&mut self) -> Result<i64>
+        ensures {
+            (self.new.buf ≡ self.old.buf)
+            × (self.old.pos ≤ self.new.pos)
+            × (self.new.pos ≤ length self.old.buf.now)
+            × ((v : _) → result ≡ Ok v →
+                (self.old.pos < self.new.pos)
+                × (self.new.pos ≡ self.old.pos + 8)
+                × (v ≡ signed 64 (of_big_endian (take 8 (drop self.old.pos self.old.buf.now)))))
+        }
+    {
+        Ok(i64::from_be_bytes(self.take8()?))
+    }
+
+    pub fn uvarint32(&mut self) -> Result<u32>
+        ensures {
+            (self.new.buf ≡ self.old.buf)
+            × (self.old.pos ≤ self.new.pos)
+            × (self.new.pos ≤ length self.old.buf.now)
+            × ((v : _) → result ≡ Ok v →
+                (self.old.pos < self.new.pos)
+                × (specs.decode_uvarint32 (drop self.old.pos self.old.buf.now) ≡ Some (v, self.new.pos - self.old.pos)))
+            × ((e : Error) → result ≡ Err e →
+                specs.decode_uvarint32 (drop self.old.pos self.old.buf.now) ≡ None)
+        }
+    {
+        match read_uvarint32_at(self.buf.as_slice(), self.pos) {
+            Ok((v, next)) => {
+                self.pos = next;
+                Ok(v)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub fn uvarint64(&mut self) -> Result<u64>
+        ensures {
+            (self.new.buf ≡ self.old.buf)
+            × (self.old.pos ≤ self.new.pos)
+            × (self.new.pos ≤ length self.old.buf.now)
+            × ((v : _) → result ≡ Ok v →
+                (self.old.pos < self.new.pos)
+                × (specs.decode_uvarint64 (drop self.old.pos self.old.buf.now) ≡ Some (v, self.new.pos - self.old.pos)))
+            × ((e : Error) → result ≡ Err e →
+                specs.decode_uvarint64 (drop self.old.pos self.old.buf.now) ≡ None)
+        }
+    {
+        match read_uvarint64_at(self.buf.as_slice(), self.pos) {
+            Ok((v, next)) => {
+                self.pos = next;
+                Ok(v)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub fn varint32(&mut self) -> Result<i32>
+        ensures {
+            (self.new.buf ≡ self.old.buf)
+            × (self.old.pos ≤ self.new.pos)
+            × (self.new.pos ≤ length self.old.buf.now)
+            × ((v : _) → result ≡ Ok v →
+                (self.old.pos < self.new.pos)
+                × (specs.decode_uvarint32 (drop self.old.pos self.old.buf.now)
+                    ≡ Some (specs.zigzag v, self.new.pos - self.old.pos)))
+        }
+    {
+        let raw = self.uvarint32()?;
+        Ok(zigzag_decode32(raw))
+    }
+
+    pub fn varint64(&mut self) -> Result<i64>
+        ensures {
+            (self.new.buf ≡ self.old.buf)
+            × (self.old.pos ≤ self.new.pos)
+            × (self.new.pos ≤ length self.old.buf.now)
+            × ((v : _) → result ≡ Ok v →
+                (self.old.pos < self.new.pos)
+                × (specs.decode_uvarint64 (drop self.old.pos self.old.buf.now)
+                    ≡ Some (specs.zigzag v, self.new.pos - self.old.pos)))
+        }
+    {
+        let raw = self.uvarint64()?;
+        Ok(zigzag_decode64(raw))
+    }
+
+    pub fn slice(&mut self, len: usize) -> Result<Bytes>
+        ensures {
+            (self.new.buf ≡ self.old.buf)
+            × (self.old.pos ≤ self.new.pos)
+            × (self.new.pos ≤ length self.old.buf.now)
+            × ((s : List ℕ) → result ≡ Ok s →
+                (self.old.pos + len ≤ length self.old.buf.now)
+                × (self.new.pos ≡ self.old.pos + len)
+                × (s ≡ take len (drop self.old.pos self.old.buf.now)))
+            × ((e : Error) → result ≡ Err e →
+                (length self.old.buf.now < self.old.pos + len)
+                × (self.new.pos ≡ self.old.pos))
+        }
+    {
+        match slice_range(self.buf.len(), self.pos, len) {
+            Some(end) => {
+                let out = self.buf.slice(self.pos, end);
+                self.pos = end;
+                Ok(out)
+            }
+            None => Err(self.error(ErrorKind::UnexpectedEnd)),
+        }
+    }
+
+    pub fn bytes(&mut self) -> Result<Bytes>
+        ensures {
+            (self.new.buf ≡ self.old.buf)
+            × (self.old.pos ≤ self.new.pos)
+            × (self.new.pos ≤ length self.old.buf.now)
+            × ((v : _) → result ≡ Ok v →
+                (self.old.pos < self.new.pos)
+                × (v ≡ take (length v) (drop (self.new.pos - length v) self.old.buf.now)))
+        }
+    {
+        let len = self.uvarint32()? as usize;
+        self.slice(len)
+    }
+
+    pub fn str(&mut self) -> Result<BStr>
+        ensures {
+            (self.new.buf ≡ self.old.buf)
+            × (self.old.pos ≤ self.new.pos)
+            × (self.new.pos ≤ length self.old.buf.now)
+            × ((v : _) → result ≡ Ok v →
+                (self.old.pos < self.new.pos)
+                × (v ≡ take (length v) (drop (self.new.pos - length v) self.old.buf.now)))
+        }
+    {
+        Ok(BStr::from_bytes(self.bytes()?))
+    }
+
+    pub fn count(&self, claimed: u64, min_size: usize) -> Result<usize>
+        ensures ok {
+            (n : ℕ) → result ≡ Ok n →
+            (n ≡ claimed)
+            × (min_size ≡ 0 → n ≤ 1024)
+            × (0 < min_size → n ≤ (length self.now.buf.now - self.now.pos) / min_size)
+        }
+        ensures err {
+            (e : Error) → result ≡ Err e →
+            (e ≡ record { kind = ErrorKind.TooMany; position = self.now.pos })
+            × (((min_size ≡ 0) × (1024 < claimed))
+                ⊎ ((0 < min_size) × ((length self.now.buf.now - self.now.pos) / min_size < claimed)))
+        }
+    {
+        match count_bound(self.remaining(), claimed, min_size) {
+            Some(n) => Ok(n),
+            None => Err(self.error(ErrorKind::TooMany)),
+        }
+    }
+
+    pub fn narrow_u32_to_u8(&mut self, value: Result<u32>, at: usize) -> Result<u8>
+        ensures {
+            (self.new.buf ≡ self.old.buf)
+            × (self.new.pos ≡ self.old.pos)
+            × ((v : ℕ) → result ≡ Ok v → (value ≡ Ok v) × (v ≤ 255))
+        }
+    {
+        let v = value?;
+        if v <= 255 {
+            Ok(v as u8)
+        } else {
+            Err(Error::new(ErrorKind::OutOfRange, at))
+        }
+    }
+
+    pub fn narrow_uvarint32_to_u8(&mut self) -> Result<u8>
+        ensures {
+            (self.new.buf ≡ self.old.buf)
+            × (self.old.pos ≤ self.new.pos)
+            × (self.new.pos ≤ length self.old.buf.now)
+            × ((v : ℕ) → result ≡ Ok v →
+                specs.decode_uvarint32 (drop self.old.pos self.old.buf.now) ≡ Some (v, self.new.pos - self.old.pos))
+        }
+    {
+        let at = self.pos;
+        let v = self.uvarint32()?;
+        if v <= 255 {
+            Ok(v as u8)
+        } else {
+            Err(Error::new(ErrorKind::OutOfRange, at))
+        }
+    }
+
+    pub fn narrow_uvarint32_to_u16(&mut self) -> Result<u16>
+        ensures {
+            (self.new.buf ≡ self.old.buf)
+            × (self.old.pos ≤ self.new.pos)
+            × (self.new.pos ≤ length self.old.buf.now)
+            × ((v : ℕ) → result ≡ Ok v →
+                specs.decode_uvarint32 (drop self.old.pos self.old.buf.now) ≡ Some (v, self.new.pos - self.old.pos))
+        }
+    {
+        let at = self.pos;
+        let v = self.uvarint32()?;
+        if v <= 65535 {
+            Ok(v as u16)
+        } else {
+            Err(Error::new(ErrorKind::OutOfRange, at))
+        }
+    }
+
+    pub fn fit_i32_to_usize(&self, value: i32) -> Result<usize>
+        ensures {
+            ((n : ℕ) → result ≡ Ok n → (pos 0 ≤ℤ value) × (pos n ≡ value))
+            × ((e : Error) → result ≡ Err e → value <ℤ pos 0)
+        }
+    {
+        if value >= 0 {
+            Ok(value as usize)
+        } else {
+            Err(self.error(ErrorKind::OutOfRange))
+        }
+    }
+
+    pub fn fit_i32_to_u64(&self, value: i32) -> Result<u64>
+        ensures {
+            ((n : ℕ) → result ≡ Ok n → (pos 0 ≤ℤ value) × (pos n ≡ value))
+            × ((e : Error) → result ≡ Err e → value <ℤ pos 0)
+        }
+    {
+        if value >= 0 {
+            Ok(value as u64)
+        } else {
+            Err(self.error(ErrorKind::OutOfRange))
+        }
+    }
+
+    pub fn skip(&mut self, n: usize) -> Result<()>
+        ensures {
+            (self.new.buf ≡ self.old.buf)
+            × (self.old.pos ≤ self.new.pos)
+            × (self.new.pos ≤ length self.old.buf.now)
+            × ((u : _) → result ≡ Ok u → self.new.pos ≡ self.old.pos + n)
+            × ((e : Error) → result ≡ Err e → length self.old.buf.now < self.old.pos + n)
+        }
+    {
+        match slice_range(self.buf.len(), self.pos, n) {
+            Some(end) => {
+                self.pos = end;
+                Ok(())
+            }
+            None => Err(self.error(ErrorKind::UnexpectedEnd)),
+        }
+    }
+
+    pub fn skip_bytes(&mut self) -> Result<()>
+        ensures {
+            (self.new.buf ≡ self.old.buf)
+            × (self.old.pos ≤ self.new.pos)
+            × (self.new.pos ≤ length self.old.buf.now)
+        }
+    {
+        let len = self.uvarint32()? as usize;
+        self.skip(len)
+    }
+
+    pub fn rest_from(&self, start: usize) -> Bytes
+        requires { start ≤ self.now.pos }
+        ensures { result ≡ drop start (take self.now.pos self.now.buf.now) }
+    {
+        self.buf.slice(start, self.pos)
+    }
+}

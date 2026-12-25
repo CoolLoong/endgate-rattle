@@ -1,0 +1,165 @@
+# Config version. Do not change this.
+config-version = "0.0.1"
+
+# What port should the proxy be bound to? By default, we'll bind to all addresses on port 19132.
+bind = "[::]:19132"
+
+# What should be the MOTD? Displayed in the Bedrock server list.
+motd = "Endgate Server"
+
+# What should we display for the maximum number of players?
+# Endgate does not enforce a hard player cap by itself.
+show-max-players = 500
+
+# Should we authenticate players with Microsoft/Xbox Live?
+# Disable only for local testing or offline-mode networks.
+online-mode = true
+
+# Should we forward IP addresses and other data to backend servers?
+# Available options: "none", "modern"
+player-info-forwarding-mode = "modern"
+
+# Public key file written for modern forwarding. Copy to Endstone backends.
+forwarding-key-file = "keys/forwarding_key.pem"
+
+# If enabled (and online-mode is true), a duplicate login kicks the existing online player instead of rejecting the new one.
+kick-existing-players = false
+
+# Should Endgate pass server list ping requests to a backend server?
+# Available options: "disabled", "description", "all"
+ping-passthrough = "disabled"
+
+# If not enabled (default is true) player IP addresses will be replaced by <ip address withheld> in logs.
+enable-player-address-logging = true
+
+# Optional TLS certificate and private key (PEM) for NetherNet HTTPS signaling.
+# Leave both empty to serve plain HTTP signaling.
+tls-certificate = ""
+tls-certificate-key = ""
+
+[packet-limiter]
+# Sliding-window rate limiter per client connection. Set a limit to -1 to disable it.
+interval = 7
+packets-per-second = -1
+bytes-per-second = -1
+decompressed-bytes-per-second = 5242880
+
+[servers]
+# Configure your backend servers here (host:port, optionally prefixed with nethernet://).
+lobby = "127.0.0.1:19133"
+
+# In what order we should try servers when a player logs in or is kicked from a server.
+try = [
+    "lobby"
+]
+
+[forced-hosts]
+# Configure your forced hosts here. Keys are matched case-insensitively.
+"lobby.example.com" = [
+    "lobby"
+]
+
+[advanced]
+# How large a packet batch would be before we compress it. Set to 0 to compress all, -1 to disable.
+compression-threshold = 256
+
+# How much compression should be done (from 0-9). Default -1 uses the standard level.
+compression-level = -1
+
+# How fast (in milliseconds) a client is allowed to reconnect after its last login. 0 disables it.
+login-ratelimit = 3000
+
+# How long (in milliseconds) to wait when connecting to a backend server before timing out.
+connection-timeout = 5000
+
+# How long (in milliseconds) a connection may remain idle before timing out.
+read-timeout = 30000
+
+# Shows ping requests to the proxy from clients.
+show-ping-requests = false
+
+# Attempt to move the player to the next fallback server on an unexpected backend disconnect.
+failover-on-unexpected-server-disconnect = true
+
+# Announce proxy commands (/server, /glist, /send, /endgate) to Bedrock clients for tab completion.
+announce-proxy-commands = true
+
+# Log proxy command executions to the console.
+log-command-executions = false
+
+# Log player connections, server switches, and disconnections.
+log-player-connections = true
+
+# Minimum interval (in milliseconds) between player commands. 0 disables command rate limiting.
+command-rate-limit = 50
+
+# Whether rate-limited commands should still be forwarded to the backend server.
+forward-commands-if-rate-limited = true
+
+# Kick a player after this many consecutive rate-limited commands. 0 disables kicking.
+kick-after-rate-limited-commands = 0
+
+[query]
+# Whether to enable responding to GameSpy 4 query responses or not.
+enabled = false
+
+# Port for GameSpy 4 query protocol (same port as bind shares the game UDP socket).
+port = 19132
+
+# Map name reported to query services.
+map = "Endgate"
+
+# Whether plugins should be shown in query responses.
+show-plugins = false
+
+[metrics]
+# Whether metrics will be reported to bStats (https://bstats.org).
+# bStats collects basic anonymous usage statistics such as player counts and OS details.
+enabled = true
+
+# A unique, anonymous UUID to identify this proxy instance.
+# Automatically generated when a new endgate.toml is created.
+id = ""
+
+# Whether to log a warning when reporting metrics to bStats fails.
+log-failure = false
+
+[plugins]
+# Python 3.11+ interpreter executable path.
+python-bin = "python3"
+
+# Event suspension timeouts in milliseconds.
+auth-timeout-ms = 2000
+route-timeout-ms = 1500
+command-timeout-ms = 1000
+ping-timeout-ms = 300
+message-timeout-ms = 1000
+
+# Deny logins if PreLogin/Login hooks time out or the plugin host disconnects.
+auth-fail-closed = false
+
+[resource-packs]
+# Enable proxy-managed resource pack distribution from the packs/ directory.
+enabled = false
+
+# Optional CDN base URL. Local packs are advertised at "<cdn-base-url><file name>" with proxy chunk fallback.
+cdn-base-url = ""
+
+# Require players to accept the resource packs to join.
+required = true
+
+# Action when a target server has incompatible resource packs, experiments, blocks, or registries: "deny" or "reconnect".
+on-mismatch = "deny"
+
+# Force-disable Vibrant Visuals on clients.
+force-disable-vibrant-visuals = false
+
+# Resource pack chunk size in bytes (65536-1048576).
+chunk-size = 262144
+
+# Default packs offered on all servers (file stem, "<uuid>", or "<uuid>@<version>").
+default = []
+
+[resource-packs.servers]
+# Additional packs per backend server, e.g.:
+# lobby = ["lobby-pack"]

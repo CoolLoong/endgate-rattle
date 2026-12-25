@@ -1,0 +1,50 @@
+from Prim.Native.Nat use ℕ, ◌-◌, ◌^◌
+from Rattle.endgate_auth.specs.Jwt use bytes_eq, jwt_str_field, k_alg, k_kid
+from Rattle.endgate_auth.specs.Token use k_exp, k_nbf, token_has_multiplayer_aud
+from Rattle.endgate_auth.types use
+    jwks-JwksSnapshot as JwksSnapshot,
+    jwt-JsonWebToken as JsonWebToken
+from Rattle.endgate_crypto.specs.Jwk use jwk_verify_sound
+from Rattle.endgate_crypto.types use jwk-PublicKey as PublicKey
+from Rattle.endgate_formats.specs.Json use json_as_i64, json_object_get
+from RattleIntegers.Integer use ltb_ℤ, negsuc, pos, ℤ, ◌+ℤ◌, ◌<ℤ◌, ◌≤ℤ◌
+from std.Bool use cond, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub i64_min_z : ℤ
+i64_min_z = negsuc (2 ^ 63 - 1)
+
+abbrev pub i64_max_z : ℤ
+i64_max_z = pos (2 ^ 63 - 1)
+
+abbrev pub sat_add_i64 : ℤ → ℤ → ℤ
+sat_add_i64 a b =
+    let s = a +ℤ b in
+    cond (ltb_ℤ s i64_min_z) i64_min_z (cond (ltb_ℤ i64_max_z s) i64_max_z s)
+
+abbrev pub lookup_kid : List ℕ → List (List ℕ × PublicKey) → Option PublicKey
+lookup_kid _ [] = none
+lookup_kid kid (kv ∷ rest) = cond (bytes_eq kv.0 kid) (some kv.1) (lookup_kid kid rest)
+
+abbrev pub claim_int : JsonWebToken → List ℕ → Option ℤ
+claim_int tok k =
+    elim (json_object_get tok.claims k) [
+      | none ↦ none
+      | some v ↦ json_as_i64 v
+    ]
+
+abbrev pub kid_absent : JsonWebToken → JwksSnapshot → Type 0
+kid_absent tok snap = lookup_kid (jwt_str_field tok.header k_kid) snap.keys ≡ none
+
+abbrev pub OnlineValid : JsonWebToken → JwksSnapshot → ℤ → Type 0
+OnlineValid tok snap now =
+    (pk : PublicKey)
+    × (lookup_kid (jwt_str_field tok.header k_kid) snap.keys ≡ some pk)
+    × jwk_verify_sound pk (jwt_str_field tok.header k_alg) tok.signing_input tok.signature
+    × (e : ℤ)
+    × (claim_int tok k_exp ≡ some e)
+    × (now <ℤ e)
+    × ((n : ℤ) → claim_int tok k_nbf ≡ some n → n ≤ℤ sat_add_i64 now (pos 60))
+    × (token_has_multiplayer_aud tok ≡ true)

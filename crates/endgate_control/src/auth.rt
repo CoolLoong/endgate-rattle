@@ -1,0 +1,187 @@
+use crate::{
+    MSG_CLIENT_AUTH, MSG_GOODBYE, ROLE_EXTERNAL_PLUGIN, ROLE_MANAGED_HOST,
+};
+use endgate_crypto::{P384VerifyingKey, hmac_sha256, verify_es384, verify_es384_der};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClientRole {
+    ManagedPluginHost,
+    ExternalPlugin,
+}
+
+impl ClientRole {
+    pub const fn from_u8(v: u8) -> Option<ClientRole> {
+        match v {
+            ROLE_MANAGED_HOST => Some(ClientRole::ManagedPluginHost),
+            ROLE_EXTERNAL_PLUGIN => Some(ClientRole::ExternalPlugin),
+            _ => None,
+        }
+    }
+
+    pub const fn as_u8(self) -> u8 {
+        match self {
+            ClientRole::ManagedPluginHost => ROLE_MANAGED_HOST,
+            ClientRole::ExternalPlugin => ROLE_EXTERNAL_PLUGIN,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub enum AuthState {
+    AwaitingAuth {
+        server_nonce: [u8; 32],
+        deadline_ms: u64,
+    },
+    Authenticated {
+        session_id: u64,
+        role: ClientRole,
+        client_id: String,
+    },
+    Failed,
+}
+
+pub const fn is_business_msg(msg_type: u16) -> bool
+    ensures { result ≡ specs.is_business_msg msg_type }
+{
+    msg_type >= 0x0100
+}
+
+impl AuthState {
+    pub const fn is_authenticated(&self) -> bool
+        ensures { result ≡ specs.auth_state_is_authed self.now }
+    {
+        matches!(self, AuthState::Authenticated { .. })
+    }
+
+    pub const fn accepts_client_msg(&self, msg_type: u16) -> bool
+        ensures c1 {
+            (specs.is_business_msg msg_type ≡ true) →
+            (result ≡ true) →
+            (specs.auth_state_is_authed self.now ≡ true)
+        }
+    {
+        match self {
+            AuthState::AwaitingAuth { .. } => msg_type == MSG_CLIENT_AUTH || msg_type == MSG_GOODBYE,
+            AuthState::Authenticated { .. } => true,
+            AuthState::Failed => false,
+        }
+    }
+}
+
+pub fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff: u8 = 0;
+    let mut i: usize = 0;
+    'ct_loop: while i < 32 {
+        diff |= a[i] ^ b[i];
+        i += 1;
+    }
+    diff == 0
+}
+
+pub fn build_client_auth_transcript(
+    role: u8,
+    client_id: &str,
+    server_nonce: &[u8; 32],
+    client_nonce: &[u8; 32],
+) -> Vec<u8> {
+    let id_bytes = client_id.as_bytes();
+    let id_len = if id_bytes.len() <= u32::MAX as usize {
+        id_bytes.len() as u32
+    } else {
+        u32::MAX
+    };
+    let cap = 14 + 1 + 4 + id_bytes.len() + 32 + 32;
+    let mut out: Vec<u8> = Vec::with_capacity(cap);
+    out.extend_from_copies(b"egcp-v1-client");
+    out.push(role);
+    let lb = id_len.to_le_bytes();
+    out.extend_from_copies(lb.as_slice());
+    out.extend_from_copies(id_bytes);
+    out.extend_from_copies(server_nonce.as_slice());
+    out.extend_from_copies(client_nonce.as_slice());
+    out
+}
+
+pub fn compute_client_hmac(
+    secret: &[u8],
+    role: u8,
+    client_id: &str,
+    server_nonce: &[u8; 32],
+    client_nonce: &[u8; 32],
+) -> [u8; 32] {
+    let transcript = build_client_auth_transcript(role, client_id, server_nonce, client_nonce);
+    hmac_sha256(secret, transcript.as_slice())
+}
+
+pub fn verify_client_hmac(
+    secret: &[u8],
+    role: u8,
+    client_id: &str,
+    server_nonce: &[u8; 32],
+    client_nonce: &[u8; 32],
+    proof: &[u8],
+) -> bool {
+    if proof.len() != 32 {
+        return false;
+    }
+    let expected = compute_client_hmac(secret, role, client_id, server_nonce, client_nonce);
+    let mut got = [0u8; 32];
+    got.copy_from_slice(proof);
+    ct_eq_32(&expected, &got)
+}
+
+pub fn verify_client_p384(
+    vk: &P384VerifyingKey,
+    role: u8,
+    client_id: &str,
+    server_nonce: &[u8; 32],
+    client_nonce: &[u8; 32],
+    sig: &[u8],
+) -> bool {
+    let transcript = build_client_auth_transcript(role, client_id, server_nonce, client_nonce);
+    if sig.len() == 96 {
+        verify_es384(vk, transcript.as_slice(), sig)
+    } else {
+        verify_es384_der(vk, transcript.as_slice(), sig)
+    }
+}
+
+pub fn build_server_auth_transcript(
+    session_id: u64,
+    client_nonce: &[u8; 32],
+    server_nonce: &[u8; 32],
+) -> [u8; 86] {
+    let mut out = [0u8; 86];
+    out[0..14].copy_from_slice(b"egcp-v1-server");
+    let sb = session_id.to_le_bytes();
+    out[14..22].copy_from_slice(sb.as_slice());
+    out[22..54].copy_from_slice(client_nonce.as_slice());
+    out[54..86].copy_from_slice(server_nonce.as_slice());
+    out
+}
+
+pub fn compute_server_hmac(
+    secret: &[u8],
+    session_id: u64,
+    client_nonce: &[u8; 32],
+    server_nonce: &[u8; 32],
+) -> [u8; 32] {
+    let transcript = build_server_auth_transcript(session_id, client_nonce, server_nonce);
+    hmac_sha256(secret, transcript.as_slice())
+}
+
+pub fn verify_server_hmac(
+    secret: &[u8],
+    session_id: u64,
+    client_nonce: &[u8; 32],
+    server_nonce: &[u8; 32],
+    proof: &[u8],
+) -> bool {
+    if proof.len() != 32 {
+        return false;
+    }
+    let expected = compute_server_hmac(secret, session_id, client_nonce, server_nonce);
+    let mut got = [0u8; 32];
+    got.copy_from_slice(proof);
+    ct_eq_32(&expected, &got)
+}

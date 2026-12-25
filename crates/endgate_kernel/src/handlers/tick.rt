@@ -1,0 +1,458 @@
+use crate::config::Transport;
+use crate::handlers::leg::resolve_linkless_failure_with_dyn;
+use crate::kernel::{Kernel, ParkedOffer};
+use crate::messages::push_i64_dec;
+use crate::motd::build_motd;
+use crate::ping::PING_REFRESH_MS;
+use endgate_formats::{Level, MAX_DECOMPRESSED};
+use endgate_protocol::consts;
+use endgate_session::{
+    BackendFail, Clock, CloseMode, Closing, Effect, Link, LinkTickResult, LoggerName, LoginCfg,
+    LoginStep, OfferDecision, Online, Player, PluginHookId, RouteHookKind, close_player_links,
+    close_with_disconnect, hud_reset_frame, send_client_one, start_login_compute, tick_link,
+};
+
+impl Kernel {
+    pub(crate) fn on_tick(&mut self, clock: Clock, fx: &mut Vec<Effect>) {
+        let now = clock.mono_ms;
+        let rt_ms = self.read_timeout_ms();
+        let ids = self.players.ids();
+        let mut i: usize = 0;
+        'tk_p: while i < ids.len() {
+            let pid = ids[i];
+            if let Some(mut entry) = self.players.take(pid) {
+                let mut handled = false;
+                if let Player::Closing(ref mut cl) = entry.player {
+                    handled = true;
+                    if cl.deadline_ms != u64::MAX && now >= cl.deadline_ms {
+                        cl.deadline_ms = u64::MAX;
+                        fx.push(Effect::CloseClient { player: pid });
+                    }
+                }
+                if !handled && rt_ms > 0 && now >= entry.last_read_ms.saturating_add(rt_ms) {
+                    handled = true;
+                    let old_p = core::mem::replace(
+                        &mut entry.player,
+                        Player::Closing(Closing {
+                            deadline_ms: u64::MAX,
+                            was_online: None,
+                        }),
+                    );
+                    let was_online = close_player_links(old_p, CloseMode::Graceful, fx);
+                    self.registry.remove(pid);
+                    entry.replace_player(
+                        Player::Closing(Closing {
+                            deadline_ms: u64::MAX,
+                            was_online,
+                        }),
+                        fx,
+                    );
+                    fx.push(Effect::CloseClient { player: pid });
+                }
+                if !handled {
+                    let phase_expired: u8 = match &entry.player {
+                        Player::Handshake(hs) if now >= hs.deadline_ms => 1,
+                        Player::Login(lg) if now >= lg.deadline_ms => 1,
+                        Player::ComputingLogin(cl) if now >= cl.deadline_ms => 1,
+                        Player::ClientHandshake(ch) if now >= ch.deadline_ms => 1,
+                        Player::ResourcePacks(rp) if now >= rp.deadline_ms => 1,
+                        Player::AwaitingKeys(ak) if now >= ak.deadline_ms => 2,
+                        Player::Online(_) => 3,
+                        Player::AwaitingPluginPreLogin(ap) if now >= ap.deadline_ms => 4,
+                        Player::AwaitingPluginLogin(al) if now >= al.deadline_ms => 5,
+                        _ => 0,
+                    };
+                    if phase_expired == 1 {
+                        let old_p = core::mem::replace(
+                            &mut entry.player,
+                            Player::Closing(Closing {
+                                deadline_ms: u64::MAX,
+                                was_online: None,
+                            }),
+                        );
+                        let _ = close_player_links(old_p, CloseMode::Abort, fx);
+                        fx.push(Effect::CloseClient { player: pid });
+                    } else if phase_expired == 2 {
+                        let old_p = core::mem::replace(
+                            &mut entry.player,
+                            Player::Closing(Closing {
+                                deadline_ms: u64::MAX,
+                                was_online: None,
+                            }),
+                        );
+                        match old_p {
+                            Player::AwaitingKeys(ak) => {
+                                let next_p = close_with_disconnect(
+                                    pid,
+                                    ak.version,
+                                    Some(ak.compression),
+                                    consts::disconnect_reason_not_authenticated(ak.version),
+                                    "",
+                                    now,
+                                    None,
+                                    fx,
+                                );
+                                entry.replace_player(next_p, fx);
+                            }
+                            other => {
+                                let _ = close_player_links(other, CloseMode::Abort, fx);
+                            }
+                        }
+                    } else if phase_expired == 3 {
+                        let old_p = core::mem::replace(
+                            &mut entry.player,
+                            Player::Closing(Closing {
+                                deadline_ms: u64::MAX,
+                                was_online: None,
+                            }),
+                        );
+                        match old_p {
+                            Player::Online(on) => {
+                                let Online { mut data, link } = on;
+                                if let Some(due) = data.hud_restore_at_ms {
+                                    if now >= due {
+                                        data.hud_restore_at_ms = None;
+                                        send_client_one(
+                                            pid,
+                                            Some(data.compression),
+                                            hud_reset_frame(data.version),
+                                            fx,
+                                        );
+                                    }
+                                }
+                                match tick_link(
+                                    link,
+                                    pid,
+                                    data.version,
+                                    data.compression,
+                                    now,
+                                    fx,
+                                ) {
+                                    LinkTickResult::Keep(l) => {
+                                        let has_ph = !data.pending_hooks.is_empty();
+                                        entry.replace_player(
+                                            Player::Online(Online { data, link: l }),
+                                            fx,
+                                        );
+                                        self.players.put(pid, entry);
+                                        if has_ph {
+                                            self.drain_expired_player_action_hooks(pid, clock, fx);
+                                        }
+                                    }
+                                    LinkTickResult::RouteHookExpired {
+                                        cur,
+                                        hook_id: _,
+                                        kind,
+                                    } => {
+                                        let dummy_link = Link::AwaitingPluginRoute {
+                                            cur: None,
+                                            hook_id: PluginHookId(0),
+                                            deadline_ms: u64::MAX,
+                                            kind: RouteHookKind::ServerPreConnect {
+                                                target_server: String::new(),
+                                                is_initial: false,
+                                            },
+                                        };
+                                        entry.replace_player(
+                                            Player::Online(Online {
+                                                data,
+                                                link: dummy_link,
+                                            }),
+                                            fx,
+                                        );
+                                        self.players.put(pid, entry);
+                                        match kind {
+                                            RouteHookKind::ServerPreConnect {
+                                                target_server,
+                                                is_initial: _,
+                                            } => {
+                                                self.complete_server_pre_connect(
+                                                    pid,
+                                                    cur,
+                                                    true,
+                                                    target_server,
+                                                    None,
+                                                    clock,
+                                                    fx,
+                                                );
+                                            }
+                                            RouteHookKind::KickedFromServer {
+                                                server,
+                                                reason,
+                                                kicked,
+                                                was_current,
+                                            } => {
+                                                let fail = BackendFail {
+                                                    server,
+                                                    reason,
+                                                    kicked,
+                                                    was_current,
+                                                };
+                                                self.complete_kicked_default(
+                                                    pid, cur, fail, clock, fx,
+                                                );
+                                            }
+                                            RouteHookKind::PlayerTransfer {
+                                                host,
+                                                port,
+                                                raw_frame,
+                                            } => {
+                                                self.complete_player_transfer(
+                                                    pid, cur, None, host, port, raw_frame, clock,
+                                                    fx,
+                                                );
+                                            }
+                                            RouteHookKind::SwitchIncompatible {
+                                                target_server,
+                                                reasons: _,
+                                                can_stay,
+                                                default_reason,
+                                                default_reconnect,
+                                            } => {
+                                                self.complete_switch_incompatibility(
+                                                    pid,
+                                                    cur,
+                                                    target_server,
+                                                    can_stay,
+                                                    default_reconnect,
+                                                    None,
+                                                    default_reason,
+                                                    clock,
+                                                    fx,
+                                                );
+                                            }
+                                        }
+                                    }
+                                    LinkTickResult::Failed { remaining, failure } => {
+                                        if failure.spawn_timeout {
+                                            let mut msg = Kernel::server_conn_label(
+                                                data.profile.get_name(),
+                                                failure.server.as_str(),
+                                            );
+                                            msg.push_str(": the server did not spawn the player within ");
+                                            push_i64_dec(&mut msg, rt_ms as i64);
+                                            msg.push_str("ms");
+                                            Kernel::log_msg(
+                                                fx,
+                                                Level::Warn,
+                                                LoggerName::TransitionSessionHandler,
+                                                msg,
+                                            );
+                                        }
+                                        let fail = BackendFail {
+                                            server: failure.server,
+                                            reason: failure.reason,
+                                            kicked: failure.kicked,
+                                            was_current: remaining.is_none(),
+                                        };
+                                        match remaining {
+                                            Some(l) => {
+                                                entry.replace_player(
+                                                    Player::Online(Online { data, link: l }),
+                                                    fx,
+                                                );
+                                                self.players.put(pid, entry);
+                                                self.handle_failure_with_live_link(
+                                                    pid, fail, clock, fx,
+                                                );
+                                            }
+                                            None => {
+                                                let next_p = resolve_linkless_failure_with_dyn(
+                                                    &self.config,
+                                                    self.dynamic_servers.as_slice(),
+                                                    self.pack_catalog.as_slice(),
+                                                    &mut self.next_leg,
+                                                    pid,
+                                                    data,
+                                                    fail,
+                                                    clock,
+                                                    fx,
+                                                );
+                                                let keep_reg = match &next_p {
+                                                    Player::Online(_) => true,
+                                                    _ => false,
+                                                };
+                                                if !keep_reg {
+                                                    self.registry.remove(pid);
+                                                }
+                                                entry.replace_player(next_p, fx);
+                                                self.players.put(pid, entry);
+                                            }
+                                        }
+                                    }
+                                }
+                                i += 1;
+                                continue;
+                            }
+                            other => {
+                                let _ = close_player_links(other, CloseMode::Abort, fx);
+                            }
+                        }
+                    } else if phase_expired == 4 {
+                        let old_p = core::mem::replace(
+                            &mut entry.player,
+                            Player::Closing(Closing {
+                                deadline_ms: u64::MAX,
+                                was_online: None,
+                            }),
+                        );
+                        match old_p {
+                            Player::AwaitingPluginPreLogin(ap) => {
+                                let next_p = if self.config.get_plugins().auth_fail_closed {
+                                    close_with_disconnect(
+                                        pid,
+                                        ap.version,
+                                        Some(ap.compression),
+                                        consts::disconnect_reason_not_authenticated(ap.version),
+                                        "Authentication plugin timed out",
+                                        now,
+                                        None,
+                                        fx,
+                                    )
+                                } else {
+                                    let job_id = self.next_compute_job;
+                                    self.next_compute_job = self.next_compute_job.saturating_add(1);
+                                    let cfg = LoginCfg {
+                                        compression_threshold: self
+                                            .config
+                                            .get_compression_threshold(),
+                                        compression_level: self.config.get_compression_level(),
+                                        read_timeout_ms: rt_ms,
+                                        max_decompressed: MAX_DECOMPRESSED,
+                                        online_mode: self.online,
+                                        server_key: &self.server_key,
+                                    };
+                                    match start_login_compute(
+                                        ap,
+                                        pid,
+                                        job_id,
+                                        self.online,
+                                        &cfg,
+                                        self.jwks.snapshot(),
+                                        &mut self.drbg,
+                                        now,
+                                        clock.unix_s,
+                                        fx,
+                                    ) {
+                                        LoginStep::Next(p) => p,
+                                        _ => Player::Closing(Closing {
+                                            deadline_ms: u64::MAX,
+                                            was_online: None,
+                                        }),
+                                    }
+                                };
+                                entry.replace_player(next_p, fx);
+                            }
+                            other => {
+                                let _ = close_player_links(other, CloseMode::Abort, fx);
+                            }
+                        }
+                    } else if phase_expired == 5 {
+                        let old_p = core::mem::replace(
+                            &mut entry.player,
+                            Player::Closing(Closing {
+                                deadline_ms: u64::MAX,
+                                was_online: None,
+                            }),
+                        );
+                        self.players.put(pid, entry);
+                        match old_p {
+                            Player::AwaitingPluginLogin(al) => {
+                                if self.config.get_plugins().auth_fail_closed {
+                                    if let Some(mut e2) = self.players.take(pid) {
+                                        let next_p = close_with_disconnect(
+                                            pid,
+                                            al.handshake.version,
+                                            Some(al.handshake.compression),
+                                            consts::disconnect_reason_disconnected(
+                                                al.handshake.version,
+                                            ),
+                                            "Login plugin timed out",
+                                            now,
+                                            None,
+                                            fx,
+                                        );
+                                        e2.replace_player(next_p, fx);
+                                        self.players.put(pid, e2);
+                                    }
+                                } else {
+                                    let chosen = match al.default_server {
+                                        Some(srv) => match self.lookup_server_any(srv.as_str()) {
+                                            Some((t, tr)) if tr != Some(Transport::RakNet) => {
+                                                Some(t)
+                                            }
+                                            _ => None,
+                                        },
+                                        None => None,
+                                    };
+                                    self.finish_login_connect(
+                                        pid,
+                                        al.handshake,
+                                        al.route,
+                                        chosen,
+                                        Vec::new(),
+                                        None,
+                                        clock,
+                                        fx,
+                                    );
+                                }
+                            }
+                            other => {
+                                let _ = close_player_links(other, CloseMode::Abort, fx);
+                            }
+                        }
+                        i += 1;
+                        continue;
+                    }
+                }
+                self.players.put(pid, entry);
+            }
+            i += 1;
+        }
+
+        if !self.pending_console_hooks.is_empty() {
+            self.tick_pending_console_hooks(clock, fx);
+        }
+
+        let old_offers = core::mem::replace(&mut self.parked_offers, Vec::new());
+        let mut kept_offers: Vec<ParkedOffer> = Vec::with_capacity(old_offers.len());
+        let mut oi: usize = 0;
+        'tk_o: while oi < old_offers.len() {
+            if now >= old_offers[oi].deadline_ms {
+                fx.push(Effect::OfferVerdict {
+                    ticket: old_offers[oi].ticket,
+                    decision: OfferDecision::Reject,
+                });
+            } else {
+                kept_offers.push(old_offers[oi].clone());
+            }
+            oi += 1;
+        }
+        self.parked_offers = kept_offers;
+
+        if let Some(refresh_at) = self.jwks.next_refresh_ms(self.online) {
+            if now >= refresh_at {
+                let _ = self.jwks.request(now, true, fx);
+            }
+        }
+
+        if self.config.get_ping_passthrough().enabled()
+            && !self.pings.in_flight
+            && now >= self.pings.next_refresh_ms
+        {
+            let targets = self.ping_targets();
+            if !targets.is_empty() {
+                fx.push(Effect::RefreshPings(targets));
+                self.pings.in_flight = true;
+            }
+            self.pings.next_refresh_ms = now.saturating_add(PING_REFRESH_MS);
+        }
+
+        self.sync_stats_and_motd(fx);
+        if self.motd_dirty {
+            let motd = build_motd(&self.config, self.registry.len(), self.pings.cached.as_slice());
+            fx.push(Effect::Motd(motd));
+            self.motd_dirty = false;
+        }
+    }
+}

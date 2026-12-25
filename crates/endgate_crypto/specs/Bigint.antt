@@ -1,0 +1,183 @@
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.core.specs.Numbers.Bits use big_endian, of_big_endian
+from RattleGenerated.Logic.Shown use Each
+from RattleGenerated.Prelude use ◌≡◌
+from native.Bool use eqb
+from native.List use drop, get_or, take
+from std.Bool use cond
+from std.List use List, [], ◌++◌, ◌∷◌
+
+abbrev pub EachByte : List ℕ → Type 0
+EachByte bytes = Each (λ x. x < 256) bytes
+
+abbrev pub mont_mu_ok : List ℕ → ℕ → Type 0
+mont_mu_ok m mu = (get_or m 0 0 * mu + 1) % 2 ^ 64 ≡ 0
+
+abbrev pub u256_val : List ℕ → ℕ
+u256_val limbs =
+    get_or limbs 0 0
+    + get_or limbs 1 0 * 2 ^ 64
+    + get_or limbs 2 0 * 2 ^ 128
+    + get_or limbs 3 0 * 2 ^ 192
+
+abbrev pub u320_val : List ℕ → ℕ
+u320_val limbs =
+    get_or limbs 0 0
+    + get_or limbs 1 0 * 2 ^ 64
+    + get_or limbs 2 0 * 2 ^ 128
+    + get_or limbs 3 0 * 2 ^ 192
+    + get_or limbs 4 0 * 2 ^ 256
+
+abbrev pub u512_val : List ℕ → ℕ
+u512_val limbs =
+    get_or limbs 0 0
+    + get_or limbs 1 0 * 2 ^ 64
+    + get_or limbs 2 0 * 2 ^ 128
+    + get_or limbs 3 0 * 2 ^ 192
+    + get_or limbs 4 0 * 2 ^ 256
+    + get_or limbs 5 0 * 2 ^ 320
+    + get_or limbs 6 0 * 2 ^ 384
+    + get_or limbs 7 0 * 2 ^ 448
+
+abbrev pub u384_val : List ℕ → ℕ
+u384_val limbs =
+    get_or limbs 0 0
+    + get_or limbs 1 0 * 2 ^ 64
+    + get_or limbs 2 0 * 2 ^ 128
+    + get_or limbs 3 0 * 2 ^ 192
+    + get_or limbs 4 0 * 2 ^ 256
+    + get_or limbs 5 0 * 2 ^ 320
+
+abbrev pub u448_val : List ℕ → ℕ
+u448_val limbs =
+    get_or limbs 0 0
+    + get_or limbs 1 0 * 2 ^ 64
+    + get_or limbs 2 0 * 2 ^ 128
+    + get_or limbs 3 0 * 2 ^ 192
+    + get_or limbs 4 0 * 2 ^ 256
+    + get_or limbs 5 0 * 2 ^ 320
+    + get_or limbs 6 0 * 2 ^ 384
+
+abbrev pub u768_val : List ℕ → ℕ
+u768_val limbs =
+    get_or limbs 0 0
+    + get_or limbs 1 0 * 2 ^ 64
+    + get_or limbs 2 0 * 2 ^ 128
+    + get_or limbs 3 0 * 2 ^ 192
+    + get_or limbs 4 0 * 2 ^ 256
+    + get_or limbs 5 0 * 2 ^ 320
+    + get_or limbs 6 0 * 2 ^ 384
+    + get_or limbs 7 0 * 2 ^ 448
+    + get_or limbs 8 0 * 2 ^ 512
+    + get_or limbs 9 0 * 2 ^ 576
+    + get_or limbs 10 0 * 2 ^ 640
+    + get_or limbs 11 0 * 2 ^ 704
+
+abbrev pub p256_p_nat : ℕ
+p256_p_nat = u256_val [ 0xffffffffffffffff, 0x00000000ffffffff, 0x0000000000000000, 0xffffffff00000001 ]
+
+abbrev pub p256_n_nat : ℕ
+p256_n_nat = u256_val [ 0xf3b9cac2fc632551, 0xbce6faada7179e84, 0xffffffffffffffff, 0xffffffff00000000 ]
+
+abbrev pub p384_p_nat : ℕ
+p384_p_nat = u384_val [
+  0x00000000ffffffff, 0xffffffff00000000, 0xfffffffffffffffe,
+  0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff
+]
+
+abbrev pub p384_n_nat : ℕ
+p384_n_nat = u384_val [
+  0xecec196accc52973, 0x581a0db248b0a77a, 0xc7634d81f4372ddf,
+  0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff
+]
+
+abbrev pub p256_r_inv : ℕ
+p256_r_inv = 0xfffffffe00000003fffffffd0000000200000001fffffffe0000000300000000
+
+abbrev pub p256_n_r_inv : ℕ
+p256_n_r_inv = 0x60d066334905c1e907f8b6041e607725badef3e243566fafce1bc8f79c197c79
+
+abbrev pub p384_r_inv : ℕ
+p384_r_inv = 0x14000000140000000c00000002fffffffcfffffffafffffffbfffffffdffffffebffffffd8ffffffe100000006
+
+abbrev pub p384_n_r_inv : ℕ
+p384_n_r_inv = 0x355ca87de39dbb1fa150206ce4f194ac78d4ba5866d61787e29f9fb70a9da219d26d4aeba664edb0610ae855f2c0d911
+
+abbrev pub mont_val : ℕ → ℕ → ℕ → ℕ
+mont_val m r_inv x = (x * r_inv) % m
+
+abbrev pub mont_rinv_256 : ℕ → ℕ
+mont_rinv_256 m = cond (eqb m p256_p_nat) p256_r_inv p256_n_r_inv
+
+abbrev pub mont_rinv_384 : ℕ → ℕ
+mont_rinv_384 m = cond (eqb m p384_p_nat) p384_r_inv p384_n_r_inv
+
+abbrev pub fe256_val : List ℕ → ℕ
+fe256_val limbs = mont_val p256_p_nat p256_r_inv (u256_val limbs)
+
+abbrev pub fe384_val : List ℕ → ℕ
+fe384_val limbs = mont_val p384_p_nat p384_r_inv (u384_val limbs)
+
+abbrev pub pow_tbl_256_ok : ℕ → ℕ → List (List ℕ) → Type 0
+pow_tbl_256_ok m base tbl =
+    (k : ℕ) → k < 16 →
+    (u256_val (get_or tbl k []) < m)
+    × (mont_val m (mont_rinv_256 m) (u256_val (get_or tbl k [])) ≡ (base ^ k) % m)
+
+abbrev pub pow_tbl_384_ok : ℕ → ℕ → List (List ℕ) → Type 0
+pow_tbl_384_ok m base tbl =
+    (k : ℕ) → k < 16 →
+    (u384_val (get_or tbl k []) < m)
+    × (mont_val m (mont_rinv_384 m) (u384_val (get_or tbl k [])) ≡ (base ^ k) % m)
+
+abbrev pub u256_to_be_bytes : List ℕ → List ℕ
+u256_to_be_bytes limbs =
+    big_endian 8 (get_or limbs 3 0)
+    ++ big_endian 8 (get_or limbs 2 0)
+    ++ big_endian 8 (get_or limbs 1 0)
+    ++ big_endian 8 (get_or limbs 0 0)
+
+abbrev pub u384_to_be_bytes : List ℕ → List ℕ
+u384_to_be_bytes limbs =
+    big_endian 8 (get_or limbs 5 0)
+    ++ big_endian 8 (get_or limbs 4 0)
+    ++ big_endian 8 (get_or limbs 3 0)
+    ++ big_endian 8 (get_or limbs 2 0)
+    ++ big_endian 8 (get_or limbs 1 0)
+    ++ big_endian 8 (get_or limbs 0 0)
+
+abbrev pub u256_limbs_of_be : List ℕ → List ℕ
+u256_limbs_of_be bytes = [
+  of_big_endian (take 8 (drop 24 bytes)),
+  of_big_endian (take 8 (drop 16 bytes)),
+  of_big_endian (take 8 (drop 8 bytes)),
+  of_big_endian (take 8 bytes)
+]
+
+abbrev pub u384_limbs_of_be : List ℕ → List ℕ
+u384_limbs_of_be bytes = [
+  of_big_endian (take 8 (drop 40 bytes)),
+  of_big_endian (take 8 (drop 32 bytes)),
+  of_big_endian (take 8 (drop 24 bytes)),
+  of_big_endian (take 8 (drop 16 bytes)),
+  of_big_endian (take 8 (drop 8 bytes)),
+  of_big_endian (take 8 bytes)
+]
+
+abbrev pub u256_limbs_of_nat : ℕ → List ℕ
+u256_limbs_of_nat n = [
+  n % 2 ^ 64,
+  (n / 2 ^ 64) % 2 ^ 64,
+  (n / 2 ^ 128) % 2 ^ 64,
+  (n / 2 ^ 192) % 2 ^ 64
+]
+
+abbrev pub u384_limbs_of_nat : ℕ → List ℕ
+u384_limbs_of_nat n = [
+  n % 2 ^ 64,
+  (n / 2 ^ 64) % 2 ^ 64,
+  (n / 2 ^ 128) % 2 ^ 64,
+  (n / 2 ^ 192) % 2 ^ 64,
+  (n / 2 ^ 256) % 2 ^ 64,
+  (n / 2 ^ 320) % 2 ^ 64
+]

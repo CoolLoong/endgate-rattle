@@ -1,0 +1,1895 @@
+use crate::blackbox::{Blackbox, BlackboxKind, BlackboxServerSummary, BlackboxSummary};
+use crate::inbox::{ShardInbox, ShardMsg};
+use crate::keyfile::fill_random_bytes;
+use crate::os::monotonic_now_ns;
+use crate::pack_store::{DEFAULT_PACKS_DIR, PackStore, scan_packs_dir};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use endgate_auth::{JwksSnapshot, OfferCheck, clean_vhost};
+use endgate_control::{PackCatalogResp, PackEntryMsg, ProxyInfoMsg};
+use endgate_crypto::Uuid;
+use endgate_formats::format_ip_port;
+use endgate_kernel::{
+    CommandContext, CommandManager, CommandPlayerView, CommandServerView, CommandSourceRole,
+    LEVEL_NAME, OnlinePlayerFull, PROXY_VERSION_STR, PingPlayers, PingVersion, ProxyConfig,
+    ProxyVersion, ServerPing, build_motd, construct_local_ping, current_year_from_unix, eq_ci,
+    select_initial_ping, server_ping_to_json, sorted_names,
+};
+use endgate_net::{
+    Connection, GS4_SESSION_TTL_MS, Gs4Request, PeerId, encode_gs4_handshake, encode_gs4_stat,
+    is_dtls, is_stun, parse_gs4_request, request_ufrag,
+};
+use endgate_protocol::{PluginCommandDecl, ProtocolVersion};
+use endgate_session::{
+    Clock, MotdTable, PackPlanEntry, PlayerId, PluginAdminCommand, PluginInfoSummary, RemoteAddr,
+};
+use rattle_ds::timer_queue::{TimerId, TimerQueue};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::UNIX_EPOCH;
+
+pub const MAX_PENDING_PEERS: usize = 512;
+const MAX_QUERY_SESSIONS: usize = 4096;
+
+#[partial]
+#[unconfined]
+pub fn read_system_clock() -> Clock {
+    let mono_ms = monotonic_now_ns() / 1_000_000;
+    let unix_s = match UNIX_EPOCH.try_elapsed() {
+        Ok(d) => {
+            let s = d.as_secs();
+            if s <= (i64::MAX as u64) {
+                s as i64
+            } else {
+                i64::MAX
+            }
+        }
+        Err(_) => 1_750_000_000,
+    };
+    Clock { mono_ms, unix_s }
+}
+
+pub struct TickClock {
+    mono_ms: AtomicU64,
+    unix_s: AtomicU64,
+}
+
+impl Drop for TickClock {
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn drop(&mut self) {}
+}
+
+impl TickClock {
+    #[partial]
+    #[unconfined]
+    pub fn new() -> TickClock {
+        let c = read_system_clock();
+        let u = if c.unix_s > 0 { c.unix_s as u64 } else { 0 };
+        TickClock {
+            mono_ms: AtomicU64::new(c.mono_ms),
+            unix_s: AtomicU64::new(u),
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn refresh(&self) -> Clock {
+        let c = read_system_clock();
+        self.mono_ms.store(c.mono_ms, Ordering::Relaxed);
+        let u = if c.unix_s > 0 { c.unix_s as u64 } else { 0 };
+        self.unix_s.store(u, Ordering::Relaxed);
+        c
+    }
+
+    #[total]
+    pub fn now(&self) -> Clock {
+        let mono_ms = self.mono_ms.load(Ordering::Relaxed);
+        let u = self.unix_s.load(Ordering::Relaxed);
+        let unix_s = if u <= (i64::MAX as u64) {
+            u as i64
+        } else {
+            i64::MAX
+        };
+        Clock { mono_ms, unix_s }
+    }
+}
+
+#[derive(Drop)]
+pub struct PendingPeer {
+    pub peer_id: PeerId,
+    pub conn: Connection,
+    pub offer_check: OfferCheck,
+    pub open_by_ms: u64,
+    timer_id: Option<TimerId>,
+}
+
+#[derive(Drop)]
+struct PendingPeerInner {
+    entries: Vec<PendingPeer>,
+    timers: TimerQueue<u64>,
+}
+
+pub struct PendingPeerTable {
+    inner: Mutex<PendingPeerInner>,
+}
+
+impl Drop for PendingPeerTable {
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn drop(&mut self) {}
+}
+
+impl PendingPeerTable {
+    #[total]
+    pub fn new() -> PendingPeerTable {
+        PendingPeerTable {
+            inner: Mutex::new(PendingPeerInner {
+                entries: Vec::new(),
+                timers: TimerQueue::new(),
+            }),
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn len(&self) -> usize {
+        self.inner.lock().entries.len()
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn insert(
+        &self,
+        peer_id: PeerId,
+        conn: Connection,
+        offer_check: OfferCheck,
+        open_by_ms: u64,
+    ) -> bool {
+        let mut guard = self.inner.lock();
+        if guard.entries.len() >= MAX_PENDING_PEERS {
+            return false;
+        }
+        let timer_id = guard.timers.insert(open_by_ms, peer_id.0);
+        guard.entries.push(PendingPeer {
+            peer_id,
+            conn,
+            offer_check,
+            open_by_ms,
+            timer_id,
+        });
+        true
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn claim_by_datagram(&self, source: SocketAddr, data: &[u8]) -> Option<PendingPeer> {
+        let stun = is_stun(data);
+        let dtls = !stun && is_dtls(data);
+        if !stun && !dtls {
+            return None;
+        }
+        let mut guard = self.inner.lock();
+        if guard.entries.is_empty() {
+            return None;
+        }
+        let mut found: Option<usize> = None;
+        if stun {
+            if let Some(ufrag) = request_ufrag(data) {
+                let mut i: usize = 0;
+                while i < guard.entries.len() {
+                    if guard.entries[i].conn.local_ufrag() == ufrag
+                        && guard.entries[i].conn.accepts_stun(data)
+                    {
+                        found = Some(i);
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            if found.is_none() {
+                let mut j: usize = 0;
+                while j < guard.entries.len() {
+                    if guard.entries[j].conn.accepts_stun_response(data) {
+                        found = Some(j);
+                        break;
+                    }
+                    j += 1;
+                }
+            }
+        } else if dtls {
+            let mut k: usize = 0;
+            while k < guard.entries.len() {
+                if guard.entries[k].conn.remote_addr() == Some(source) {
+                    found = Some(k);
+                    break;
+                }
+                k += 1;
+            }
+        }
+        let Some(idx) = found else {
+            return None;
+        };
+        let entry = guard.entries.remove(idx);
+        if let Some(tid) = entry.timer_id {
+            let _ = guard.timers.cancel(tid);
+        }
+        Some(entry)
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn expire(&self, now_ms: u64) -> Vec<(PeerId, Option<SocketAddr>)> {
+        let mut expired: Vec<(PeerId, Option<SocketAddr>)> = Vec::new();
+        let mut guard = self.inner.lock();
+        match guard.timers.next_due() {
+            Some(due) if due <= now_ms => {}
+            _ => return expired,
+        }
+        let mut g: usize = 0;
+        while g < MAX_PENDING_PEERS {
+            let Some((_, pid)) = guard.timers.pop_due(now_ms) else {
+                break;
+            };
+            g += 1;
+            let mut i: usize = 0;
+            while i < guard.entries.len() {
+                if guard.entries[i].peer_id.0 == pid {
+                    let removed = guard.entries.remove(i);
+                    expired.push((removed.peer_id, removed.conn.remote_addr()));
+                    break;
+                }
+                i += 1;
+            }
+        }
+        expired
+    }
+}
+
+#[derive(Clone, Drop)]
+pub struct GlobalPlayer {
+    pub shard: usize,
+    pub player: PlayerId,
+    pub uuid: Uuid,
+    pub name: String,
+    pub xuid: String,
+    pub remote_ip: String,
+    pub remote_port: u16,
+    pub virtual_host: String,
+    pub protocol: i32,
+    pub server: Option<String>,
+    pub device_os: i32,
+    pub device_model: String,
+    pub client_version: String,
+    pub is_admin: bool,
+    pub online_mode: bool,
+    pub plugin_msg_ready: bool,
+    pub locale: String,
+    pub applied_packs: Vec<PackPlanEntry>,
+    pub experiments: Vec<String>,
+}
+
+#[derive(Clone, Drop)]
+struct ReconnectIntent {
+    uuid: [u8; 16],
+    ip: [u8; 16],
+    target_server: String,
+    expires_ms: u64,
+    ip_used: bool,
+}
+
+#[partial]
+pub fn pack_wire_to_plan(m: &PackEntryMsg) -> PackPlanEntry {
+    PackPlanEntry {
+        uuid: m.uuid,
+        version: m.version.clone(),
+        size: m.size,
+        cdn_url: m.cdn_url.clone(),
+        subpack: m.subpack.clone(),
+        content_key: m.content_key.clone(),
+        content_identity: m.content_identity.clone(),
+        raytracing: m.raytracing,
+        name: m.name.clone(),
+        sha256: m.sha256,
+        subpacks: m.subpacks.clone(),
+    }
+}
+
+#[partial]
+pub fn pack_plan_to_wire(p: &PackPlanEntry) -> PackEntryMsg {
+    PackEntryMsg {
+        uuid: p.uuid,
+        version: p.version.clone(),
+        size: p.size,
+        cdn_url: p.cdn_url.clone(),
+        subpack: p.subpack.clone(),
+        content_key: p.content_key.clone(),
+        content_identity: p.content_identity.clone(),
+        raytracing: p.raytracing,
+        name: p.name.clone(),
+        sha256: p.sha256,
+        subpacks: p.subpacks.clone(),
+    }
+}
+
+#[partial]
+pub fn pack_wire_vec_to_plan(items: &[PackEntryMsg]) -> Vec<PackPlanEntry> {
+    let mut out: Vec<PackPlanEntry> = Vec::with_capacity(items.len());
+    let mut i: usize = 0;
+    while i < items.len() {
+        out.push(pack_wire_to_plan(&items[i]));
+        i += 1;
+    }
+    out
+}
+
+#[partial]
+pub fn pack_plan_vec_to_wire(items: &[PackPlanEntry]) -> Vec<PackEntryMsg> {
+    let mut out: Vec<PackEntryMsg> = Vec::with_capacity(items.len());
+    let mut i: usize = 0;
+    while i < items.len() {
+        out.push(pack_plan_to_wire(&items[i]));
+        i += 1;
+    }
+    out
+}
+
+#[derive(Clone, Drop)]
+struct ClusterPluginState {
+    dynamic_servers: Vec<(String, String)>,
+    plugin_commands: Vec<PluginCommandDecl>,
+    plugins: Vec<PluginInfoSummary>,
+    registered_permissions: Vec<String>,
+}
+
+#[partial]
+fn push_uuid_short(out: &mut String, uuid: &Uuid) {
+    let hex: &[u8] = b"0123456789abcdef";
+    let b = uuid.as_bytes();
+    let mut i: usize = 0;
+    while i < 4 && i < b.len() {
+        let hi = ((b[i] >> 4) & 0x0f) as usize;
+        let lo = (b[i] & 0x0f) as usize;
+        if let Some(ch) = hex.get(hi) {
+            let arr = [*ch];
+            if let Ok(s) = core::str::from_utf8(&arr) {
+                out.push_str(s);
+            }
+        }
+        if let Some(ch) = hex.get(lo) {
+            let arr = [*ch];
+            if let Ok(s) = core::str::from_utf8(&arr) {
+                out.push_str(s);
+            }
+        }
+        i += 1;
+    }
+}
+
+#[partial]
+fn format_global_player_line(gp: &GlobalPlayer) -> String {
+    let mut s = String::with_capacity(96);
+    s.push_str(gp.name.as_str());
+    s.push_str("(");
+    push_uuid_short(&mut s, &gp.uuid);
+    s.push_str(") ");
+    s.push_str(gp.remote_ip.as_str());
+    s.push_str(":");
+    endgate_formats::push_u64_dec(&mut s, gp.remote_port as u64);
+    s.push_str(" proto=");
+    if gp.protocol >= 0 {
+        endgate_formats::push_u64_dec(&mut s, gp.protocol as u64);
+    } else {
+        s.push_str("0");
+    }
+    s.push_str(" srv=");
+    match &gp.server {
+        Some(sn) => s.push_str(sn.as_str()),
+        None => s.push_str("none"),
+    }
+    s.push_str(" shard=S");
+    endgate_formats::push_u64_dec(&mut s, gp.shard as u64);
+    s
+}
+
+#[partial]
+#[unconfined]
+pub fn format_remote_ip_only(remote: &RemoteAddr) -> String {
+    if remote.is_v6 {
+        let s = format_ip_port(&remote.ip, true, 0);
+        let b = s.as_bytes();
+        if b.len() >= 4 && b[0] == b'[' && b[b.len() - 3] == b']' && b[b.len() - 2] == b':' {
+            if s.is_char_boundary(1) && s.is_char_boundary(b.len() - 3) {
+                let (head, _) = s.split_at(b.len() - 3);
+                let (_, ip) = head.split_at(1);
+                return String::from(ip);
+            }
+        }
+        s
+    } else {
+        let s = format_ip_port(&remote.ip[12..16], false, 0);
+        let b = s.as_bytes();
+        if b.len() >= 2 && b[b.len() - 2] == b':' && b[b.len() - 1] == b'0' {
+            if s.is_char_boundary(b.len() - 2) {
+                let (ip, _) = s.split_at(b.len() - 2);
+                return String::from(ip);
+            }
+        }
+        s
+    }
+}
+
+#[partial]
+#[unconfined]
+fn split_console_alias_args(line: &str) -> Option<(String, String)> {
+    let b = line.as_bytes();
+    let mut pos: usize = 0;
+    while pos < b.len() && (b[pos] == 32 || b[pos] == 9) {
+        pos += 1;
+    }
+    if pos >= b.len() {
+        return None;
+    }
+    let start = pos;
+    while pos < b.len() && b[pos] != 32 && b[pos] != 9 {
+        pos += 1;
+    }
+    if !line.is_char_boundary(start) || !line.is_char_boundary(pos) {
+        return None;
+    }
+    let (pref, tail) = line.split_at(pos);
+    if !pref.is_char_boundary(start) {
+        return None;
+    }
+    let (_, alias) = pref.split_at(start);
+    let tb = tail.as_bytes();
+    let mut tpos: usize = 0;
+    while tpos < tb.len() && (tb[tpos] == 32 || tb[tpos] == 9) {
+        tpos += 1;
+    }
+    let args = if tail.is_char_boundary(tpos) {
+        let (_, a) = tail.split_at(tpos);
+        String::from(a)
+    } else {
+        String::new()
+    };
+    Some((String::from(alias), args))
+}
+
+#[derive(Drop)]
+struct CompletedConsole {
+    ticket: u64,
+    lines: Vec<String>,
+}
+
+#[derive(Drop)]
+struct ConsoleWaitState {
+    next_ticket: u64,
+    completed: Vec<CompletedConsole>,
+}
+
+#[derive(Drop)]
+struct MotdShared {
+    config: ProxyConfig,
+    pings: Vec<(String, ServerPing)>,
+    table: MotdTable,
+}
+
+pub struct ClusterState {
+    pub shards: Vec<Arc<ShardInbox>>,
+    pub pending_peers: Arc<PendingPeerTable>,
+    pub clock: Arc<TickClock>,
+    pub blackbox: Arc<Blackbox>,
+    shutdown: AtomicBool,
+    total_online: AtomicUsize,
+    motd_version: AtomicU64,
+    subscribed_events: AtomicU64,
+    query_on_game_port: AtomicBool,
+    query_bound_port: AtomicUsize,
+    query_sessions: Mutex<Vec<(IpAddr, i32, u64)>>,
+    motd: Mutex<MotdShared>,
+    players: Mutex<Vec<GlobalPlayer>>,
+    plugin_state: Mutex<ClusterPluginState>,
+    packs_dir: String,
+    pack_store: Mutex<Arc<PackStore>>,
+    reconnects: Mutex<Vec<ReconnectIntent>>,
+    console: Mutex<ConsoleWaitState>,
+    console_cond: Condvar,
+}
+
+impl Drop for ClusterState {
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn drop(&mut self) {}
+}
+
+impl ClusterState {
+    #[partial]
+    #[unconfined]
+    pub fn new(
+        shards: Vec<Arc<ShardInbox>>,
+        clock: Arc<TickClock>,
+        config: ProxyConfig,
+    ) -> ClusterState {
+        let table = build_motd(&config, 0, &[]);
+        let bb = Arc::new(Blackbox::new(shards.len(), clock.now()));
+        ClusterState {
+            shards,
+            pending_peers: Arc::new(PendingPeerTable::new()),
+            clock,
+            blackbox: bb,
+            shutdown: AtomicBool::new(false),
+            total_online: AtomicUsize::new(0),
+            motd_version: AtomicU64::new(1),
+            subscribed_events: AtomicU64::new(0),
+            query_on_game_port: AtomicBool::new(false),
+            query_bound_port: AtomicUsize::new(0),
+            query_sessions: Mutex::new(Vec::new()),
+            motd: Mutex::new(MotdShared {
+                config,
+                pings: Vec::new(),
+                table,
+            }),
+            players: Mutex::new(Vec::new()),
+            plugin_state: Mutex::new(ClusterPluginState {
+                dynamic_servers: Vec::new(),
+                plugin_commands: Vec::new(),
+                plugins: Vec::new(),
+                registered_permissions: Vec::new(),
+            }),
+            packs_dir: String::from(DEFAULT_PACKS_DIR),
+            pack_store: Mutex::new(Arc::new(PackStore::empty())),
+            reconnects: Mutex::new(Vec::new()),
+            console: Mutex::new(ConsoleWaitState {
+                next_ticket: 1,
+                completed: Vec::new(),
+            }),
+            console_cond: Condvar::new(),
+        }
+    }
+
+    #[total]
+    pub fn shard_count(&self) -> usize {
+        self.shards.len()
+    }
+
+    #[total]
+    pub fn is_shutdown(&self) -> bool {
+        self.shutdown.load(Ordering::Acquire)
+    }
+
+    #[total]
+    pub fn set_shutdown(&self) {
+        self.shutdown.store(true, Ordering::Release);
+        self.console_cond.notify_all();
+    }
+
+    #[total]
+    pub fn online_players(&self) -> usize {
+        self.total_online.load(Ordering::Acquire)
+    }
+
+    #[total]
+    pub fn motd_version(&self) -> u64 {
+        self.motd_version.load(Ordering::Acquire)
+    }
+
+    #[total]
+    pub fn subscribed_events(&self) -> u64 {
+        self.subscribed_events.load(Ordering::Acquire)
+    }
+
+    #[total]
+    pub fn is_query_on_game_port(&self) -> bool {
+        self.query_on_game_port.load(Ordering::Acquire)
+    }
+
+    #[total]
+    pub fn set_query_on_game_port(&self, on: bool) {
+        self.query_on_game_port.store(on, Ordering::Release);
+    }
+
+    #[total]
+    pub fn query_bound_port(&self) -> Option<u16> {
+        let p = self.query_bound_port.load(Ordering::Acquire);
+        if p == 0 || p > 65535 {
+            None
+        } else {
+            Some(p as u16)
+        }
+    }
+
+    #[total]
+    pub fn set_query_bound_port(&self, port: Option<u16>) {
+        let v = match port {
+            Some(p) => p as usize,
+            None => 0,
+        };
+        self.query_bound_port.store(v, Ordering::Release);
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn handle_gs4_query(
+        &self,
+        now_ms: u64,
+        sender_ip: IpAddr,
+        data: &[u8],
+        game_port: u16,
+    ) -> Option<Vec<u8>> {
+        let req = parse_gs4_request(data)?;
+        match req {
+            Gs4Request::Handshake { session_id } => {
+                let mut raw = [0u8; 4];
+                if !fill_random_bytes(&mut raw) {
+                    return None;
+                }
+                let token = i32::from_ne_bytes(raw);
+                let expires = now_ms.saturating_add(GS4_SESSION_TTL_MS);
+                let mut guard = self.query_sessions.lock();
+                let mut i: usize = 0;
+                while i < guard.len() {
+                    if guard[i].2 <= now_ms {
+                        let _ = guard.swap_remove(i);
+                    } else {
+                        i += 1;
+                    }
+                }
+                let mut updated = false;
+                let mut j: usize = 0;
+                while j < guard.len() {
+                    if guard[j].0 == sender_ip {
+                        guard[j].1 = token;
+                        guard[j].2 = expires;
+                        updated = true;
+                        break;
+                    }
+                    j += 1;
+                }
+                if !updated {
+                    if guard.len() >= MAX_QUERY_SESSIONS {
+                        let _ = guard.swap_remove(0);
+                    }
+                    guard.push((sender_ip, token, expires));
+                }
+                Some(encode_gs4_handshake(session_id, token))
+            }
+            Gs4Request::BasicStat { session_id, token }
+            | Gs4Request::FullStat { session_id, token } => {
+                let valid = {
+                    let guard = self.query_sessions.lock();
+                    let mut ok = false;
+                    let mut i: usize = 0;
+                    while i < guard.len() {
+                        if guard[i].0 == sender_ip
+                            && guard[i].1 == token
+                            && guard[i].2 > now_ms
+                        {
+                            ok = true;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    ok
+                };
+                if !valid {
+                    return None;
+                }
+                let is_basic = matches!(req, Gs4Request::BasicStat { .. });
+                let (motd, max_players, bind_str, query_map, show_plugins) = {
+                    let mg = self.motd.lock();
+                    let q = mg.config.get_query();
+                    (
+                        String::from(mg.config.get_motd()),
+                        mg.config.get_show_max_players(),
+                        String::from(mg.config.get_bind()),
+                        q.map.clone(),
+                        q.show_plugins,
+                    )
+                };
+                let (host_ip, host_port) = split_bind_host_port(bind_str.as_str(), game_port);
+                let players: Vec<String> = {
+                    let pg = self.players.lock();
+                    let mut out = Vec::with_capacity(pg.len());
+                    let mut i: usize = 0;
+                    while i < pg.len() {
+                        out.push(pg[i].name.clone());
+                        i += 1;
+                    }
+                    out
+                };
+                let mut plugins_str = String::from("Endgate ");
+                plugins_str.push_str(PROXY_VERSION_STR);
+                plugins_str.push_str(": ");
+                if show_plugins {
+                    let pg = self.plugin_state.lock();
+                    let mut pi: usize = 0;
+                    while pi < pg.plugins.len() {
+                        if pi > 0 {
+                            plugins_str.push_str("; ");
+                        }
+                        let p = &pg.plugins[pi];
+                        if p.name.is_empty() {
+                            plugins_str.push_str(p.id.as_str());
+                        } else {
+                            plugins_str.push_str(p.name.as_str());
+                        }
+                        if !p.version.is_empty() {
+                            plugins_str.push_str(" ");
+                            plugins_str.push_str(p.version.as_str());
+                        }
+                        pi += 1;
+                    }
+                }
+                Some(encode_gs4_stat(
+                    session_id,
+                    is_basic,
+                    motd.as_str(),
+                    ProtocolVersion::MAXIMUM_VERSION.get_most_recent_supported_version(),
+                    plugins_str.as_str(),
+                    query_map.as_str(),
+                    max_players,
+                    host_port,
+                    host_ip.as_str(),
+                    players.as_slice(),
+                ))
+            }
+        }
+    }
+
+    #[total]
+    pub fn set_subscribed_events(&self, mask: u64) {
+        self.subscribed_events.store(mask, Ordering::Release);
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn broadcast_plugin_command(&self, cmd: PluginAdminCommand) {
+        let mut i: usize = 0;
+        while i < self.shards.len() {
+            self.shards[i].post(ShardMsg::PluginCommand(cmd.clone()));
+            i += 1;
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn register_dynamic_server(&self, name: String, address: String) -> bool {
+        {
+            let mut pg = self.plugin_state.lock();
+            let mut found = false;
+            let mut i: usize = 0;
+            while i < pg.dynamic_servers.len() {
+                if eq_ci(pg.dynamic_servers[i].0.as_bytes(), name.as_bytes()) {
+                    pg.dynamic_servers[i].1 = address.clone();
+                    found = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !found {
+                pg.dynamic_servers.push((name.clone(), address.clone()));
+            }
+        }
+        self.broadcast_plugin_command(PluginAdminCommand::RegisterServer { name, address });
+        true
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn unregister_dynamic_server(&self, name: &str) -> Option<String> {
+        let removed = {
+            let mut pg = self.plugin_state.lock();
+            let mut old_addr: Option<String> = None;
+            let mut kept: Vec<(String, String)> = Vec::with_capacity(pg.dynamic_servers.len());
+            let mut i: usize = 0;
+            while i < pg.dynamic_servers.len() {
+                if eq_ci(pg.dynamic_servers[i].0.as_bytes(), name.as_bytes()) {
+                    old_addr = Some(pg.dynamic_servers[i].1.clone());
+                } else {
+                    kept.push(pg.dynamic_servers[i].clone());
+                }
+                i += 1;
+            }
+            pg.dynamic_servers = kept;
+            old_addr
+        };
+        if removed.is_some() {
+            self.broadcast_plugin_command(PluginAdminCommand::UnregisterServer {
+                name: String::from(name),
+            });
+        }
+        removed
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn set_plugin_commands(&self, commands: Vec<PluginCommandDecl>, permissions: Vec<String>) {
+        {
+            let mut pg = self.plugin_state.lock();
+            pg.plugin_commands = commands.clone();
+            pg.registered_permissions = permissions;
+        }
+        self.broadcast_plugin_command(PluginAdminCommand::SyncPluginCommands { commands });
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn set_plugins(&self, plugins: Vec<PluginInfoSummary>) {
+        {
+            let mut pg = self.plugin_state.lock();
+            pg.plugins = plugins.clone();
+        }
+        self.broadcast_plugin_command(PluginAdminCommand::SyncPlugins { plugins });
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn registered_permissions_snapshot(&self) -> Vec<String> {
+        let builtin_perms: [&str; 7] = [
+            "endgate.command.info",
+            "endgate.command.plugins",
+            "endgate.command.dump",
+            "endgate.command.reload",
+            "endgate.command.server",
+            "endgate.command.glist",
+            "endgate.command.send",
+        ];
+        let pg = self.plugin_state.lock();
+        let mut out = Vec::with_capacity(builtin_perms.len().saturating_add(pg.registered_permissions.len()));
+        let mut bi: usize = 0;
+        while bi < builtin_perms.len() {
+            out.push(String::from(builtin_perms[bi]));
+            bi += 1;
+        }
+        let mut pi: usize = 0;
+        while pi < pg.registered_permissions.len() {
+            let p = pg.registered_permissions[pi].as_str();
+            let mut exists = false;
+            let mut oi: usize = 0;
+            while oi < out.len() {
+                if out[oi].as_str() == p {
+                    exists = true;
+                    break;
+                }
+                oi += 1;
+            }
+            if !exists {
+                out.push(String::from(p));
+            }
+            pi += 1;
+        }
+        out
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn matches_plugin_command(&self, line: &str) -> Option<(String, String)> {
+        let (alias, args) = split_console_alias_args(line)?;
+        let ab = alias.as_bytes();
+        let pg = self.plugin_state.lock();
+        let mut i: usize = 0;
+        while i < pg.plugin_commands.len() {
+            let cmd = &pg.plugin_commands[i];
+            if eq_ci(cmd.name.as_bytes(), ab) {
+                return Some((alias, args));
+            }
+            let mut j: usize = 0;
+            while j < cmd.aliases.len() {
+                if eq_ci(cmd.aliases[j].as_bytes(), ab) {
+                    return Some((alias, args));
+                }
+                j += 1;
+            }
+            i += 1;
+        }
+        None
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn cached_ping_for(&self, name: &str) -> Option<ServerPing> {
+        let mg = self.motd.lock();
+        let mut i: usize = 0;
+        while i < mg.pings.len() {
+            if eq_ci(mg.pings[i].0.as_bytes(), name.as_bytes()) {
+                return Some(mg.pings[i].1.clone());
+            }
+            i += 1;
+        }
+        None
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn initial_ping_for_host(&self, host_hdr: &str) -> (ServerPing, String) {
+        let online = self.total_online.load(Ordering::Acquire);
+        let mg = self.motd.lock();
+        let mode = mg.config.get_ping_passthrough();
+        let base_fallback = construct_local_ping(
+            mg.config.get_motd(),
+            mg.config.get_show_max_players(),
+            online,
+        );
+        let vhost = clean_vhost(host_hdr);
+        let mut order: &[String] = mg.config.get_attempt_connection_order();
+        if !vhost.is_empty() {
+            let hosts = mg.config.get_forced_hosts();
+            let mut i: usize = 0;
+            while i < hosts.len() {
+                if eq_ci(hosts[i].0.as_bytes(), vhost.as_bytes()) {
+                    order = hosts[i].1.as_slice();
+                    break;
+                }
+                i += 1;
+            }
+        }
+        let ping = select_initial_ping(mode, base_fallback, order, mg.pings.as_slice());
+        let json = server_ping_to_json(&ping);
+        (ping, json)
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn proxy_info_snapshot(&self, bind_address: String) -> ProxyInfoMsg {
+        let online = self.total_online.load(Ordering::Acquire);
+        let dyn_count = self.plugin_state.lock().dynamic_servers.len();
+        let mg = self.motd.lock();
+        let cfg_count = mg.config.get_servers().len();
+        let total_srvs = cfg_count.saturating_add(dyn_count);
+        ProxyInfoMsg {
+            version: String::from(PROXY_VERSION_STR),
+            motd: String::from(mg.config.get_motd()),
+            show_max_players: mg.config.get_show_max_players(),
+            online_mode: mg.config.is_online_mode(),
+            player_count: if online <= (u32::MAX as usize) {
+                online as u32
+            } else {
+                u32::MAX
+            },
+            server_count: if total_srvs <= (u32::MAX as usize) {
+                total_srvs as u32
+            } else {
+                u32::MAX
+            },
+            bind_address,
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn all_players_snapshot(&self) -> Vec<GlobalPlayer> {
+        self.players.lock().clone()
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn find_player_by_uuid(&self, uuid: [u8; 16]) -> Option<GlobalPlayer> {
+        let guard = self.players.lock();
+        let mut i: usize = 0;
+        while i < guard.len() {
+            if *guard[i].uuid.as_bytes() == uuid {
+                return Some(guard[i].clone());
+            }
+            i += 1;
+        }
+        None
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn find_player_by_name(&self, name: &str) -> Option<GlobalPlayer> {
+        let guard = self.players.lock();
+        let mut i: usize = 0;
+        while i < guard.len() {
+            if eq_ci(guard[i].name.as_bytes(), name.as_bytes()) {
+                return Some(guard[i].clone());
+            }
+            i += 1;
+        }
+        None
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn all_servers_snapshot(&self) -> Vec<(String, String, Vec<[u8; 16]>, bool)> {
+        let mut raw_srvs: Vec<(String, String)> = {
+            let mg = self.motd.lock();
+            let s = mg.config.get_servers();
+            let mut v = Vec::with_capacity(s.len());
+            let mut i: usize = 0;
+            while i < s.len() {
+                v.push(s[i].clone());
+                i += 1;
+            }
+            v
+        };
+        let dyn_srvs = {
+            let pg = self.plugin_state.lock();
+            pg.dynamic_servers.clone()
+        };
+        let mut di: usize = 0;
+        while di < dyn_srvs.len() {
+            let mut found = false;
+            let mut j: usize = 0;
+            while j < raw_srvs.len() {
+                if eq_ci(raw_srvs[j].0.as_bytes(), dyn_srvs[di].0.as_bytes()) {
+                    raw_srvs[j].1 = dyn_srvs[di].1.clone();
+                    found = true;
+                    break;
+                }
+                j += 1;
+            }
+            if !found {
+                raw_srvs.push(dyn_srvs[di].clone());
+            }
+            di += 1;
+        }
+        let players = self.players.lock().clone();
+        let mut out: Vec<(String, String, Vec<[u8; 16]>, bool)> =
+            Vec::with_capacity(raw_srvs.len());
+        let mut i: usize = 0;
+        while i < raw_srvs.len() {
+            let sname = raw_srvs[i].0.clone();
+            let saddr = raw_srvs[i].1.clone();
+            let mut uuids: Vec<[u8; 16]> = Vec::new();
+            let mut connected = false;
+            let mut pi: usize = 0;
+            while pi < players.len() {
+                if let Some(ref cur) = players[pi].server {
+                    if eq_ci(cur.as_bytes(), sname.as_bytes()) {
+                        uuids.push(*players[pi].uuid.as_bytes());
+                        if players[pi].plugin_msg_ready {
+                            connected = true;
+                        }
+                    }
+                }
+                pi += 1;
+            }
+            out.push((sname, saddr, uuids, connected));
+            i += 1;
+        }
+        out
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn server_snapshot(&self, name: &str) -> Option<(String, String, Vec<[u8; 16]>, bool)> {
+        let all = self.all_servers_snapshot();
+        let mut i: usize = 0;
+        while i < all.len() {
+            if eq_ci(all[i].0.as_bytes(), name.as_bytes()) {
+                return Some(all[i].clone());
+            }
+            i += 1;
+        }
+        None
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn motd_clone(&self) -> MotdTable {
+        self.motd.lock().table.clone()
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn metrics_snapshot(&self) -> (usize, usize, bool) {
+        let online = self.total_online.load(Ordering::Acquire);
+        let guard = self.motd.lock();
+        (
+            online,
+            guard.config.get_servers().len(),
+            guard.config.is_online_mode(),
+        )
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn post_shard(&self, shard: usize, msg: ShardMsg) {
+        if shard < self.shards.len() {
+            self.shards[shard].post(msg);
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn broadcast_keys(&self, snap: JwksSnapshot) {
+        let mut i: usize = 0;
+        while i < self.shards.len() {
+            self.shards[i].post(ShardMsg::Keys(snap.clone()));
+            i += 1;
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn broadcast_keys_failed(&self) {
+        let mut i: usize = 0;
+        while i < self.shards.len() {
+            self.shards[i].post(ShardMsg::KeysFailed);
+            i += 1;
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn set_packs_dir_and_store(&self, store: Arc<PackStore>) {
+        let mut guard = self.pack_store.lock();
+        *guard = store;
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn pack_store_arc(&self) -> Arc<PackStore> {
+        let guard = self.pack_store.lock();
+        Arc::clone(&*guard)
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn packs_dir(&self) -> &str {
+        self.packs_dir.as_str()
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn with_packs_dir(mut self, dir: String) -> ClusterState {
+        self.packs_dir = dir;
+        self
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn broadcast_pack_catalog(&self, entries: Vec<PackPlanEntry>) {
+        let mut i: usize = 0;
+        while i < self.shards.len() {
+            self.shards[i].post(ShardMsg::PackCatalog(entries.clone()));
+            i += 1;
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn build_pack_catalog_resp(&self) -> PackCatalogResp {
+        let store = self.pack_store_arc();
+        let rp_cfg = {
+            let mg = self.motd.lock();
+            mg.config.get_resource_packs().clone()
+        };
+        let local_packs = store.to_catalog_entries();
+        let (default_packs, server_packs) = match store.resolve_config_lists(&rp_cfg) {
+            Ok((d, s)) => (d, s),
+            Err(_) => (Vec::new(), Vec::new()),
+        };
+        PackCatalogResp {
+            enabled: rp_cfg.enabled,
+            local_packs,
+            default_packs,
+            server_packs,
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn reload_packs(&self) -> Result<(PackCatalogResp, Vec<String>), String> {
+        let rp_cfg = {
+            let mg = self.motd.lock();
+            mg.config.get_resource_packs().clone()
+        };
+        let (store, warnings) = scan_packs_dir(self.packs_dir.as_str(), &rp_cfg)?;
+        let catalog_wire = store.to_catalog_entries();
+        let catalog_plan = pack_wire_vec_to_plan(catalog_wire.as_slice());
+        let (default_packs, server_packs) = match store.resolve_config_lists(&rp_cfg) {
+            Ok((d, s)) => (d, s),
+            Err(_) => (Vec::new(), Vec::new()),
+        };
+        self.set_packs_dir_and_store(Arc::new(store));
+        self.broadcast_pack_catalog(catalog_plan);
+        Ok((
+            PackCatalogResp {
+                enabled: rp_cfg.enabled,
+                local_packs: catalog_wire,
+                default_packs,
+                server_packs,
+            },
+            warnings,
+        ))
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn prepare_reconnect(
+        &self,
+        uuid: [u8; 16],
+        ip: [u8; 16],
+        target_server: String,
+        now_ms: u64,
+    ) {
+        {
+            let mut pg = self.players.lock();
+            let mut i: usize = 0;
+            while i < pg.len() {
+                if *pg[i].uuid.as_bytes() == uuid {
+                    let _ = pg.remove(i);
+                } else {
+                    i += 1;
+                }
+            }
+            self.total_online.store(pg.len(), Ordering::Release);
+        }
+        {
+            let mut rg = self.reconnects.lock();
+            let mut kept: Vec<ReconnectIntent> = Vec::with_capacity(rg.len().saturating_add(1));
+            let mut i: usize = 0;
+            while i < rg.len() {
+                if rg[i].expires_ms > now_ms && rg[i].uuid != uuid {
+                    kept.push(rg[i].clone());
+                }
+                i += 1;
+            }
+            kept.push(ReconnectIntent {
+                uuid,
+                ip,
+                target_server,
+                expires_ms: now_ms.saturating_add(30_000),
+                ip_used: false,
+            });
+            *rg = kept;
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn consume_reconnect_ip(&self, ip: [u8; 16], now_ms: u64) -> bool {
+        let mut rg = self.reconnects.lock();
+        let mut matched = false;
+        let mut kept: Vec<ReconnectIntent> = Vec::with_capacity(rg.len());
+        let mut i: usize = 0;
+        while i < rg.len() {
+            if rg[i].expires_ms > now_ms {
+                let mut item = rg[i].clone();
+                if !matched && !item.ip_used && item.ip == ip {
+                    item.ip_used = true;
+                    matched = true;
+                }
+                kept.push(item);
+            }
+            i += 1;
+        }
+        *rg = kept;
+        matched
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn take_reconnect_target(&self, uuid: [u8; 16], now_ms: u64) -> Option<String> {
+        let mut rg = self.reconnects.lock();
+        let mut found: Option<String> = None;
+        let mut kept: Vec<ReconnectIntent> = Vec::with_capacity(rg.len());
+        let mut i: usize = 0;
+        while i < rg.len() {
+            if rg[i].expires_ms > now_ms {
+                if found.is_none() && rg[i].uuid == uuid {
+                    found = Some(rg[i].target_server.clone());
+                } else {
+                    kept.push(rg[i].clone());
+                }
+            }
+            i += 1;
+        }
+        *rg = kept;
+        found
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn broadcast_config(&self, text: Option<String>) {
+        let mut i: usize = 0;
+        while i < self.shards.len() {
+            self.shards[i].post(ShardMsg::ConfigText(text.clone()));
+            i += 1;
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn broadcast_shutdown(&self) {
+        self.shutdown.store(true, Ordering::Release);
+        self.console_cond.notify_all();
+        let mut i: usize = 0;
+        while i < self.shards.len() {
+            self.shards[i].post(ShardMsg::Shutdown);
+            i += 1;
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn ring_all_ticks(&self) {
+        let mut i: usize = 0;
+        while i < self.shards.len() {
+            self.shards[i].ring_tick();
+            i += 1;
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    fn rebuild_motd(&self, online: usize) {
+        let mut mg = self.motd.lock();
+        mg.table = build_motd(&mg.config, online, mg.pings.as_slice());
+        self.motd_version.fetch_add(1, Ordering::Release);
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn update_pings(&self, pings: Vec<(String, ServerPing)>) {
+        let online = self.total_online.load(Ordering::Acquire);
+        let mut mg = self.motd.lock();
+        mg.pings = pings;
+        mg.table = build_motd(&mg.config, online, mg.pings.as_slice());
+        self.motd_version.fetch_add(1, Ordering::Release);
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn update_config(&self, cfg: ProxyConfig) {
+        let online = self.total_online.load(Ordering::Acquire);
+        let mut mg = self.motd.lock();
+        mg.config = cfg;
+        mg.table = build_motd(&mg.config, online, mg.pings.as_slice());
+        self.motd_version.fetch_add(1, Ordering::Release);
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn sync_shard_players(
+        &self,
+        shard: usize,
+        local: Vec<(PlayerId, Uuid, String, Option<String>)>,
+        online_mode: bool,
+        kick_existing: bool,
+    ) {
+        let mut full: Vec<OnlinePlayerFull> = Vec::with_capacity(local.len());
+        let mut i: usize = 0;
+        while i < local.len() {
+            full.push(OnlinePlayerFull {
+                player: local[i].0,
+                uuid: local[i].1,
+                name: local[i].2.clone(),
+                xuid: String::new(),
+                remote: RemoteAddr::ipv4(0, 0, 0, 0, 0),
+                virtual_host: String::new(),
+                protocol: 0,
+                server: local[i].3.clone(),
+                device_os: 0,
+                device_model: String::new(),
+                client_version: String::new(),
+                is_admin: false,
+                online_mode,
+                plugin_msg_ready: false,
+                locale: String::new(),
+                applied_packs: Vec::new(),
+                experiments: Vec::new(),
+            });
+            i += 1;
+        }
+        self.sync_shard_players_full(shard, full, online_mode, kick_existing);
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn sync_shard_players_full(
+        &self,
+        shard: usize,
+        local: Vec<OnlinePlayerFull>,
+        online_mode: bool,
+        kick_existing: bool,
+    ) {
+        let mut kicks: Vec<(usize, PlayerId, bool, String)> = Vec::new();
+        let total = {
+            let mut guard = self.players.lock();
+            let mut kept: Vec<GlobalPlayer> = Vec::with_capacity(guard.len() + local.len());
+            let mut i: usize = 0;
+            while i < guard.len() {
+                if guard[i].shard != shard {
+                    kept.push(guard[i].clone());
+                }
+                i += 1;
+            }
+            let mut j: usize = 0;
+            while j < local.len() {
+                let item = &local[j];
+                let pid = item.player;
+                let uuid = item.uuid;
+                let name = item.name.as_str();
+                let gp = GlobalPlayer {
+                    shard,
+                    player: pid,
+                    uuid,
+                    name: item.name.clone(),
+                    xuid: item.xuid.clone(),
+                    remote_ip: format_remote_ip_only(&item.remote),
+                    remote_port: item.remote.port,
+                    virtual_host: item.virtual_host.clone(),
+                    protocol: item.protocol,
+                    server: item.server.clone(),
+                    device_os: item.device_os,
+                    device_model: item.device_model.clone(),
+                    client_version: item.client_version.clone(),
+                    is_admin: item.is_admin,
+                    online_mode: item.online_mode,
+                    plugin_msg_ready: item.plugin_msg_ready,
+                    locale: item.locale.clone(),
+                    applied_packs: item.applied_packs.clone(),
+                    experiments: item.experiments.clone(),
+                };
+                let mut dup_idx: Option<usize> = None;
+                let mut k: usize = 0;
+                while k < kept.len() {
+                    if kept[k].uuid == uuid || eq_ci(kept[k].name.as_bytes(), name.as_bytes()) {
+                        dup_idx = Some(k);
+                        break;
+                    }
+                    k += 1;
+                }
+                match dup_idx {
+                    Some(di) => {
+                        if online_mode && kick_existing {
+                            let old = kept.remove(di);
+                            let lbl = format_global_player_line(&old);
+                            kicks.push((old.shard, old.player, false, lbl));
+                            kept.push(gp);
+                        } else {
+                            let lbl = format_global_player_line(&gp);
+                            kicks.push((shard, pid, true, lbl));
+                        }
+                    }
+                    None => {
+                        kept.push(gp);
+                    }
+                }
+                j += 1;
+            }
+            let n = kept.len();
+            *guard = kept;
+            n
+        };
+        let mut ki: usize = 0;
+        while ki < kicks.len() {
+            let (target_shard, pid, already, ref lbl) = kicks[ki];
+            let mut detail = String::from(if already {
+                "reject_new "
+            } else {
+                "kick_existing "
+            });
+            detail.push_str(lbl.as_str());
+            self.record_event(
+                if target_shard <= (i16::MAX as usize) {
+                    target_shard as i16
+                } else {
+                    -1
+                },
+                BlackboxKind::Auth,
+                "dup_login",
+                detail,
+            );
+            self.post_shard(
+                target_shard,
+                ShardMsg::KickDuplicate {
+                    player: pid,
+                    already_connected: already,
+                },
+            );
+            ki += 1;
+        }
+        let prev = self.total_online.swap(total, Ordering::AcqRel);
+        if prev != total {
+            self.rebuild_motd(total);
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn find_player_shard(&self, name: &str) -> Option<(usize, PlayerId)> {
+        let guard = self.players.lock();
+        let mut i: usize = 0;
+        while i < guard.len() {
+            if eq_ci(guard[i].name.as_bytes(), name.as_bytes()) {
+                return Some((guard[i].shard, guard[i].player));
+            }
+            i += 1;
+        }
+        None
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn build_command_context(&self, clock: Clock) -> CommandContext {
+        let mut raw_names = {
+            let mg = self.motd.lock();
+            let srvs = mg.config.get_servers();
+            let mut names = Vec::with_capacity(srvs.len());
+            let mut i: usize = 0;
+            while i < srvs.len() {
+                names.push(srvs[i].0.clone());
+                i += 1;
+            }
+            names
+        };
+        {
+            let pg = self.plugin_state.lock();
+            let mut di: usize = 0;
+            while di < pg.dynamic_servers.len() {
+                let mut dup = false;
+                let mut j: usize = 0;
+                while j < raw_names.len() {
+                    if eq_ci(raw_names[j].as_bytes(), pg.dynamic_servers[di].0.as_bytes()) {
+                        dup = true;
+                        break;
+                    }
+                    j += 1;
+                }
+                if !dup {
+                    raw_names.push(pg.dynamic_servers[di].0.clone());
+                }
+                di += 1;
+            }
+        }
+        let names = sorted_names(raw_names.as_slice());
+        let mut servers: Vec<CommandServerView> = Vec::with_capacity(names.len());
+        let mut si: usize = 0;
+        while si < names.len() {
+            servers.push(CommandServerView {
+                name: names[si].clone(),
+                players: Vec::new(),
+            });
+            si += 1;
+        }
+        let snapshot = self.players.lock().clone();
+        let mut players: Vec<CommandPlayerView> = Vec::with_capacity(snapshot.len());
+        let mut pi: usize = 0;
+        while pi < snapshot.len() {
+            let pname = snapshot[pi].name.clone();
+            let cur = snapshot[pi].server.clone();
+            if let Some(ref cur_srv) = cur {
+                let mut k: usize = 0;
+                while k < servers.len() {
+                    if eq_ci(servers[k].name.as_bytes(), cur_srv.as_bytes()) {
+                        servers[k].players.push(pname.clone());
+                        break;
+                    }
+                    k += 1;
+                }
+            }
+            players.push(CommandPlayerView {
+                name: pname,
+                server: cur,
+            });
+            pi += 1;
+        }
+        let plugins = self.plugin_state.lock().plugins.clone();
+        CommandContext {
+            version: ProxyVersion::new("Endgate", "EndstoneMC", PROXY_VERSION_STR),
+            current_year: current_year_from_unix(clock.unix_s),
+            servers,
+            players,
+            plugins,
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn suggest_console(&self, input: &str) -> Vec<String> {
+        let clock = self.clock.now();
+        let ctx = self.build_command_context(clock);
+        let plugin_cmds = {
+            let pg = self.plugin_state.lock();
+            pg.plugin_commands.clone()
+        };
+        CommandManager::suggest(&ctx, &CommandSourceRole::Console, plugin_cmds.as_slice(), input)
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn submit_console(&self, line: &str) -> Vec<String> {
+        if self.is_shutdown() || self.shards.is_empty() {
+            return Vec::new();
+        }
+        let ticket = {
+            let mut guard = self.console.lock();
+            let t = guard.next_ticket;
+            guard.next_ticket = t.saturating_add(1);
+            t
+        };
+        self.shards[0].post(ShardMsg::Console {
+            ticket,
+            line: String::from(line),
+        });
+
+        let mut guard = self.console.lock();
+        'cs_wait: loop {
+            let mut found: Option<usize> = None;
+            let mut i: usize = 0;
+            while i < guard.completed.len() {
+                if guard.completed[i].ticket == ticket {
+                    found = Some(i);
+                    break;
+                }
+                i += 1;
+            }
+            if let Some(idx) = found {
+                let item = guard.completed.remove(idx);
+                return item.lines;
+            }
+            if self.is_shutdown() {
+                return Vec::new();
+            }
+            guard = self.console_cond.wait(guard);
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn format_player_ctx(&self, shard: usize, player: PlayerId) -> String {
+        let guard = self.players.lock();
+        let mut i: usize = 0;
+        while i < guard.len() {
+            if guard[i].shard == shard && guard[i].player == player {
+                let mut s = String::from("player=");
+                s.push_str(guard[i].name.as_str());
+                s.push_str("(");
+                push_uuid_short(&mut s, &guard[i].uuid);
+                s.push_str(") ip=");
+                s.push_str(guard[i].remote_ip.as_str());
+                s.push_str(":");
+                endgate_formats::push_u64_dec(&mut s, guard[i].remote_port as u64);
+                s.push_str(" proto=");
+                if guard[i].protocol >= 0 {
+                    endgate_formats::push_u64_dec(&mut s, guard[i].protocol as u64);
+                } else {
+                    s.push_str("0");
+                }
+                if let Some(ref srv) = guard[i].server {
+                    s.push_str(" srv=");
+                    s.push_str(srv.as_str());
+                }
+                return s;
+            }
+            i += 1;
+        }
+        let mut s = String::from("pid=");
+        endgate_formats::push_u64_dec(&mut s, player.index as u64);
+        s.push_str("#");
+        endgate_formats::push_u64_dec(&mut s, player.generation as u64);
+        s
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn record_event(
+        &self,
+        shard: i16,
+        kind: BlackboxKind,
+        code: &'static str,
+        detail: String,
+    ) {
+        self.blackbox.record(self.clock.now(), shard, kind, code, detail);
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn blackbox_summary(&self) -> BlackboxSummary {
+        let (bind, online_mode, cfg_srvs, cached_pings) = {
+            let mg = self.motd.lock();
+            let srvs = mg.config.get_servers();
+            let mut names: Vec<String> = Vec::with_capacity(srvs.len());
+            let mut i: usize = 0;
+            while i < srvs.len() {
+                names.push(srvs[i].0.clone());
+                i += 1;
+            }
+            (
+                String::from(mg.config.get_bind()),
+                mg.config.is_online_mode(),
+                names,
+                mg.pings.clone(),
+            )
+        };
+        let (dyn_srvs, plugin_strs) = {
+            let pg = self.plugin_state.lock();
+            let mut ps: Vec<String> = Vec::with_capacity(pg.plugins.len());
+            let mut pi: usize = 0;
+            while pi < pg.plugins.len() {
+                let p = &pg.plugins[pi];
+                let mut s = if p.name.is_empty() {
+                    p.id.clone()
+                } else {
+                    p.name.clone()
+                };
+                if !p.version.is_empty() {
+                    s.push_str(" ");
+                    s.push_str(p.version.as_str());
+                }
+                ps.push(s);
+                pi += 1;
+            }
+            (pg.dynamic_servers.clone(), ps)
+        };
+        let mut all_names = cfg_srvs;
+        let mut di: usize = 0;
+        while di < dyn_srvs.len() {
+            let mut dup = false;
+            let mut j: usize = 0;
+            while j < all_names.len() {
+                if eq_ci(all_names[j].as_bytes(), dyn_srvs[di].0.as_bytes()) {
+                    dup = true;
+                    break;
+                }
+                j += 1;
+            }
+            if !dup {
+                all_names.push(dyn_srvs[di].0.clone());
+            }
+            di += 1;
+        }
+        let sorted = sorted_names(all_names.as_slice());
+        let players_snap = self.players.lock().clone();
+        let mut servers: Vec<BlackboxServerSummary> = Vec::with_capacity(sorted.len());
+        let mut si: usize = 0;
+        while si < sorted.len() {
+            let sname = &sorted[si];
+            let mut pcount: usize = 0;
+            let mut pk: usize = 0;
+            while pk < players_snap.len() {
+                if let Some(ref cur) = players_snap[pk].server {
+                    if eq_ci(cur.as_bytes(), sname.as_bytes()) {
+                        pcount = pcount.saturating_add(1);
+                    }
+                }
+                pk += 1;
+            }
+            let mut ping_pair: Option<(i32, i32)> = None;
+            let mut pgi: usize = 0;
+            while pgi < cached_pings.len() {
+                if eq_ci(cached_pings[pgi].0.as_bytes(), sname.as_bytes()) {
+                    ping_pair = Some((
+                        cached_pings[pgi].1.players.online,
+                        cached_pings[pgi].1.players.max,
+                    ));
+                    break;
+                }
+                pgi += 1;
+            }
+            servers.push(BlackboxServerSummary {
+                name: sname.clone(),
+                players: pcount,
+                ping: ping_pair,
+            });
+            si += 1;
+        }
+        let mut shard_inboxes: Vec<(usize, usize)> = Vec::with_capacity(self.shards.len());
+        let mut ibi: usize = 0;
+        while ibi < self.shards.len() {
+            shard_inboxes.push((self.shards[ibi].depth(), self.shards[ibi].peak_depth()));
+            ibi += 1;
+        }
+        let max_sess: usize = if players_snap.len() <= 64 {
+            players_snap.len()
+        } else {
+            64
+        };
+        let mut active_sessions: Vec<String> = Vec::with_capacity(max_sess);
+        let mut psi: usize = 0;
+        while psi < max_sess && psi < players_snap.len() {
+            active_sessions.push(format_global_player_line(&players_snap[psi]));
+            psi += 1;
+        }
+        let mut connected_backends: Vec<String> = Vec::new();
+        let mut bi: usize = 0;
+        while bi < players_snap.len() {
+            if players_snap[bi].plugin_msg_ready {
+                if let Some(ref srv) = players_snap[bi].server {
+                    let mut dup = false;
+                    let mut bj: usize = 0;
+                    while bj < connected_backends.len() {
+                        if eq_ci(connected_backends[bj].as_bytes(), srv.as_bytes()) {
+                            dup = true;
+                            break;
+                        }
+                        bj += 1;
+                    }
+                    if !dup {
+                        connected_backends.push(srv.clone());
+                    }
+                }
+            }
+            bi += 1;
+        }
+        BlackboxSummary {
+            version: PROXY_VERSION_STR,
+            bind,
+            online_mode,
+            shards: self.shards.len(),
+            online_players: self.online_players(),
+            pending_peers: self.pending_peers.len(),
+            subscribed_events: self.subscribed_events(),
+            servers,
+            connected_backends,
+            plugins: plugin_strs,
+            shard_inboxes,
+            active_sessions,
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn dump_blackbox(&self, reason: &str, manual: bool) -> Result<String, String> {
+        let clock = self.clock.now();
+        let summary = self.blackbox_summary();
+        self.blackbox.dump_to_file(reason, manual, clock, &summary)
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn complete_console(&self, ticket: u64, lines: Vec<String>) {
+        {
+            let mut guard = self.console.lock();
+            guard.completed.push(CompletedConsole { ticket, lines });
+        }
+        self.console_cond.notify_all();
+    }
+}
+
+#[partial]
+fn split_bind_host_port(bind: &str, fallback_port: u16) -> (String, u16) {
+    let b = bind.as_bytes();
+    let mut colon: Option<usize> = None;
+    let mut i = b.len();
+    while i > 0 {
+        i -= 1;
+        if let Some(&ch) = b.get(i) {
+            if ch == b':' {
+                colon = Some(i);
+                break;
+            }
+        }
+    }
+    let Some(idx) = colon else {
+        return (String::from(bind), fallback_port);
+    };
+    let host = if bind.is_char_boundary(idx) {
+        let (h, _) = bind.split_at(idx);
+        String::from(h)
+    } else {
+        String::from(bind)
+    };
+    let mut port_val: u32 = 0;
+    let mut ok = idx.saturating_add(1) < b.len();
+    let mut k = idx.saturating_add(1);
+    while k < b.len() {
+        let Some(&c) = b.get(k) else {
+            ok = false;
+            break;
+        };
+        if c < 48 || c > 57 {
+            ok = false;
+            break;
+        }
+        port_val = port_val.saturating_mul(10).saturating_add((c - 48) as u32);
+        if port_val > 65535 {
+            ok = false;
+            break;
+        }
+        k = k.saturating_add(1);
+    }
+    let port = if ok && port_val > 0 && port_val <= 65535 {
+        port_val as u16
+    } else {
+        fallback_port
+    };
+    (host, port)
+}

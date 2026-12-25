@@ -1,0 +1,122 @@
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+pub struct ActorRuntimeID(pub u64);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+pub struct ActorUniqueID(pub i64);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct EntityMap {
+    pub client_runtime: ActorRuntimeID,
+    pub client_unique: ActorUniqueID,
+    pub server_runtime: ActorRuntimeID,
+    pub server_unique: ActorUniqueID,
+}
+
+impl EntityMap {
+    pub fn is_identity(&self) -> bool
+        ensures {
+            (result ≡ specs.spec_entity_map_is_identity self.now)
+            × ((result ≡ true)
+                ↔ ((self.now.client_runtime ≡ self.now.server_runtime)
+                    × (self.now.client_unique ≡ self.now.server_unique)))
+        }
+    {
+        self.client_runtime == self.server_runtime && self.client_unique == self.server_unique
+    }
+
+    pub fn rewrite_runtime(&self, id: &mut ActorRuntimeID) -> bool
+        ensures {
+            (id.new.field-0 ≡ specs.swap_id self.now.client_runtime.field-0 self.now.server_runtime.field-0 id.old.field-0)
+            × (result ≡ specs.swap_id_changed self.now.client_runtime.field-0 self.now.server_runtime.field-0 id.old.field-0)
+            × (specs.swap_id self.now.client_runtime.field-0 self.now.server_runtime.field-0 id.new.field-0 ≡ id.old.field-0)
+        }
+    {
+        if self.client_runtime == self.server_runtime {
+            false
+        } else if *id == self.client_runtime {
+            *id = self.server_runtime;
+            true
+        } else if *id == self.server_runtime {
+            *id = self.client_runtime;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn rewrite_unique(&self, id: &mut ActorUniqueID) -> bool
+        ensures {
+            (id.new.field-0 ≡ specs.swap_unique_id self.now.client_unique.field-0 self.now.server_unique.field-0 id.old.field-0)
+            × (result ≡ specs.swap_unique_changed self.now.client_unique.field-0 self.now.server_unique.field-0 id.old.field-0)
+            × (specs.swap_unique_id self.now.client_unique.field-0 self.now.server_unique.field-0 id.new.field-0 ≡ id.old.field-0)
+        }
+    {
+        if self.client_unique == self.server_unique {
+            false
+        } else if *id == self.client_unique {
+            *id = self.server_unique;
+            true
+        } else if *id == self.server_unique {
+            *id = self.client_unique;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn rewrite_runtime_twice(&self, id: ActorRuntimeID) -> ActorRuntimeID
+        ensures { result ≡ id }
+    {
+        let mut cur = id;
+        let _ = self.rewrite_runtime(&mut cur);
+        let _ = self.rewrite_runtime(&mut cur);
+        cur
+    }
+
+    pub fn rewrite_unique_twice(&self, id: ActorUniqueID) -> ActorUniqueID
+        ensures { result ≡ id }
+    {
+        let mut cur = id;
+        let _ = self.rewrite_unique(&mut cur);
+        let _ = self.rewrite_unique(&mut cur);
+        cur
+    }
+
+    pub fn swapped_runtime(&self, v: u64) -> Option<u64>
+        ensures some {
+            (n : ℕ) → result ≡ Some n →
+            (n ≡ specs.swap_id self.now.client_runtime.field-0 self.now.server_runtime.field-0 v)
+            × (specs.swap_id_changed self.now.client_runtime.field-0 self.now.server_runtime.field-0 v ≡ true)
+        }
+        ensures none {
+            result ≡ None →
+            specs.swap_id_changed self.now.client_runtime.field-0 self.now.server_runtime.field-0 v ≡ false
+        }
+    {
+        let mut id = ActorRuntimeID(v);
+        if self.rewrite_runtime(&mut id) {
+            Some(id.0)
+        } else {
+            None
+        }
+    }
+
+    pub fn swapped_unique(&self, v: i64) -> Option<i64>
+        ensures some {
+            (n : ℤ) → result ≡ Some n →
+            (n ≡ specs.swap_unique_id self.now.client_unique.field-0 self.now.server_unique.field-0 v)
+            × (specs.swap_unique_changed self.now.client_unique.field-0 self.now.server_unique.field-0 v ≡ true)
+        }
+        ensures none {
+            result ≡ None →
+            specs.swap_unique_changed self.now.client_unique.field-0 self.now.server_unique.field-0 v ≡ false
+        }
+    {
+        let mut id = ActorUniqueID(v);
+        if self.rewrite_unique(&mut id) {
+            Some(id.0)
+        } else {
+            None
+        }
+    }
+}

@@ -1,0 +1,486 @@
+use crate::appender::Logger;
+use crate::blackbox::Blackbox;
+use crate::cluster::{ClusterState, pack_wire_vec_to_plan};
+use crate::control_plane::{ControlInbox, ControlMsg, RPC_CONSOLE_TICKET_BIT};
+use crate::inbox::ShardMsg;
+use crate::pack_store::scan_packs_dir;
+use endgate_formats::{Level, push_u64_dec};
+use endgate_session::{PlayerId, PluginAdminCommand};
+use std::collections::VecDeque;
+use std::env;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+
+pub const IO_QUEUE_CAP: usize = 65536;
+const CAPTURE_ENV: &str = "ENDGATE_CAPTURE_DIR";
+
+#[derive(Drop)]
+pub enum IoJob {
+    Log {
+        unix_secs: u64,
+        thread: &'static str,
+        level: Level,
+        logger: &'static str,
+        message: String,
+    },
+    ReadConfig {
+        path: String,
+    },
+    Capture {
+        protocol: i32,
+        player_name: String,
+        unix_secs: u64,
+        c2s: bool,
+        frame: Vec<u8>,
+    },
+    DumpBlackbox {
+        reason: String,
+        manual: bool,
+        reply_console: Option<u64>,
+        reply_player: Option<(usize, PlayerId)>,
+    },
+    ReloadPacks {
+        conn_id: u64,
+        req_id: u64,
+    },
+    Flush,
+    Stop,
+}
+
+#[derive(Drop)]
+struct IoQueue {
+    items: VecDeque<IoJob>,
+    stopped: bool,
+}
+
+struct IoShared {
+    q: Mutex<IoQueue>,
+    cv: Condvar,
+    blackbox: Arc<Blackbox>,
+    control: Mutex<Option<Arc<ControlInbox>>>,
+}
+
+impl Drop for IoShared {
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn drop(&mut self) {}
+}
+
+pub struct IoThreadHandle {
+    shared: Arc<IoShared>,
+    capture_enabled: bool,
+    handle: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Drop for IoThreadHandle {
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn drop(&mut self) {
+        self.stop_and_join();
+    }
+}
+
+#[partial]
+#[unconfined]
+fn write_capture_record(
+    dir: &str,
+    protocol: i32,
+    player_name: &str,
+    unix_secs: u64,
+    c2s: bool,
+    frame: &[u8],
+) {
+    let mut sub = String::from(dir);
+    sub.push_str("/");
+    if protocol >= 0 {
+        push_u64_dec(&mut sub, protocol as u64);
+    } else {
+        sub.push_str("0");
+    }
+    let _ = fs::create_dir_all(sub.as_str());
+    let mut path = sub;
+    path.push_str("/");
+    if player_name.is_empty() {
+        path.push_str("unknown");
+    } else {
+        path.push_str(player_name);
+    }
+    path.push_str("-");
+    push_u64_dec(&mut path, unix_secs);
+    path.push_str(if c2s { "-c2s.bin" } else { "-s2c.bin" });
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path.as_str()) {
+        let len_u32 = if frame.len() > (u32::MAX as usize) {
+            u32::MAX
+        } else {
+            frame.len() as u32
+        };
+        let _ = f.write_all(&len_u32.to_le_bytes());
+        let _ = f.write_all(frame);
+    }
+}
+
+#[partial]
+#[unconfined]
+fn log_pack_warnings(logger: &Option<Arc<Logger>>, unix_u: u64, warnings: &[String]) {
+    if let Some(ref lg) = *logger {
+        let mut wi: usize = 0;
+        while wi < warnings.len() {
+            lg.log_at(
+                unix_u,
+                "IoWorker",
+                Level::Warn,
+                "ResourcePacks",
+                warnings[wi].as_str(),
+            );
+            wi += 1;
+        }
+    }
+}
+
+#[partial]
+#[unconfined]
+fn run_io_worker(
+    bg: Arc<IoShared>,
+    logger: Option<Arc<Logger>>,
+    cluster: Arc<ClusterState>,
+    capture_dir: Option<String>,
+) {
+    loop {
+        let job = {
+            let mut guard = bg.q.lock();
+            'iw_wait: while guard.items.is_empty() && !guard.stopped {
+                guard = bg.cv.wait(guard);
+            }
+            match guard.items.pop_front() {
+                Some(j) => {
+                    bg.blackbox.update_io_queue(guard.items.len());
+                    j
+                }
+                None => break,
+            }
+        };
+        match job {
+            IoJob::Log {
+                unix_secs,
+                thread,
+                level,
+                logger: lg_name,
+                message,
+            } => {
+                if let Some(ref lg) = logger {
+                    lg.log_at(unix_secs, thread, level, lg_name, message.as_str());
+                }
+            }
+            IoJob::ReadConfig { path } => {
+                let text = match fs::read_to_string(path.as_str()) {
+                    Ok(s) => Some(s),
+                    Err(_) => None,
+                };
+                let mut ok_to_apply = true;
+                if let Some(ref raw) = text {
+                    if let Ok(new_cfg) = endgate_kernel::ProxyConfig::from_toml_str(raw.as_str()) {
+                        if new_cfg.validate().is_valid() {
+                            match scan_packs_dir(cluster.packs_dir(), new_cfg.get_resource_packs()) {
+                                Ok((store, warnings)) => {
+                                    let clk = cluster.clock.now();
+                                    let unix_u = if clk.unix_s > 0 { clk.unix_s as u64 } else { 0 };
+                                    if let Some(ref lg) = logger {
+                                        let mut wi: usize = 0;
+                                        while wi < warnings.len() {
+                                            lg.log_at(
+                                                unix_u,
+                                                "IoThread",
+                                                Level::Warn,
+                                                "ResourcePacks",
+                                                warnings[wi].as_str(),
+                                            );
+                                            wi += 1;
+                                        }
+                                    }
+                                    let catalog_wire = store.to_catalog_entries();
+                                    let catalog_plan = pack_wire_vec_to_plan(catalog_wire.as_slice());
+                                    cluster.set_packs_dir_and_store(Arc::new(store));
+                                    cluster.broadcast_pack_catalog(catalog_plan);
+                                }
+                                Err(err_msg) => {
+                                    ok_to_apply = false;
+                                    let clk = cluster.clock.now();
+                                    let unix_u = if clk.unix_s > 0 { clk.unix_s as u64 } else { 0 };
+                                    if let Some(ref lg) = logger {
+                                        lg.log_at(
+                                            unix_u,
+                                            "IoThread",
+                                            Level::Error,
+                                            "ResourcePacks",
+                                            err_msg.as_str(),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if ok_to_apply {
+                    cluster.broadcast_config(text);
+                } else {
+                    cluster.broadcast_config(None);
+                }
+            }
+            IoJob::Capture {
+                protocol,
+                player_name,
+                unix_secs,
+                c2s,
+                frame,
+            } => {
+                if let Some(ref dir) = capture_dir {
+                    write_capture_record(
+                        dir.as_str(),
+                        protocol,
+                        player_name.as_str(),
+                        unix_secs,
+                        c2s,
+                        frame.as_slice(),
+                    );
+                }
+            }
+            IoJob::DumpBlackbox {
+                reason,
+                manual,
+                reply_console,
+                reply_player,
+            } => {
+                let clock = cluster.clock.now();
+                let unix_u = if clock.unix_s > 0 {
+                    clock.unix_s as u64
+                } else {
+                    0
+                };
+                match cluster.dump_blackbox(reason.as_str(), manual) {
+                    Ok(path) => {
+                        if let Some(ref lg) = logger {
+                            let mut log_msg = if manual {
+                                String::from("Blackbox dumped to ")
+                            } else {
+                                String::from("Auto-dumped blackbox to ")
+                            };
+                            log_msg.push_str(path.as_str());
+                            log_msg.push_str(" (reason=");
+                            log_msg.push_str(reason.as_str());
+                            log_msg.push_str(")");
+                            lg.log_at(
+                                unix_u,
+                                "IoWorker",
+                                if manual { Level::Info } else { Level::Warn },
+                                "Blackbox",
+                                log_msg.as_str(),
+                            );
+                        }
+                        let mut reply = String::from("§aBlackbox dumped to ");
+                        reply.push_str(path.as_str());
+                        if let Some(ticket) = reply_console {
+                            let mut lines = Vec::with_capacity(1);
+                            lines.push(reply.clone());
+                            let ctrl_opt = if (ticket & RPC_CONSOLE_TICKET_BIT) != 0 {
+                                let cg = bg.control.lock();
+                                cg.as_ref().map(|c| Arc::clone(c))
+                            } else {
+                                None
+                            };
+                            if let Some(ctrl) = ctrl_opt {
+                                ctrl.post(ControlMsg::RpcConsoleDone { ticket, lines });
+                            } else {
+                                cluster.complete_console(ticket, lines);
+                            }
+                        }
+                        if let Some((shard, player)) = reply_player {
+                            cluster.post_shard(
+                                shard,
+                                ShardMsg::PluginCommand(PluginAdminCommand::SendMessage {
+                                    player,
+                                    message: reply,
+                                }),
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(ref lg) = logger {
+                            let mut log_msg = String::from("Failed to dump blackbox (reason=");
+                            log_msg.push_str(reason.as_str());
+                            log_msg.push_str("): ");
+                            log_msg.push_str(err.as_str());
+                            lg.log_at(unix_u, "IoWorker", Level::Error, "Blackbox", log_msg.as_str());
+                        }
+                        let mut reply = String::from("§cFailed to dump blackbox: ");
+                        reply.push_str(err.as_str());
+                        if let Some(ticket) = reply_console {
+                            let mut lines = Vec::with_capacity(1);
+                            lines.push(reply.clone());
+                            let ctrl_opt = if (ticket & RPC_CONSOLE_TICKET_BIT) != 0 {
+                                let cg = bg.control.lock();
+                                cg.as_ref().map(|c| Arc::clone(c))
+                            } else {
+                                None
+                            };
+                            if let Some(ctrl) = ctrl_opt {
+                                ctrl.post(ControlMsg::RpcConsoleDone { ticket, lines });
+                            } else {
+                                cluster.complete_console(ticket, lines);
+                            }
+                        }
+                        if let Some((shard, player)) = reply_player {
+                            cluster.post_shard(
+                                shard,
+                                ShardMsg::PluginCommand(PluginAdminCommand::SendMessage {
+                                    player,
+                                    message: reply,
+                                }),
+                            );
+                        }
+                    }
+                }
+            }
+            IoJob::ReloadPacks { conn_id, req_id } => {
+                let clock = cluster.clock.now();
+                let unix_u = if clock.unix_s > 0 {
+                    clock.unix_s as u64
+                } else {
+                    0
+                };
+                let res = match cluster.reload_packs() {
+                    Ok((resp, warnings)) => {
+                        log_pack_warnings(&logger, unix_u, warnings.as_slice());
+                        Ok(resp)
+                    }
+                    Err(e) => Err(e),
+                };
+                let ctrl_opt = {
+                    let cg = bg.control.lock();
+                    cg.as_ref().map(|c| Arc::clone(c))
+                };
+                if let Some(ctrl) = ctrl_opt {
+                    ctrl.post(ControlMsg::RpcReloadPacksDone {
+                        conn_id,
+                        req_id,
+                        result: res,
+                    });
+                }
+            }
+            IoJob::Flush => {
+                if let Some(ref lg) = logger {
+                    lg.flush();
+                }
+            }
+            IoJob::Stop => {
+                if let Some(ref lg) = logger {
+                    lg.flush();
+                }
+                break;
+            }
+        }
+    }
+}
+
+impl IoThreadHandle {
+    #[partial]
+    #[unconfined]
+    pub fn spawn(logger: Option<Arc<Logger>>, cluster: Arc<ClusterState>) -> IoThreadHandle {
+        let capture_dir = match env::var(CAPTURE_ENV) {
+            Ok(s) if !s.is_empty() => Some(s),
+            _ => None,
+        };
+        let capture_enabled = capture_dir.is_some();
+        let shared = Arc::new(IoShared {
+            q: Mutex::new(IoQueue {
+                items: VecDeque::new(),
+                stopped: false,
+            }),
+            cv: Condvar::new(),
+            blackbox: Arc::clone(&cluster.blackbox),
+            control: Mutex::new(None),
+        });
+        let bg = Arc::clone(&shared);
+        let handle = thread::spawn(move || {
+            run_io_worker(bg, logger, cluster, capture_dir);
+        });
+        IoThreadHandle {
+            shared,
+            capture_enabled,
+            handle: Mutex::new(Some(handle)),
+        }
+    }
+
+    #[total]
+    pub const fn capture_enabled(&self) -> bool {
+        self.capture_enabled
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn submit(&self, job: IoJob) {
+        let mut guard = self.shared.q.lock();
+        if guard.stopped {
+            return;
+        }
+        let droppable = match &job {
+            IoJob::Log { .. } | IoJob::Capture { .. } => true,
+            IoJob::ReadConfig { .. }
+            | IoJob::DumpBlackbox { .. }
+            | IoJob::ReloadPacks { .. }
+            | IoJob::Flush
+            | IoJob::Stop => false,
+        };
+        if droppable && guard.items.len() >= IO_QUEUE_CAP {
+            self.shared.blackbox.note_io_drop();
+            return;
+        }
+        guard.items.push_back(job);
+        self.shared.blackbox.update_io_queue(guard.items.len());
+        self.shared.cv.notify_one();
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn set_control_inbox(&self, inbox: Option<Arc<ControlInbox>>) {
+        let mut cg = self.shared.control.lock();
+        *cg = inbox;
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn maybe_auto_dump(&self, cluster: &ClusterState, mono_ms: u64, reason: &'static str) {
+        if cluster.blackbox.try_claim_auto_dump(mono_ms) {
+            self.submit(IoJob::DumpBlackbox {
+                reason: String::from(reason),
+                manual: false,
+                reply_console: None,
+                reply_player: None,
+            });
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn stop_and_join(&self) {
+        {
+            let mut cg = self.shared.control.lock();
+            *cg = None;
+        }
+        {
+            let mut guard = self.shared.q.lock();
+            if !guard.stopped {
+                guard.stopped = true;
+                guard.items.push_back(IoJob::Stop);
+                self.shared.cv.notify_all();
+            }
+        }
+        let h = self.handle.lock().take();
+        if let Some(handle) = h {
+            let _ = handle.join();
+        }
+    }
+}

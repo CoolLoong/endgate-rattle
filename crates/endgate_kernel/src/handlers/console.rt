@@ -1,0 +1,14 @@
+use crate::kernel::Kernel;
+use endgate_session::{Clock, Effect};
+
+impl Kernel {
+    pub(crate) fn on_console(
+        &mut self,
+        clock: Clock,
+        ticket: u64,
+        line: String,
+        fx: &mut Vec<Effect>,
+    ) {
+        self.on_console_with_hooks(clock, ticket, line, fx);
+    }
+}

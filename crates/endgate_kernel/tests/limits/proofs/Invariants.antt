@@ -1,0 +1,49 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.kernel_limits_tests.crate.given use
+    bench_ecdsa_gate-given,
+    sort_u64_100-given,
+    test_intervalled_counter_eviction_and_coalescing-given,
+    test_ratelimiter_core_and_pruning-given,
+    test_simple_limiter_exact_boundaries-given
+from RattleGenerated.Prelude use ◌-◌, ◌<◌, ◌≤◌
+
+abbrev pub test_intervalled_counter_eviction_and_coalescing {𝓁} :
+    test_intervalled_counter_eviction_and_coalescing-given {𝓁, _}
+test_intervalled_counter_eviction_and_coalescing = record {
+  burst = λ now. now.i ≤ 50;
+  burst-measure = λ now. 50 - now.i;
+  flood = λ now. now.step ≤ 200;
+  flood-measure = λ now. 200 - now.step;
+}
+
+abbrev pub test_simple_limiter_exact_boundaries {𝓁} :
+    test_simple_limiter_exact_boundaries-given {𝓁, _}
+test_simple_limiter_exact_boundaries = record {
+  ten_pkts = λ now. now.k ≤ 10;
+  ten_pkts-measure = λ now. 10 - now.k;
+}
+
+abbrev pub test_ratelimiter_core_and_pruning {𝓁} :
+    test_ratelimiter_core_and_pruning-given {𝓁, _}
+test_ratelimiter_core_and_pruning = record {
+  fill_expired = λ now. now.idx ≤ 1023;
+  fill_expired-measure = λ now. 1023 - now.idx;
+}
+
+abbrev pub sort_u64_100 {𝓁} : sort_u64_100-given {𝓁, _}
+sort_u64_100 = record {
+  s_o = λ now. now.i ≤ 100;
+  s_o-measure = λ now. 100 - now.i;
+  s_i = λ now. (now.min_j < 100) × (now.j ≤ 100);
+  s_i-measure = λ now. 100 - now.j;
+}
+
+abbrev pub bench_ecdsa_gate {𝓁} : bench_ecdsa_gate-given {𝓁, _}
+bench_ecdsa_gate = record {
+  b_ver = λ now. now.i ≤ 100;
+  b_sgn = λ now. now.i2 ≤ 100;
+  b_vcr = λ now. now.i3 ≤ 100;
+  b_blr = λ now. now.i4 ≤ 100;
+}

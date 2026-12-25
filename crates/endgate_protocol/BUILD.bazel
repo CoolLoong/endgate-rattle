@@ -1,0 +1,10 @@
+load("//bazel:defs.bzl", "rattle_library")
+
+rattle_library(
+    name = "endgate_protocol",
+    deps = [
+        "//crates/endgate_protocol_gen",
+        "//crates/endgate_wire",
+        "@rattle//library/std",
+    ],
+)

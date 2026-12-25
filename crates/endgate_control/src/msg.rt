@@ -1,0 +1,1964 @@
+use endgate_wire::{Bytes, Reader, Writer};
+
+fn bytes_from_slice(data: &[u8]) -> Bytes {
+    let mut v: Vec<u8> = Vec::with_capacity(data.len());
+    v.extend_from_copies(data);
+    Bytes::from_vec(v)
+}
+
+fn writer_to_vec(w: &Writer) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(w.len());
+    out.extend_from_copies(w.as_slice());
+    out
+}
+
+pub fn write_str(w: &mut Writer, s: &str) {
+    let b = s.as_bytes();
+    let len = if b.len() <= u32::MAX as usize {
+        b.len() as u32
+    } else {
+        u32::MAX
+    };
+    w.u32(len);
+    w.put_slice(&b[0..len as usize]);
+}
+
+pub fn read_str(r: &mut Reader<'_>) -> Option<String> {
+    let Ok(len) = r.u32() else {
+        return None;
+    };
+    let Ok(slice) = r.slice(len as usize) else {
+        return None;
+    };
+    match core::str::from_utf8(slice.as_slice()) {
+        Ok(s) => Some(String::from(s)),
+        Err(_) => None,
+    }
+}
+
+pub fn write_bytes(w: &mut Writer, data: &[u8]) {
+    let len = if data.len() <= u32::MAX as usize {
+        data.len() as u32
+    } else {
+        u32::MAX
+    };
+    w.u32(len);
+    w.put_slice(&data[0..len as usize]);
+}
+
+pub fn read_bytes(r: &mut Reader<'_>) -> Option<Vec<u8>> {
+    let Ok(len) = r.u32() else {
+        return None;
+    };
+    let Ok(slice) = r.slice(len as usize) else {
+        return None;
+    };
+    let mut out: Vec<u8> = Vec::with_capacity(slice.len());
+    out.extend_from_copies(slice.as_slice());
+    Some(out)
+}
+
+pub fn write_opt_str(w: &mut Writer, opt: &Option<String>) {
+    match opt {
+        Some(s) => {
+            w.u8(1);
+            write_str(w, s.as_str());
+        }
+        None => w.u8(0),
+    }
+}
+
+pub fn read_opt_str(r: &mut Reader<'_>) -> Option<Option<String>> {
+    let Ok(tag) = r.u8() else {
+        return None;
+    };
+    if tag == 0 {
+        Some(None)
+    } else if tag == 1 {
+        Some(Some(read_str(r)?))
+    } else {
+        None
+    }
+}
+
+pub fn write_uuid16(w: &mut Writer, u: &[u8; 16]) {
+    w.put_slice(u.as_slice());
+}
+
+pub fn read_uuid16(r: &mut Reader<'_>) -> Option<[u8; 16]> {
+    let Ok(s) = r.slice(16) else {
+        return None;
+    };
+    let mut out = [0u8; 16];
+    out.copy_from_slice(s.as_slice());
+    Some(out)
+}
+
+pub fn write_opt_uuid16(w: &mut Writer, opt: &Option<[u8; 16]>) {
+    match opt {
+        Some(u) => {
+            w.u8(1);
+            write_uuid16(w, u);
+        }
+        None => w.u8(0),
+    }
+}
+
+pub fn read_opt_uuid16(r: &mut Reader<'_>) -> Option<Option<[u8; 16]>> {
+    let Ok(tag) = r.u8() else {
+        return None;
+    };
+    if tag == 0 {
+        Some(None)
+    } else if tag == 1 {
+        Some(Some(read_uuid16(r)?))
+    } else {
+        None
+    }
+}
+
+pub fn read_nonce32(r: &mut Reader<'_>) -> Option<[u8; 32]> {
+    let Ok(s) = r.slice(32) else {
+        return None;
+    };
+    let mut out = [0u8; 32];
+    out.copy_from_slice(s.as_slice());
+    Some(out)
+}
+
+pub fn write_str_vec(w: &mut Writer, items: &[String]) {
+    let n = if items.len() <= u32::MAX as usize {
+        items.len() as u32
+    } else {
+        u32::MAX
+    };
+    w.u32(n);
+    let mut i: usize = 0;
+    'wsv: while i < (n as usize) {
+        write_str(w, items[i].as_str());
+        i += 1;
+    }
+}
+
+pub fn read_str_vec(r: &mut Reader<'_>) -> Option<Vec<String>> {
+    let Ok(raw_n) = r.u32() else {
+        return None;
+    };
+    let count = raw_n as usize;
+    if count > r.remaining() / 4 {
+        return None;
+    }
+    let mut out: Vec<String> = Vec::with_capacity(count);
+    let mut i: usize = 0;
+    'rsv: while i < count {
+        out.push(read_str(r)?);
+        i += 1;
+    }
+    Some(out)
+}
+
+pub fn write_bool_resp(ok: bool) -> Vec<u8> {
+    let mut w = Writer::with_capacity(1);
+    w.bool(ok);
+    writer_to_vec(&w)
+}
+
+pub fn read_bool_resp(payload: &[u8]) -> Option<bool> {
+    let b = bytes_from_slice(payload);
+    let mut r = Reader::new(&b);
+    let Ok(v) = r.bool() else {
+        return None;
+    };
+    Some(v)
+}
+
+pub fn write_u32_resp(val: u32) -> Vec<u8> {
+    let mut w = Writer::with_capacity(4);
+    w.u32(val);
+    writer_to_vec(&w)
+}
+
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub struct ErrorPayloadMsg {
+    pub code: u16,
+    pub message: String,
+}
+
+impl ErrorPayloadMsg {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.u16(self.code);
+        write_str(&mut w, self.message.as_str());
+        writer_to_vec(&w)
+    }
+
+    pub fn decode(payload: &[u8]) -> Option<ErrorPayloadMsg> {
+        let b = bytes_from_slice(payload);
+        let mut r = Reader::new(&b);
+        let Ok(code) = r.u16() else {
+            return None;
+        };
+        let message = read_str(&mut r)?;
+        Some(ErrorPayloadMsg { code, message })
+    }
+}
+
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub struct ServerHelloMsg {
+    pub version: u8,
+    pub server_nonce: [u8; 32],
+    pub auth_methods: u8,
+    pub proxy_version: String,
+}
+
+impl ServerHelloMsg {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.u8(self.version);
+        w.put_slice(self.server_nonce.as_slice());
+        w.u8(self.auth_methods);
+        write_str(&mut w, self.proxy_version.as_str());
+        writer_to_vec(&w)
+    }
+
+    pub fn decode(payload: &[u8]) -> Option<ServerHelloMsg> {
+        let b = bytes_from_slice(payload);
+        let mut r = Reader::new(&b);
+        let Ok(version) = r.u8() else {
+            return None;
+        };
+        let server_nonce = read_nonce32(&mut r)?;
+        let Ok(auth_methods) = r.u8() else {
+            return None;
+        };
+        let proxy_version = read_str(&mut r)?;
+        Some(ServerHelloMsg {
+            version,
+            server_nonce,
+            auth_methods,
+            proxy_version,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub struct ClientAuthMsg {
+    pub role: u8,
+    pub client_id: String,
+    pub client_nonce: [u8; 32],
+    pub auth_method: u8,
+    pub proof: Vec<u8>,
+}
+
+impl ClientAuthMsg {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.u8(self.role);
+        write_str(&mut w, self.client_id.as_str());
+        w.put_slice(self.client_nonce.as_slice());
+        w.u8(self.auth_method);
+        write_bytes(&mut w, self.proof.as_slice());
+        writer_to_vec(&w)
+    }
+
+    pub fn decode(payload: &[u8]) -> Option<ClientAuthMsg> {
+        let b = bytes_from_slice(payload);
+        let mut r = Reader::new(&b);
+        let Ok(role) = r.u8() else {
+            return None;
+        };
+        let client_id = read_str(&mut r)?;
+        let client_nonce = read_nonce32(&mut r)?;
+        let Ok(auth_method) = r.u8() else {
+            return None;
+        };
+        let proof = read_bytes(&mut r)?;
+        Some(ClientAuthMsg {
+            role,
+            client_id,
+            client_nonce,
+            auth_method,
+            proof,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AuthOkMsg {
+    pub session_id: u64,
+    pub server_proof: [u8; 32],
+    pub capabilities: u64,
+}
+
+impl AuthOkMsg {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = Writer::with_capacity(48);
+        w.u64(self.session_id);
+        w.put_slice(self.server_proof.as_slice());
+        w.u64(self.capabilities);
+        writer_to_vec(&w)
+    }
+
+    pub fn decode(payload: &[u8]) -> Option<AuthOkMsg> {
+        let b = bytes_from_slice(payload);
+        let mut r = Reader::new(&b);
+        let Ok(session_id) = r.u64() else {
+            return None;
+        };
+        let server_proof = read_nonce32(&mut r)?;
+        let Ok(capabilities) = r.u64() else {
+            return None;
+        };
+        Some(AuthOkMsg {
+            session_id,
+            server_proof,
+            capabilities,
+        })
+    }
+}
+
+pub type AuthErrMsg = ErrorPayloadMsg;
+
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub struct PluginMetaMsg {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub description: String,
+    pub url: String,
+    pub authors: Vec<String>,
+    pub dependencies: Vec<(String, bool)>,
+}
+
+impl PluginMetaMsg {
+    pub fn write_to(&self, w: &mut Writer) {
+        write_str(w, self.id.as_str());
+        write_str(w, self.name.as_str());
+        write_str(w, self.version.as_str());
+        write_str(w, self.description.as_str());
+        write_str(w, self.url.as_str());
+        write_str_vec(w, self.authors.as_slice());
+        let dn = if self.dependencies.len() <= u32::MAX as usize {
+            self.dependencies.len() as u32
+        } else {
+            u32::MAX
+        };
+        w.u32(dn);
+        let mut i: usize = 0;
+        'wdep: while i < (dn as usize) {
+            write_str(w, self.dependencies[i].0.as_str());
+            w.bool(self.dependencies[i].1);
+            i += 1;
+        }
+    }
+
+    pub fn read_from(r: &mut Reader<'_>) -> Option<PluginMetaMsg> {
+        let id = read_str(r)?;
+        let name = read_str(r)?;
+        let version = read_str(r)?;
+        let description = read_str(r)?;
+        let url = read_str(r)?;
+        let authors = read_str_vec(r)?;
+        let Ok(raw_dn) = r.u32() else {
+            return None;
+        };
+        let count = raw_dn as usize;
+        if count > r.remaining() / 5 {
+            return None;
+        }
+        let mut dependencies: Vec<(String, bool)> = Vec::with_capacity(count);
+        let mut i: usize = 0;
+        'rdep: while i < count {
+            let dep_id = read_str(r)?;
+            let Ok(optional) = r.bool() else {
+                return None;
+            };
+            dependencies.push((dep_id, optional));
+            i += 1;
+        }
+        Some(PluginMetaMsg {
+            id,
+            name,
+            version,
+            description,
+            url,
+            authors,
+            dependencies,
+        })
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = Writer::new();
+        self.write_to(&mut w);
+        writer_to_vec(&w)
+    }
+
+    pub fn decode(payload: &[u8]) -> Option<PluginMetaMsg> {
+        let b = bytes_from_slice(payload);
+        let mut r = Reader::new(&b);
+        PluginMetaMsg::read_from(&mut r)
+    }
+}
+
+pub fn encode_plugin_meta_list(items: &[PluginMetaMsg]) -> Vec<u8> {
+    let mut w = Writer::new();
+    let n = if items.len() <= u32::MAX as usize {
+        items.len() as u32
+    } else {
+        u32::MAX
+    };
+    w.u32(n);
+    let mut i: usize = 0;
+    'wpml: while i < (n as usize) {
+        items[i].write_to(&mut w);
+        i += 1;
+    }
+    writer_to_vec(&w)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EventSubscriptionMsg {
+    pub event_bit: u64,
+    pub order: u8,
+}
+
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub struct SubscribeEventsMsg {
+    pub entries: Vec<EventSubscriptionMsg>,
+}
+
+impl SubscribeEventsMsg {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = Writer::new();
+        let n = if self.entries.len() <= u32::MAX as usize {
+            self.entries.len() as u32
+        } else {
+            u32::MAX
+        };
+        w.u32(n);
+        let mut i: usize = 0;
+        'wsub: while i < (n as usize) {
+            w.u64(self.entries[i].event_bit);
+            w.u8(self.entries[i].order);
+            i += 1;
+        }
+        writer_to_vec(&w)
+    }
+
+    pub fn decode(payload: &[u8]) -> Option<SubscribeEventsMsg> {
+        let b = bytes_from_slice(payload);
+        let mut r = Reader::new(&b);
+        let Ok(raw_n) = r.u32() else {
+            return None;
+        };
+        let count = raw_n as usize;
+        if count > r.remaining() / 9 {
+            return None;
+        }
+        let mut entries: Vec<EventSubscriptionMsg> = Vec::with_capacity(count);
+        let mut i: usize = 0;
+        'rsub: while i < count {
+            let Ok(event_bit) = r.u64() else {
+                return None;
+            };
+            let Ok(order) = r.u8() else {
+                return None;
+            };
+            entries.push(EventSubscriptionMsg { event_bit, order });
+            i += 1;
+        }
+        Some(SubscribeEventsMsg { entries })
+    }
+}
+
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub struct CommandParamMsg {
+    pub name: String,
+    pub kind: u8,
+    pub optional: bool,
+    pub enum_values: Vec<String>,
+}
+
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub struct CommandOverloadMsg {
+    pub params: Vec<CommandParamMsg>,
+}
+
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub struct RegisterCommandMsg {
+    pub plugin_id: String,
+    pub name: String,
+    pub aliases: Vec<String>,
+    pub description: String,
+    pub permission: Option<String>,
+    pub overloads: Vec<CommandOverloadMsg>,
+}
+
+impl RegisterCommandMsg {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = Writer::new();
+        write_str(&mut w, self.plugin_id.as_str());
+        write_str(&mut w, self.name.as_str());
+        write_str_vec(&mut w, self.aliases.as_slice());
+        write_str(&mut w, self.description.as_str());
+        write_opt_str(&mut w, &self.permission);
+        let on = if self.overloads.len() <= u32::MAX as usize {
+            self.overloads.len() as u32
+        } else {
+            u32::MAX
+        };
+        w.u32(on);
+        let mut oi: usize = 0;
+        'wco: while oi < (on as usize) {
+            let params = self.overloads[oi].params.as_slice();
+            let pn = if params.len() <= u32::MAX as usize {
+                params.len() as u32
+            } else {
+                u32::MAX
+            };
+            w.u32(pn);
+            let mut pi: usize = 0;
+            'wcp: while pi < (pn as usize) {
+                write_str(&mut w, params[pi].name.as_str());
+                w.u8(params[pi].kind);
+                w.bool(params[pi].optional);
+                write_str_vec(&mut w, params[pi].enum_values.as_slice());
+                pi += 1;
+            }
+            oi += 1;
+        }
+        writer_to_vec(&w)
+    }
+
+    pub fn decode(payload: &[u8]) -> Option<RegisterCommandMsg> {
+        let b = bytes_from_slice(payload);
+        let mut r = Reader::new(&b);
+        let plugin_id = read_str(&mut r)?;
+        let name = read_str(&mut r)?;
+        let aliases = read_str_vec(&mut r)?;
+        let description = read_str(&mut r)?;
+        let permission = read_opt_str(&mut r)?;
+        let Ok(raw_on) = r.u32() else {
+            return None;
+        };
+        let ocount = raw_on as usize;
+        if ocount > r.remaining() / 4 {
+            return None;
+        }
+        let mut overloads: Vec<CommandOverloadMsg> = Vec::with_capacity(ocount);
+        let mut oi: usize = 0;
+        'rco: while oi < ocount {
+            let Ok(raw_pn) = r.u32() else {
+                return None;
+            };
+            let pcount = raw_pn as usize;
+            if pcount > r.remaining() / 10 {
+                return None;
+            }
+            let mut params: Vec<CommandParamMsg> = Vec::with_capacity(pcount);
+            let mut pi: usize = 0;
+            'rcp: while pi < pcount {
+                let pname = read_str(&mut r)?;
+                let Ok(kind) = r.u8() else {
+                    return None;
+                };
+                let Ok(optional) = r.bool() else {
+                    return None;
+                };
+                let enum_values = read_str_vec(&mut r)?;
+                params.push(CommandParamMsg {
+                    name: pname,
+                    kind,
+                    optional,
+                    enum_values,
+                });
+                pi += 1;
+            }
+            overloads.push(CommandOverloadMsg { params });
+            oi += 1;
+        }
+        Some(RegisterCommandMsg {
+            plugin_id,
+            name,
+            aliases,
+            description,
+            permission,
+            overloads,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub struct UnregisterCommandMsg {
+    pub name: String,
+}
+
+impl UnregisterCommandMsg {
+    pub fn decode(payload: &[u8]) -> Option<UnregisterCommandMsg> {
+        let b = bytes_from_slice(payload);
+        let mut r = Reader::new(&b);
+        Some(UnregisterCommandMsg {
+            name: read_str(&mut r)?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub struct RegisterChannelsMsg {
+    pub channels: Vec<String>,
+}
+
+impl RegisterChannelsMsg {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = Writer::new();
+        write_str_vec(&mut w, self.channels.as_slice());
+        writer_to_vec(&w)
+    }
+
+    pub fn decode(payload: &[u8]) -> Option<RegisterChannelsMsg> {
+        let b = bytes_from_slice(payload);
+        let mut r = Reader::new(&b);
+        Some(RegisterChannelsMsg {
+            channels: read_str_vec(&mut r)?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub struct ServerPingMsg {
+    pub description: String,
+    pub online_players: i32,
+    pub max_players: i32,
+    pub version_name: String,
+    pub protocol: i32,
+    pub level_name: String,
+    pub game_mode: String,
+}
+
+impl ServerPingMsg {
+    pub fn write_to(&self, w: &mut Writer) {
+        write_str(w, self.description.as_str());
+        w.i32(self.online_players);
+        w.i32(self.max_players);
+        write_str(w, self.version_name.as_str());
+        w.i32(self.protocol);
+        write_str(w, self.level_name.as_str());
+        write_str(w, self.game_mode.as_str());
+    }
+
+    pub fn read_from(r: &mut Reader<'_>) -> Option<ServerPingMsg> {
+        let description = read_str(r)?;
+        let Ok(online_players) = r.i32() else {
+            return None;
+        };
+        let Ok(max_players) = r.i32() else {
+            return None;
+        };
+        let version_name = read_str(r)?;
+        let Ok(protocol) = r.i32() else {
+            return None;
+        };
+        let level_name = read_str(r)?;
+        let game_mode = read_str(r)?;
+        Some(ServerPingMsg {
+            description,
+            online_players,
+            max_players,
+            version_name,
+            protocol,
+            level_name,
+            game_mode,
+        })
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = Writer::new();
+        self.write_to(&mut w);
+        writer_to_vec(&w)
+    }
+
+    pub fn decode(payload: &[u8]) -> Option<ServerPingMsg> {
+        let b = bytes_from_slice(payload);
+        let mut r = Reader::new(&b);
+        ServerPingMsg::read_from(&mut r)
+    }
+}
+
+fn write_opt_sha256(w: &mut Writer, opt: &Option<[u8; 32]>) {
+    match opt {
+        Some(h) => {
+            w.u8(1);
+            w.put_slice(h.as_slice());
+        }
+        None => w.u8(0),
+    }
+}
+
+fn read_opt_sha256(r: &mut Reader<'_>) -> Option<Option<[u8; 32]>> {
+    let Ok(tag) = r.u8() else {
+        return None;
+    };
+    if tag == 0 {
+        Some(None)
+    } else if tag == 1 {
+        let Ok(s) = r.slice(32) else {
+            return None;
+        };
+        let mut out = [0u8; 32];
+        out.copy_from_slice(s.as_slice());
+        Some(Some(out))
+    } else {
+        None
+    }
+}
+
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub struct PackEntryMsg {
+    pub uuid: [u8; 16],
+    pub version: String,
+    pub size: u64,
+    pub cdn_url: Option<String>,
+    pub subpack: String,
+    pub content_key: String,
+    pub content_identity: String,
+    pub raytracing: bool,
+    pub name: String,
+    pub sha256: Option<[u8; 32]>,
+    pub subpacks: Vec<String>,
+}
+
+impl PackEntryMsg {
+    pub fn write_to(&self, w: &mut Writer) {
+        write_uuid16(w, &self.uuid);
+        write_str(w, self.version.as_str());
+        w.u64(self.size);
+        write_opt_str(w, &self.cdn_url);
+        write_str(w, self.subpack.as_str());
+        write_str(w, self.content_key.as_str());
+        write_str(w, self.content_identity.as_str());
+        w.bool(self.raytracing);
+        write_str(w, self.name.as_str());
+        write_opt_sha256(w, &self.sha256);
+        write_str_vec(w, self.subpacks.as_slice());
+    }
+
+    pub fn read_from(r: &mut Reader<'_>) -> Option<PackEntryMsg> {
+        let uuid = read_uuid16(r)?;
+        let version = read_str(r)?;
+        let Ok(size) = r.u64() else {
+            return None;
+        };
+        let cdn_url = read_opt_str(r)?;
+        let subpack = read_str(r)?;
+        let content_key = read_str(r)?;
+        let content_identity = read_str(r)?;
+        let Ok(raytracing) = r.bool() else {
+            return None;
+        };
+        let name = read_str(r)?;
+        let sha256 = read_opt_sha256(r)?;
+        let subpacks = read_str_vec(r)?;
+        Some(PackEntryMsg {
+            uuid,
+            version,
+            size,
+            cdn_url,
+            subpack,
+            content_key,
+            content_identity,
+            raytracing,
+            name,
+            sha256,
+            subpacks,
+        })
+    }
+}
+
+pub fn write_pack_vec(w: &mut Writer, items: &[PackEntryMsg]) {
+    let n = if items.len() <= u32::MAX as usize {
+        items.len() as u32
+    } else {
+        u32::MAX
+    };
+    w.u32(n);
+    let mut i: usize = 0;
+    'wpv: while i < (n as usize) {
+        items[i].write_to(w);
+        i += 1;
+    }
+}
+
+pub fn read_pack_vec(r: &mut Reader<'_>) -> Option<Vec<PackEntryMsg>> {
+    let Ok(raw_n) = r.u32() else {
+        return None;
+    };
+    let count = raw_n as usize;
+    if count > r.remaining() / 32 {
+        return None;
+    }
+    let mut out: Vec<PackEntryMsg> = Vec::with_capacity(count);
+    let mut i: usize = 0;
+    'rpv: while i < count {
+        let item = PackEntryMsg::read_from(r)?;
+        out.push(item);
+        i += 1;
+    }
+    Some(out)
+}
+
+pub fn read_opt_pack_vec(r: &mut Reader<'_>) -> Option<Option<Vec<PackEntryMsg>>> {
+    let Ok(tag) = r.u8() else {
+        return None;
+    };
+    if tag == 0 {
+        Some(None)
+    } else if tag == 1 {
+        Some(Some(read_pack_vec(r)?))
+    } else {
+        None
+    }
+}
+
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub struct PackCatalogResp {
+    pub enabled: bool,
+    pub local_packs: Vec<PackEntryMsg>,
+    pub default_packs: Vec<PackEntryMsg>,
+    pub server_packs: Vec<(String, Vec<PackEntryMsg>)>,
+}
+
+impl PackCatalogResp {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.bool(self.enabled);
+        write_pack_vec(&mut w, self.local_packs.as_slice());
+        write_pack_vec(&mut w, self.default_packs.as_slice());
+        let sn = if self.server_packs.len() <= u32::MAX as usize {
+            self.server_packs.len() as u32
+        } else {
+            u32::MAX
+        };
+        w.u32(sn);
+        let mut i: usize = 0;
+        'wspv: while i < (sn as usize) {
+            write_str(&mut w, self.server_packs[i].0.as_str());
+            write_pack_vec(&mut w, self.server_packs[i].1.as_slice());
+            i += 1;
+        }
+        writer_to_vec(&w)
+    }
+}
+
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub struct PlayerSnapshotMsg {
+    pub uuid: [u8; 16],
+    pub username: String,
+    pub xuid: String,
+    pub remote_ip: String,
+    pub remote_port: u16,
+    pub virtual_host: String,
+    pub protocol: i32,
+    pub current_server: Option<String>,
+    pub device_os: i32,
+    pub device_model: String,
+    pub client_version: String,
+    pub is_admin: bool,
+    pub online_mode: bool,
+    pub locale: String,
+    pub applied_packs: Vec<PackEntryMsg>,
+    pub experiments: Vec<String>,
+}
+
+impl PlayerSnapshotMsg {
+    pub fn write_to(&self, w: &mut Writer) {
+        write_uuid16(w, &self.uuid);
+        write_str(w, self.username.as_str());
+        write_str(w, self.xuid.as_str());
+        write_str(w, self.remote_ip.as_str());
+        w.u16(self.remote_port);
+        write_str(w, self.virtual_host.as_str());
+        w.i32(self.protocol);
+        write_opt_str(w, &self.current_server);
+        w.i32(self.device_os);
+        write_str(w, self.device_model.as_str());
+        write_str(w, self.client_version.as_str());
+        w.bool(self.is_admin);
+        w.bool(self.online_mode);
+        write_str(w, self.locale.as_str());
+        write_pack_vec(w, self.applied_packs.as_slice());
+        write_str_vec(w, self.experiments.as_slice());
+    }
+
+    pub fn read_from(r: &mut Reader<'_>) -> Option<PlayerSnapshotMsg> {
+        let uuid = read_uuid16(r)?;
+        let username = read_str(r)?;
+        let xuid = read_str(r)?;
+        let remote_ip = read_str(r)?;
+        let Ok(remote_port) = r.u16() else {
+            return None;
+        };
+        let virtual_host = read_str(r)?;
+        let Ok(protocol) = r.i32() else {
+            return None;
+        };
+        let current_server = read_opt_str(r)?;
+        let Ok(device_os) = r.i32() else {
+            return None;
+        };
+        let device_model = read_str(r)?;
+        let client_version = read_str(r)?;
+        let Ok(is_admin) = r.bool() else {
+            return None;
+        };
+        let Ok(online_mode) = r.bool() else {
+            return None;
+        };
+        let locale = read_str(r)?;
+        let applied_packs = read_pack_vec(r)?;
+        let experiments = read_str_vec(r)?;
+        Some(PlayerSnapshotMsg {
+            uuid,
+            username,
+            xuid,
+            remote_ip,
+            remote_port,
+            virtual_host,
+            protocol,
+            current_server,
+            device_os,
+            device_model,
+            client_version,
+            is_admin,
+            online_mode,
+            locale,
+            applied_packs,
+            experiments,
+        })
+    }
+}
+
+pub fn encode_player_list(players: &[PlayerSnapshotMsg]) -> Vec<u8> {
+    let mut w = Writer::new();
+    let n = if players.len() <= u32::MAX as usize {
+        players.len() as u32
+    } else {
+        u32::MAX
+    };
+    w.u32(n);
+    let mut i: usize = 0;
+    'wpl: while i < (n as usize) {
+        players[i].write_to(&mut w);
+        i += 1;
+    }
+    writer_to_vec(&w)
+}
+
+pub fn encode_opt_player(player: &Option<PlayerSnapshotMsg>) -> Vec<u8> {
+    let mut w = Writer::new();
+    match player {
+        Some(p) => {
+            w.u8(1);
+            p.write_to(&mut w);
+        }
+        None => w.u8(0),
+    }
+    writer_to_vec(&w)
+}
+
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub struct ServerSnapshotMsg {
+    pub name: String,
+    pub address: String,
+    pub players: Vec<[u8; 16]>,
+    pub backend_connected: bool,
+}
+
+impl ServerSnapshotMsg {
+    pub fn write_to(&self, w: &mut Writer) {
+        write_str(w, self.name.as_str());
+        write_str(w, self.address.as_str());
+        let n = if self.players.len() <= u32::MAX as usize {
+            self.players.len() as u32
+        } else {
+            u32::MAX
+        };
+        w.u32(n);
+        let mut i: usize = 0;
+        'wsp: while i < (n as usize) {
+            write_uuid16(w, &self.players[i]);
+            i += 1;
+        }
+        w.bool(self.backend_connected);
+    }
+}
+
+pub fn encode_server_list(servers: &[ServerSnapshotMsg]) -> Vec<u8> {
+    let mut w = Writer::new();
+    let n = if servers.len() <= u32::MAX as usize {
+        servers.len() as u32
+    } else {
+        u32::MAX
+    };
+    w.u32(n);
+    let mut i: usize = 0;
+    'wsl: while i < (n as usize) {
+        servers[i].write_to(&mut w);
+        i += 1;
+    }
+    writer_to_vec(&w)
+}
+
+pub fn encode_opt_server(server: &Option<ServerSnapshotMsg>) -> Vec<u8> {
+    let mut w = Writer::new();
+    match server {
+        Some(s) => {
+            w.u8(1);
+            s.write_to(&mut w);
+        }
+        None => w.u8(0),
+    }
+    writer_to_vec(&w)
+}
+
+pub fn encode_opt_ping(ping: &Option<ServerPingMsg>) -> Vec<u8> {
+    let mut w = Writer::new();
+    match ping {
+        Some(p) => {
+            w.u8(1);
+            p.write_to(&mut w);
+        }
+        None => w.u8(0),
+    }
+    writer_to_vec(&w)
+}
+
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub struct ProxyInfoMsg {
+    pub version: String,
+    pub motd: String,
+    pub show_max_players: i32,
+    pub online_mode: bool,
+    pub player_count: u32,
+    pub server_count: u32,
+    pub bind_address: String,
+}
+
+impl ProxyInfoMsg {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = Writer::new();
+        write_str(&mut w, self.version.as_str());
+        write_str(&mut w, self.motd.as_str());
+        w.i32(self.show_max_players);
+        w.bool(self.online_mode);
+        w.u32(self.player_count);
+        w.u32(self.server_count);
+        write_str(&mut w, self.bind_address.as_str());
+        writer_to_vec(&w)
+    }
+}
+
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub enum DispatchEventMsg {
+    PreLogin {
+        remote_ip: String,
+        remote_port: u16,
+        username: String,
+        protocol: i32,
+        virtual_host: String,
+    },
+    PostAuthChain {
+        remote_ip: String,
+        remote_port: u16,
+        virtual_host: String,
+        protocol: i32,
+        uuid: [u8; 16],
+        username: String,
+        xuid: String,
+        device_os: i32,
+        device_model: String,
+        client_version: String,
+        online_mode: bool,
+        is_admin: bool,
+        default_server: Option<String>,
+        want_profile: bool,
+        want_permissions: bool,
+        want_login: bool,
+        want_initial_server: bool,
+        registered_permissions: Vec<String>,
+        locale: String,
+        want_packs: bool,
+        base_packs: Vec<PackEntryMsg>,
+    },
+    ServerPreConnect {
+        player: PlayerSnapshotMsg,
+        target_server: String,
+        is_initial: bool,
+        want_packs: bool,
+        base_packs: Vec<PackEntryMsg>,
+    },
+    KickedFromServer {
+        player_uuid: [u8; 16],
+        player_name: String,
+        server: String,
+        reason: String,
+        during_connect: bool,
+        fallback_server: Option<String>,
+    },
+    CommandExecute {
+        source_kind: u8,
+        player_uuid: Option<[u8; 16]>,
+        player_name: String,
+        command_line: String,
+        is_proxy_command: bool,
+    },
+    PlayerTransfer {
+        player_uuid: [u8; 16],
+        player_name: String,
+        host: String,
+        port: u16,
+    },
+    PlayerChat {
+        player_uuid: [u8; 16],
+        player_name: String,
+        message: String,
+    },
+    SwitchIncompatible {
+        player: PlayerSnapshotMsg,
+        target_server: String,
+        previous_server: Option<String>,
+        reasons: u8,
+        can_stay: bool,
+        default_reconnect: bool,
+    },
+}
+
+impl DispatchEventMsg {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = Writer::new();
+        match self {
+            DispatchEventMsg::PreLogin {
+                remote_ip,
+                remote_port,
+                username,
+                protocol,
+                virtual_host,
+            } => {
+                w.u8(1);
+                write_str(&mut w, remote_ip.as_str());
+                w.u16(*remote_port);
+                write_str(&mut w, username.as_str());
+                w.i32(*protocol);
+                write_str(&mut w, virtual_host.as_str());
+            }
+            DispatchEventMsg::PostAuthChain {
+                remote_ip,
+                remote_port,
+                virtual_host,
+                protocol,
+                uuid,
+                username,
+                xuid,
+                device_os,
+                device_model,
+                client_version,
+                online_mode,
+                is_admin,
+                default_server,
+                want_profile,
+                want_permissions,
+                want_login,
+                want_initial_server,
+                registered_permissions,
+                locale,
+                want_packs,
+                base_packs,
+            } => {
+                w.u8(2);
+                write_str(&mut w, remote_ip.as_str());
+                w.u16(*remote_port);
+                write_str(&mut w, virtual_host.as_str());
+                w.i32(*protocol);
+                write_uuid16(&mut w, uuid);
+                write_str(&mut w, username.as_str());
+                write_str(&mut w, xuid.as_str());
+                w.i32(*device_os);
+                write_str(&mut w, device_model.as_str());
+                write_str(&mut w, client_version.as_str());
+                w.bool(*online_mode);
+                w.bool(*is_admin);
+                write_opt_str(&mut w, default_server);
+                w.bool(*want_profile);
+                w.bool(*want_permissions);
+                w.bool(*want_login);
+                w.bool(*want_initial_server);
+                write_str_vec(&mut w, registered_permissions.as_slice());
+                write_str(&mut w, locale.as_str());
+                w.bool(*want_packs);
+                write_pack_vec(&mut w, base_packs.as_slice());
+            }
+            DispatchEventMsg::ServerPreConnect {
+                player,
+                target_server,
+                is_initial,
+                want_packs,
+                base_packs,
+            } => {
+                w.u8(3);
+                player.write_to(&mut w);
+                write_str(&mut w, target_server.as_str());
+                w.bool(*is_initial);
+                w.bool(*want_packs);
+                write_pack_vec(&mut w, base_packs.as_slice());
+            }
+            DispatchEventMsg::KickedFromServer {
+                player_uuid,
+                player_name,
+                server,
+                reason,
+                during_connect,
+                fallback_server,
+            } => {
+                w.u8(4);
+                write_uuid16(&mut w, player_uuid);
+                write_str(&mut w, player_name.as_str());
+                write_str(&mut w, server.as_str());
+                write_str(&mut w, reason.as_str());
+                w.bool(*during_connect);
+                write_opt_str(&mut w, fallback_server);
+            }
+            DispatchEventMsg::CommandExecute {
+                source_kind,
+                player_uuid,
+                player_name,
+                command_line,
+                is_proxy_command,
+            } => {
+                w.u8(5);
+                w.u8(*source_kind);
+                write_opt_uuid16(&mut w, player_uuid);
+                write_str(&mut w, player_name.as_str());
+                write_str(&mut w, command_line.as_str());
+                w.bool(*is_proxy_command);
+            }
+            DispatchEventMsg::PlayerTransfer {
+                player_uuid,
+                player_name,
+                host,
+                port,
+            } => {
+                w.u8(6);
+                write_uuid16(&mut w, player_uuid);
+                write_str(&mut w, player_name.as_str());
+                write_str(&mut w, host.as_str());
+                w.u16(*port);
+            }
+            DispatchEventMsg::PlayerChat {
+                player_uuid,
+                player_name,
+                message,
+            } => {
+                w.u8(7);
+                write_uuid16(&mut w, player_uuid);
+                write_str(&mut w, player_name.as_str());
+                write_str(&mut w, message.as_str());
+            }
+            DispatchEventMsg::SwitchIncompatible {
+                player,
+                target_server,
+                previous_server,
+                reasons,
+                can_stay,
+                default_reconnect,
+            } => {
+                w.u8(8);
+                player.write_to(&mut w);
+                write_str(&mut w, target_server.as_str());
+                write_opt_str(&mut w, previous_server);
+                w.u8(*reasons);
+                w.bool(*can_stay);
+                w.bool(*default_reconnect);
+            }
+        }
+        writer_to_vec(&w)
+    }
+}
+
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub enum EventDecisionMsg {
+    PreLogin {
+        action: u8,
+        reason: String,
+    },
+    PostAuthChain {
+        allowed: bool,
+        deny_reason: String,
+        modified_name: Option<String>,
+        permissions: Vec<(String, i8)>,
+        initial_server: Option<String>,
+        packs: Option<Vec<PackEntryMsg>>,
+    },
+    ServerPreConnect {
+        allowed: bool,
+        target_server: String,
+        packs: Option<Vec<PackEntryMsg>>,
+    },
+    KickedFromServer {
+        action: u8,
+        target_server: String,
+        message: String,
+    },
+    CommandExecute {
+        action: u8,
+        command_line: String,
+    },
+    PlayerTransfer {
+        action: u8,
+        target_server: String,
+        host: String,
+        port: u16,
+    },
+    PlayerChat {
+        allowed: bool,
+        message: String,
+    },
+    SwitchIncompatible {
+        reconnect: bool,
+        message: Option<String>,
+    },
+}
+
+impl EventDecisionMsg {
+    pub fn decode(payload: &[u8]) -> Option<EventDecisionMsg> {
+        let b = bytes_from_slice(payload);
+        let mut r = Reader::new(&b);
+        let Ok(tag) = r.u8() else {
+            return None;
+        };
+        match tag {
+            1 => {
+                let Ok(action) = r.u8() else {
+                    return None;
+                };
+                let reason = read_str(&mut r)?;
+                Some(EventDecisionMsg::PreLogin { action, reason })
+            }
+            2 => {
+                let Ok(allowed) = r.bool() else {
+                    return None;
+                };
+                let deny_reason = read_str(&mut r)?;
+                let modified_name = read_opt_str(&mut r)?;
+                let Ok(raw_pn) = r.u32() else {
+                    return None;
+                };
+                let count = raw_pn as usize;
+                if count > r.remaining() / 5 {
+                    return None;
+                }
+                let mut permissions: Vec<(String, i8)> = Vec::with_capacity(count);
+                let mut i: usize = 0;
+                'rperm: while i < count {
+                    let node = read_str(&mut r)?;
+                    let Ok(val) = r.i8() else {
+                        return None;
+                    };
+                    permissions.push((node, val));
+                    i += 1;
+                }
+                let initial_server = read_opt_str(&mut r)?;
+                let packs = read_opt_pack_vec(&mut r)?;
+                Some(EventDecisionMsg::PostAuthChain {
+                    allowed,
+                    deny_reason,
+                    modified_name,
+                    permissions,
+                    initial_server,
+                    packs,
+                })
+            }
+            3 => {
+                let Ok(allowed) = r.bool() else {
+                    return None;
+                };
+                let target_server = read_str(&mut r)?;
+                let packs = read_opt_pack_vec(&mut r)?;
+                Some(EventDecisionMsg::ServerPreConnect {
+                    allowed,
+                    target_server,
+                    packs,
+                })
+            }
+            4 => {
+                let Ok(action) = r.u8() else {
+                    return None;
+                };
+                let target_server = read_str(&mut r)?;
+                let message = read_str(&mut r)?;
+                Some(EventDecisionMsg::KickedFromServer {
+                    action,
+                    target_server,
+                    message,
+                })
+            }
+            5 => {
+                let Ok(action) = r.u8() else {
+                    return None;
+                };
+                let command_line = read_str(&mut r)?;
+                Some(EventDecisionMsg::CommandExecute {
+                    action,
+                    command_line,
+                })
+            }
+            6 => {
+                let Ok(action) = r.u8() else {
+                    return None;
+                };
+                let target_server = read_str(&mut r)?;
+                let host = read_str(&mut r)?;
+                let Ok(port) = r.u16() else {
+                    return None;
+                };
+                Some(EventDecisionMsg::PlayerTransfer {
+                    action,
+                    target_server,
+                    host,
+                    port,
+                })
+            }
+            7 => {
+                let Ok(allowed) = r.bool() else {
+                    return None;
+                };
+                let message = read_str(&mut r)?;
+                Some(EventDecisionMsg::PlayerChat { allowed, message })
+            }
+            8 => {
+                let Ok(reconnect) = r.bool() else {
+                    return None;
+                };
+                let message = read_opt_str(&mut r)?;
+                Some(EventDecisionMsg::SwitchIncompatible { reconnect, message })
+            }
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub enum NotifyEventMsg {
+    ProxyInitialize,
+    ProxyReload,
+    ListenerBound {
+        address: String,
+        protocol: String,
+    },
+    ListenerClose {
+        address: String,
+        protocol: String,
+    },
+    ServerRegistered {
+        name: String,
+        address: String,
+    },
+    ServerUnregistered {
+        name: String,
+        address: String,
+    },
+    ConnectionHandshake {
+        remote_ip: String,
+        remote_port: u16,
+        virtual_host: String,
+        protocol: i32,
+    },
+    PostLogin {
+        player: PlayerSnapshotMsg,
+    },
+    Disconnect {
+        uuid: [u8; 16],
+        username: String,
+        login_status: u8,
+    },
+    ServerConnected {
+        uuid: [u8; 16],
+        username: String,
+        server: String,
+        previous_server: Option<String>,
+    },
+    ServerPostConnect {
+        uuid: [u8; 16],
+        username: String,
+        server: String,
+        previous_server: Option<String>,
+    },
+    PlayerSettingsChanged {
+        uuid: [u8; 16],
+        username: String,
+        view_distance: i32,
+        locale: String,
+    },
+}
+
+impl NotifyEventMsg {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = Writer::new();
+        match self {
+            NotifyEventMsg::ProxyInitialize => w.u8(1),
+            NotifyEventMsg::ProxyReload => w.u8(2),
+            NotifyEventMsg::ListenerBound { address, protocol } => {
+                w.u8(3);
+                write_str(&mut w, address.as_str());
+                write_str(&mut w, protocol.as_str());
+            }
+            NotifyEventMsg::ListenerClose { address, protocol } => {
+                w.u8(4);
+                write_str(&mut w, address.as_str());
+                write_str(&mut w, protocol.as_str());
+            }
+            NotifyEventMsg::ServerRegistered { name, address } => {
+                w.u8(5);
+                write_str(&mut w, name.as_str());
+                write_str(&mut w, address.as_str());
+            }
+            NotifyEventMsg::ServerUnregistered { name, address } => {
+                w.u8(6);
+                write_str(&mut w, name.as_str());
+                write_str(&mut w, address.as_str());
+            }
+            NotifyEventMsg::ConnectionHandshake {
+                remote_ip,
+                remote_port,
+                virtual_host,
+                protocol,
+            } => {
+                w.u8(7);
+                write_str(&mut w, remote_ip.as_str());
+                w.u16(*remote_port);
+                write_str(&mut w, virtual_host.as_str());
+                w.i32(*protocol);
+            }
+            NotifyEventMsg::PostLogin { player } => {
+                w.u8(8);
+                player.write_to(&mut w);
+            }
+            NotifyEventMsg::Disconnect {
+                uuid,
+                username,
+                login_status,
+            } => {
+                w.u8(9);
+                write_uuid16(&mut w, uuid);
+                write_str(&mut w, username.as_str());
+                w.u8(*login_status);
+            }
+            NotifyEventMsg::ServerConnected {
+                uuid,
+                username,
+                server,
+                previous_server,
+            } => {
+                w.u8(10);
+                write_uuid16(&mut w, uuid);
+                write_str(&mut w, username.as_str());
+                write_str(&mut w, server.as_str());
+                write_opt_str(&mut w, previous_server);
+            }
+            NotifyEventMsg::ServerPostConnect {
+                uuid,
+                username,
+                server,
+                previous_server,
+            } => {
+                w.u8(11);
+                write_uuid16(&mut w, uuid);
+                write_str(&mut w, username.as_str());
+                write_str(&mut w, server.as_str());
+                write_opt_str(&mut w, previous_server);
+            }
+            NotifyEventMsg::PlayerSettingsChanged {
+                uuid,
+                username,
+                view_distance,
+                locale,
+            } => {
+                w.u8(12);
+                write_uuid16(&mut w, uuid);
+                write_str(&mut w, username.as_str());
+                w.i32(*view_distance);
+                write_str(&mut w, locale.as_str());
+            }
+        }
+        writer_to_vec(&w)
+    }
+}
+
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub struct DispatchPingMsg {
+    pub remote_ip: String,
+    pub remote_port: u16,
+    pub virtual_host: String,
+    pub ping: ServerPingMsg,
+}
+
+impl DispatchPingMsg {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = Writer::new();
+        write_str(&mut w, self.remote_ip.as_str());
+        w.u16(self.remote_port);
+        write_str(&mut w, self.virtual_host.as_str());
+        self.ping.write_to(&mut w);
+        writer_to_vec(&w)
+    }
+}
+
+pub type PingDecisionMsg = ServerPingMsg;
+
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub struct DispatchCommandMsg {
+    pub source_kind: u8,
+    pub player_uuid: Option<[u8; 16]>,
+    pub player_name: String,
+    pub is_admin: bool,
+    pub alias: String,
+    pub arguments: String,
+}
+
+impl DispatchCommandMsg {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.u8(self.source_kind);
+        write_opt_uuid16(&mut w, &self.player_uuid);
+        write_str(&mut w, self.player_name.as_str());
+        w.bool(self.is_admin);
+        write_str(&mut w, self.alias.as_str());
+        write_str(&mut w, self.arguments.as_str());
+        writer_to_vec(&w)
+    }
+}
+
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub struct CommandDecisionMsg {
+    pub handled: bool,
+    pub output_lines: Vec<String>,
+}
+
+impl CommandDecisionMsg {
+    pub fn decode(payload: &[u8]) -> Option<CommandDecisionMsg> {
+        let b = bytes_from_slice(payload);
+        let mut r = Reader::new(&b);
+        let Ok(handled) = r.bool() else {
+            return None;
+        };
+        let output_lines = read_str_vec(&mut r)?;
+        Some(CommandDecisionMsg {
+            handled,
+            output_lines,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub struct DispatchPluginMessageMsg {
+    pub source_server: String,
+    pub player_uuid: Option<[u8; 16]>,
+    pub channel: String,
+    pub payload: Vec<u8>,
+}
+
+impl DispatchPluginMessageMsg {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = Writer::new();
+        write_str(&mut w, self.source_server.as_str());
+        write_opt_uuid16(&mut w, &self.player_uuid);
+        write_str(&mut w, self.channel.as_str());
+        write_bytes(&mut w, self.payload.as_slice());
+        writer_to_vec(&w)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PluginMessageDecisionMsg {
+    pub handled: bool,
+}
+
+impl PluginMessageDecisionMsg {
+    pub fn decode(payload: &[u8]) -> Option<PluginMessageDecisionMsg> {
+        let handled = read_bool_resp(payload)?;
+        Some(PluginMessageDecisionMsg { handled })
+    }
+}
+
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub struct PlayerLookupReq {
+    pub by_uuid: Option<[u8; 16]>,
+    pub by_name: Option<String>,
+}
+
+impl PlayerLookupReq {
+    pub fn decode(payload: &[u8]) -> Option<PlayerLookupReq> {
+        let b = bytes_from_slice(payload);
+        let mut r = Reader::new(&b);
+        let by_uuid = read_opt_uuid16(&mut r)?;
+        let by_name = read_opt_str(&mut r)?;
+        Some(PlayerLookupReq { by_uuid, by_name })
+    }
+}
+
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub struct RegisterServerReq {
+    pub name: String,
+    pub address: String,
+}
+
+impl RegisterServerReq {
+    pub fn decode(payload: &[u8]) -> Option<RegisterServerReq> {
+        let b = bytes_from_slice(payload);
+        let mut r = Reader::new(&b);
+        let name = read_str(&mut r)?;
+        let address = read_str(&mut r)?;
+        Some(RegisterServerReq { name, address })
+    }
+}
+
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub struct UnregisterServerReq {
+    pub name: String,
+}
+
+impl UnregisterServerReq {
+    pub fn decode(payload: &[u8]) -> Option<UnregisterServerReq> {
+        let b = bytes_from_slice(payload);
+        let mut r = Reader::new(&b);
+        Some(UnregisterServerReq {
+            name: read_str(&mut r)?,
+        })
+    }
+}
+
+pub type PingServerReq = UnregisterServerReq;
+
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub struct PlayerSendMessageReq {
+    pub uuid: [u8; 16],
+    pub message: String,
+}
+
+impl PlayerSendMessageReq {
+    pub fn decode(payload: &[u8]) -> Option<PlayerSendMessageReq> {
+        let b = bytes_from_slice(payload);
+        let mut r = Reader::new(&b);
+        let uuid = read_uuid16(&mut r)?;
+        let message = read_str(&mut r)?;
+        Some(PlayerSendMessageReq { uuid, message })
+    }
+}
+
+pub type PlayerSendActionBarReq = PlayerSendMessageReq;
+pub type PlayerDisconnectReq = PlayerSendMessageReq;
+
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub struct PlayerSendTitleReq {
+    pub uuid: [u8; 16],
+    pub title: String,
+    pub subtitle: String,
+    pub fade_in: i32,
+    pub stay: i32,
+    pub fade_out: i32,
+}
+
+impl PlayerSendTitleReq {
+    pub fn decode(payload: &[u8]) -> Option<PlayerSendTitleReq> {
+        let b = bytes_from_slice(payload);
+        let mut r = Reader::new(&b);
+        let uuid = read_uuid16(&mut r)?;
+        let title = read_str(&mut r)?;
+        let subtitle = read_str(&mut r)?;
+        let Ok(fade_in) = r.i32() else {
+            return None;
+        };
+        let Ok(stay) = r.i32() else {
+            return None;
+        };
+        let Ok(fade_out) = r.i32() else {
+            return None;
+        };
+        Some(PlayerSendTitleReq {
+            uuid,
+            title,
+            subtitle,
+            fade_in,
+            stay,
+            fade_out,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub struct PlayerConnectServerReq {
+    pub uuid: [u8; 16],
+    pub server: String,
+}
+
+impl PlayerConnectServerReq {
+    pub fn decode(payload: &[u8]) -> Option<PlayerConnectServerReq> {
+        let b = bytes_from_slice(payload);
+        let mut r = Reader::new(&b);
+        let uuid = read_uuid16(&mut r)?;
+        let server = read_str(&mut r)?;
+        Some(PlayerConnectServerReq { uuid, server })
+    }
+}
+
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub struct PlayerConnectServerResp {
+    pub status: u8,
+    pub reason: String,
+}
+
+impl PlayerConnectServerResp {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.u8(self.status);
+        write_str(&mut w, self.reason.as_str());
+        writer_to_vec(&w)
+    }
+}
+
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub struct PlayerTransferHostReq {
+    pub uuid: [u8; 16],
+    pub host: String,
+    pub port: u16,
+    pub reload_world: bool,
+}
+
+impl PlayerTransferHostReq {
+    pub fn decode(payload: &[u8]) -> Option<PlayerTransferHostReq> {
+        let b = bytes_from_slice(payload);
+        let mut r = Reader::new(&b);
+        let uuid = read_uuid16(&mut r)?;
+        let host = read_str(&mut r)?;
+        let Ok(port) = r.u16() else {
+            return None;
+        };
+        let reload_world = if r.remaining() > 0 {
+            let Ok(rw) = r.bool() else {
+                return None;
+            };
+            rw
+        } else {
+            false
+        };
+        Some(PlayerTransferHostReq {
+            uuid,
+            host,
+            port,
+            reload_world,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub struct PlayerReconnectReq {
+    pub uuid: [u8; 16],
+    pub target_server: Option<String>,
+}
+
+impl PlayerReconnectReq {
+    pub fn decode(payload: &[u8]) -> Option<PlayerReconnectReq> {
+        let b = bytes_from_slice(payload);
+        let mut r = Reader::new(&b);
+        let uuid = read_uuid16(&mut r)?;
+        let target_server = read_opt_str(&mut r)?;
+        Some(PlayerReconnectReq {
+            uuid,
+            target_server,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub struct ExecuteCommandReq {
+    pub source_kind: u8,
+    pub player_uuid: Option<[u8; 16]>,
+    pub command_line: String,
+}
+
+impl ExecuteCommandReq {
+    pub fn decode(payload: &[u8]) -> Option<ExecuteCommandReq> {
+        let b = bytes_from_slice(payload);
+        let mut r = Reader::new(&b);
+        let Ok(source_kind) = r.u8() else {
+            return None;
+        };
+        let player_uuid = read_opt_uuid16(&mut r)?;
+        let command_line = read_str(&mut r)?;
+        Some(ExecuteCommandReq {
+            source_kind,
+            player_uuid,
+            command_line,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub struct ExecuteCommandResp {
+    pub ok: bool,
+    pub output_lines: Vec<String>,
+}
+
+impl ExecuteCommandResp {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.bool(self.ok);
+        write_str_vec(&mut w, self.output_lines.as_slice());
+        writer_to_vec(&w)
+    }
+}
+
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub struct SendPluginMessageReq {
+    pub target_kind: u8,
+    pub server_name: String,
+    pub player_uuid: Option<[u8; 16]>,
+    pub channel: String,
+    pub payload: Vec<u8>,
+}
+
+impl SendPluginMessageReq {
+    pub fn decode(payload: &[u8]) -> Option<SendPluginMessageReq> {
+        let b = bytes_from_slice(payload);
+        let mut r = Reader::new(&b);
+        let Ok(target_kind) = r.u8() else {
+            return None;
+        };
+        let server_name = read_str(&mut r)?;
+        let player_uuid = read_opt_uuid16(&mut r)?;
+        let channel = read_str(&mut r)?;
+        let data = read_bytes(&mut r)?;
+        Some(SendPluginMessageReq {
+            target_kind,
+            server_name,
+            player_uuid,
+            channel,
+            payload: data,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub struct BroadcastMessageReq {
+    pub message: String,
+}
+
+impl BroadcastMessageReq {
+    pub fn decode(payload: &[u8]) -> Option<BroadcastMessageReq> {
+        let b = bytes_from_slice(payload);
+        let mut r = Reader::new(&b);
+        Some(BroadcastMessageReq {
+            message: read_str(&mut r)?,
+        })
+    }
+}
+
+pub type ShutdownProxyReq = BroadcastMessageReq;

@@ -1,0 +1,21 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌+◌
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_exact_clones, with_lists, with_powers
+from Rattle.core.specs.Lemmas.Text.Str use after_ascii, before_ascii, before_suffix
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_take, drop_next, is_nil, take_next
+use Rattle.endgate_session.specs as specs
+from native.List use drop-take, elements, length, lengths, take-length
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+pub sum_lengths_snoc : (xs : List (List ℕ)) (f : List ℕ) → specs.sum_lengths (xs ++ [ f ]) ≡ specs.sum_lengths xs + length f
+sum_lengths_snoc [] f = omega
+sum_lengths_snoc (x ∷ xs) f = ap (λ t. length x + t) (sum_lengths_snoc xs f) ∙ omega
+
+pub ruleset default_tactic = (
+    auto, with_elements, with_exact_clones, with_lists, with_powers, elements, lengths,
+    at_take, take_next, drop_next, take-length, drop-take, is_nil,
+    append-nil, append_assoc, after_ascii, before_ascii, before_suffix, sum_lengths_snoc)

@@ -1,0 +1,135 @@
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌
+pub from Rattle.core.specs.Numbers.Bits use little_endian, of_little_endian
+from Rattle.core.specs.Numbers.Int use signed
+from Rattle.core.specs.Text.Str use in_lowercase
+from Rattle.endgate_auth.specs.Jwt use
+    find_byte_in, jwt_sign_es384, jwt_str_field, jwt_verify_es384, k_alg, k_x5u, s_es384
+from Rattle.endgate_auth.types use
+    jwt-JsonWebToken as JsonWebToken,
+    token-AuthType as AuthType
+from Rattle.endgate_crypto.specs.Base64 use encode_standard
+from Rattle.endgate_crypto.specs.Ecdsa use
+    encode_p384_spki_base64, p384_from_spki_base64, p384_pubkey_of_secret, p384_valid_pubkey
+from Rattle.endgate_crypto.types use ecdsa-P384VerifyingKey as P384VerifyingKey
+pub from Rattle.endgate_formats.specs.Json use json_as_object
+from Rattle.endgate_formats.types use
+    json-JsonValue as JsonValue,
+    json-JsonValue-Object-pair as JsonPair,
+    json-JsonValue-Object-pair-list as JsonPairList
+from RattleIntegers.Integer use ltb_ℤ, pos, positive_part, ℤ
+from native.Bool use eqb, ltb
+from native.List use drop, get_or, length, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub is_ws_byte : ℕ → Bool
+is_ws_byte b = eqb b 32 || eqb b 9 || eqb b 10 || eqb b 13 || eqb b 12
+
+abbrev pub rfind_byte_prefix : List ℕ → ℕ → ℕ → Option ℕ
+rfind_byte_prefix _ _ zero = none
+rfind_byte_prefix bs target (suc k) =
+    cond (eqb (get_or bs k 0) target)
+      (some k)
+      (rfind_byte_prefix bs target k)
+
+abbrev pub all_digits_from : List ℕ → ℕ → ℕ → Bool
+all_digits_from _ _ zero = true
+all_digits_from bs idx (suc rem) =
+    let b = get_or bs idx 0 in
+    cond (ltb b 48 || ltb 57 b)
+      false
+      (all_digits_from bs (idx + 1) rem)
+
+abbrev pub trim_left_idx : List ℕ → ℕ → ℕ → ℕ
+trim_left_idx _ idx zero = idx
+trim_left_idx bs idx (suc rem) =
+    cond (is_ws_byte (get_or bs idx 0))
+      (trim_left_idx bs (idx + 1) rem)
+      idx
+
+abbrev pub trim_right_idx : List ℕ → ℕ → ℕ → ℕ
+trim_right_idx _ start zero = start
+trim_right_idx bs start (suc rem) =
+    let end = start + suc rem in
+    cond (is_ws_byte (get_or bs (end - 1) 0))
+      (trim_right_idx bs start rem)
+      end
+
+abbrev pub trim_ws : List ℕ → List ℕ
+trim_ws bs =
+    let start = trim_left_idx bs 0 (length bs) in
+    let end = trim_right_idx bs start (length bs - start) in
+    drop start (take end bs)
+
+abbrev pub clean_vhost_spec : List ℕ → List ℕ
+clean_vhost_spec addr =
+    let before_nul : List ℕ =
+      elim (find_byte_in addr 0 0) [
+        | none ↦ addr
+        | some idx ↦ take idx addr
+      ] in
+    let trimmed = trim_ws before_nul in
+    let host : List ℕ =
+      cond (not (eqb (length trimmed) 0) && eqb (get_or trimmed 0 0) 91)
+        (let bracketed = drop 1 trimmed in
+         elim (find_byte_in bracketed 93 0) [
+           | none ↦ bracketed
+           | some close_idx ↦ take close_idx bracketed
+         ])
+        (elim (rfind_byte_prefix trimmed 58 (length trimmed)) [
+          | none ↦ trimmed
+          | some colon_idx ↦
+              let h = take colon_idx trimmed in
+              let p = drop (colon_idx + 1) trimmed in
+              cond (elim (find_byte_in h 58 0) [ | none ↦ true | some _ ↦ false ] && all_digits_from p 0 (length p))
+                h
+                trimmed
+        ]) in
+    let no_dot : List ℕ =
+      cond (not (eqb (length host) 0) && eqb (get_or host (length host - 1) 0) 46)
+        (take (length host - 1) host)
+        host in
+    in_lowercase no_dot
+
+abbrev pub read_long_string_spec : List ℕ → Option (List ℕ × List ℕ)
+read_long_string_spec bs =
+    cond (ltb (length bs) 4)
+      none
+      (let raw_n = of_little_endian [ get_or bs 0 0, get_or bs 1 0, get_or bs 2 0, get_or bs 3 0 ] in
+       let raw_i = signed 32 raw_n in
+       cond (ltb_ℤ raw_i (pos 0))
+         none
+         (let len = positive_part raw_i in
+          let rest = drop 4 bs in
+          cond (ltb (length rest) len)
+            none
+            (some (take len rest, drop len rest))))
+
+abbrev pub k_salt : List ℕ
+k_salt = [ 115, 97, 108, 116 ]
+
+abbrev pub build_server_handshake_spec : List ℕ → List ℕ → Option (List ℕ)
+build_server_handshake_spec secret salt =
+    let xy = p384_pubkey_of_secret secret in
+    cond (p384_valid_pubkey xy.0 xy.1)
+      (let x5u = encode_p384_spki_base64 xy.0 xy.1 in
+       let hdr = JsonValue.Object (
+         JsonPairList.json-JsonValue-Object-pair-list-cons
+           (JsonPair.json-JsonValue-Object-pair-make k_alg (JsonValue.Str s_es384))
+           (JsonPairList.json-JsonValue-Object-pair-list-cons
+             (JsonPair.json-JsonValue-Object-pair-make k_x5u (JsonValue.Str x5u))
+             JsonPairList.json-JsonValue-Object-pair-list-nil)) in
+       let clm = JsonValue.Object (
+         JsonPairList.json-JsonValue-Object-pair-list-cons
+           (JsonPair.json-JsonValue-Object-pair-make k_salt (JsonValue.Str (encode_standard salt)))
+           JsonPairList.json-JsonValue-Object-pair-list-nil) in
+       jwt_sign_es384 secret hdr clm)
+      none
+
+abbrev pub RequestSignedBy : List ℕ → P384VerifyingKey → List ℕ → JsonWebToken → AuthType → Type 0
+RequestSignedBy _ key cpk tok auth_type =
+    (p384_from_spki_base64 cpk ≡ some (key.x, key.y))
+    × (auth_type ≡ AuthType.SelfSigned → jwt_verify_es384 tok key.x key.y ≡ true)
+    × ((cd : JsonWebToken) × (jwt_str_field cd.header k_x5u ≡ cpk) × (jwt_verify_es384 cd key.x key.y ≡ true))

@@ -1,0 +1,140 @@
+use crate::types::{Effect, LegId, PlayerId};
+use endgate_auth::AuthReject;
+use endgate_formats::{Compression, CompressionAlgorithm, batch, push_i64_dec};
+use endgate_protocol::{
+    Bytes, CompressionAlgo, DisconnectInfo, PlayStatusCode, ProtocolVersion, consts,
+};
+
+pub fn proto_to_batch_algo(algo: CompressionAlgo) -> CompressionAlgorithm {
+    match algo {
+        CompressionAlgo::Zlib => CompressionAlgorithm::Zlib,
+        CompressionAlgo::Snappy => CompressionAlgorithm::Snappy,
+        CompressionAlgo::None => CompressionAlgorithm::None,
+    }
+}
+
+pub fn batch_to_proto_algo(algo: CompressionAlgorithm) -> CompressionAlgo {
+    match algo {
+        CompressionAlgorithm::Zlib => CompressionAlgo::Zlib,
+        CompressionAlgorithm::Snappy => CompressionAlgo::Snappy,
+        CompressionAlgorithm::None => CompressionAlgo::None,
+    }
+}
+
+pub fn send_client_frames(
+    player: PlayerId,
+    comp: Option<Compression>,
+    frames: &[Vec<u8>],
+    fx: &mut Vec<Effect>,
+) {
+    if frames.is_empty() {
+        return;
+    }
+    if let Ok(encoded) = batch::encode(frames, comp) {
+        fx.push(Effect::SendClient {
+            player,
+            batch: encoded,
+        });
+    }
+}
+
+pub fn send_client_one(
+    player: PlayerId,
+    comp: Option<Compression>,
+    frame: Bytes,
+    fx: &mut Vec<Effect>,
+) {
+    let mut frames: Vec<Vec<u8>> = Vec::with_capacity(1);
+    frames.push(frame.into_vec());
+    send_client_frames(player, comp, frames.as_slice(), fx);
+}
+
+pub fn send_leg_frames(
+    leg: LegId,
+    comp: Option<Compression>,
+    frames: &[Vec<u8>],
+    fx: &mut Vec<Effect>,
+) {
+    if frames.is_empty() {
+        return;
+    }
+    if let Ok(encoded) = batch::encode(frames, comp) {
+        fx.push(Effect::SendLeg {
+            leg,
+            batch: encoded,
+        });
+    }
+}
+
+pub fn send_leg_one(
+    leg: LegId,
+    comp: Option<Compression>,
+    frame: Bytes,
+    fx: &mut Vec<Effect>,
+) {
+    let mut frames: Vec<Vec<u8>> = Vec::with_capacity(1);
+    frames.push(frame.into_vec());
+    send_leg_frames(leg, comp, frames.as_slice(), fx);
+}
+
+pub fn play_status_for(protocol: i32) -> i32 {
+    if protocol > ProtocolVersion::MAXIMUM_VERSION.get_protocol() {
+        consts::play_status_failed_server(ProtocolVersion::MAXIMUM_VERSION)
+    } else {
+        consts::play_status_failed_client(ProtocolVersion::MAXIMUM_VERSION)
+    }
+}
+
+pub const fn reason_of(v: ProtocolVersion, reject: AuthReject) -> i32 {
+    match reject {
+        AuthReject::NotAuthenticated | AuthReject::BindingMismatch | AuthReject::NotYetValid => {
+            consts::disconnect_reason_not_authenticated(v)
+        }
+        AuthReject::NoCertificate => consts::disconnect_reason_login_packet_no_cert(v),
+        AuthReject::InvalidName => consts::disconnect_reason_invalid_name(v),
+        AuthReject::ExpiredToken => consts::disconnect_reason_expired_token(v),
+        AuthReject::HostWithoutKeys => consts::disconnect_reason_host_without_keys(v),
+        AuthReject::EnvironmentMismatch => consts::disconnect_reason_discovery_mismatch(v),
+    }
+}
+
+pub fn disconnect_reason_text(info: &DisconnectInfo) -> String {
+    if let Some(ref msg) = info.message {
+        if !msg.as_bytes().is_empty() {
+            if let Ok(s) = core::str::from_utf8(msg.as_bytes()) {
+                return String::from(s);
+            }
+        }
+    }
+    let mut s = String::from("disconnected with reason ");
+    push_i64_dec(&mut s, info.reason as i64);
+    s
+}
+
+pub fn login_failure_message(v: ProtocolVersion, status: PlayStatusCode) -> Option<&'static str> {
+    match status.0 {
+        c if c == consts::play_status_failed_client(v) => Some("Could not connect: Outdated client!"),
+        c if c == consts::play_status_failed_server(v) => Some(
+            "The host is using an older version of Minecraft. Everyone should update to the latest version of Minecraft and try again.",
+        ),
+        c if c == consts::play_status_failed_invalid_tenant(v) => {
+            Some("Unable to connect to the world. Please check your join code and try again.")
+        }
+        c if c == consts::play_status_failed_edu_to_vanilla(v) => {
+            Some("The server is not running Minecraft Education. Failed to connect.")
+        }
+        c if c == consts::play_status_failed_vanilla_to_edu(v) => {
+            Some("The server is running an incompatible edition of Minecraft. Failed to connect.")
+        }
+        c if c == consts::play_status_failed_full_sub_client(v) => {
+            Some("Wow this server is popular! Check back later to see if space opens up.")
+        }
+        c if c == consts::play_status_failed_editor_to_vanilla(v) => {
+            Some("The server is not in Editor Mode. Failed to connect.")
+        }
+        c if c == consts::play_status_failed_vanilla_to_editor(v) => {
+            Some("The server is in Editor Mode. Failed to connect.")
+        }
+        _ => None,
+    }
+}

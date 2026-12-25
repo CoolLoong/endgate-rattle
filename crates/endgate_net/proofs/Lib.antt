@@ -1,0 +1,119 @@
+from RattleGenerated.Prelude use ThisTarget, inl, inr, true
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_exact_clones, with_lists, with_powers
+from Rattle.core.specs.Lemmas.Text.Str use after_ascii, before_ascii, before_suffix
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_take, drop_next, is_nil, take_next
+from Rattle.endgate_crypto.specs.AesGcm use gcm_seal_spec, ghash_compute_spec, xor_bytes_involution, xor_bytes_list
+from Rattle.endgate_crypto.specs.Base64 use encode_url_safe_no_pad
+from Rattle.endgate_crypto.specs.Ecdsa use verify_es384
+from Rattle.endgate_net.crate.needs use
+    identity-verify_answer-returns-clause-fresh-goal,
+    identity-verify_fingerprints-returns-clause-signed-goal,
+    tls13-impl-TlsTrafficKeys-decrypt_record-returns-goal,
+    tls13-impl-TlsTrafficKeys-decrypt_record-strip_pad-preserved-goal,
+    tls13-tls_record_roundtrip-returns-goal
+use Rattle.endgate_net.specs as specs
+from native.List use drop, drop-take, elements, ext_get_or, get_or, length, lengths, take, take-length
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, sym, ◌∙◌, ◌≡◌
+
+pub reassembled_le_max : (a b m : ℕ) → a ≤ m → b ≤ m - a → a + b ≤ m
+reassembled_le_max _ _ _ ha hb = omega only (ha, hb)
+
+pub ruleset default_tactic = (
+    auto, with_elements, with_exact_clones, with_lists, with_powers, elements, lengths,
+    at_take, take_next, drop_next, take-length, drop-take, is_nil,
+    append-nil, append_assoc, after_ascii, before_ascii, before_suffix, xor_bytes_involution,
+    reassembled_le_max)
+
+take_append_left : (a b : List ℕ) → take (length a) (a ++ b) ≡ a
+take_append_left a b =
+    ext_get_or 0 _ _ (grind (auto, lengths)) λ k p. grind (auto, elements, lengths, p)
+
+drop_append_left : (a b : List ℕ) → drop (length a) (a ++ b) ≡ b
+drop_append_left a b =
+    ext_get_or 0 _ _ (grind (auto, lengths)) λ k p. grind (auto, elements, lengths, p)
+
+pub tls13-impl-TlsTrafficKeys-decrypt_record-strip_pad-preserved {𝓁} :
+    tls13-impl-TlsTrafficKeys-decrypt_record-strip_pad-preserved-goal {𝓁}
+tls13-impl-TlsTrafficKeys-decrypt_record-strip_pad-preserved known =
+    let step : known.strip_pad.end ≡ suc (known.strip_pad.end - 1) = omega only known.if-end-gt0.is in
+    let h = ap (specs.strip_zero_tail known.in-Some.field-0) step in
+    grind (default_tactic, h)
+
+pub tls13-impl-TlsTrafficKeys-decrypt_record-returns {𝓁} :
+    tls13-impl-TlsTrafficKeys-decrypt_record-returns-goal {𝓁}
+tls13-impl-TlsTrafficKeys-decrypt_record-returns known =
+    let step : known.strip_pad.end ≡ suc (known.strip_pad.end - 1) = omega only known.if-end-eq0.is in
+    let h = ap (specs.strip_zero_tail known.in-Some.field-0) step in
+    grind (default_tactic, h)
+
+len_xor_bytes : (xs ks : List ℕ) → length (xor_bytes_list xs ks) ≡ length xs
+len_xor_bytes [] _ = grind auto
+len_xor_bytes (_ ∷ _) [] = grind auto
+len_xor_bytes (_ ∷ xt) (_ ∷ kt) =
+    let ih = len_xor_bytes xt kt in
+    grind only ih
+
+len_ghash_compute : (h : ℕ) (aad ct : List ℕ) → length (ghash_compute_spec h aad ct) ≡ 16
+unfolding ghash_compute_spec
+len_ghash_compute _ _ _ = grind (auto, lengths)
+
+pub tls13-tls_record_roundtrip-returns {𝓁} : tls13-tls_record_roundtrip-returns-goal {𝓁}
+tls13-tls_record_roundtrip-returns known =
+    let pt = known.args.plaintext.now in
+    let ct_type = known.args.content_type in
+    let inner = pt ++ [ ct_type ] in
+    let hdr = specs.tls_record_header_spec (length inner + 16) in
+    let nonce = specs.tls_record_nonce_spec known.args.keys.iv known.args.keys.seq in
+    let sealed = gcm_seal_spec known.args.keys.key nonce hdr inner in
+    let h_len_ct : length sealed.0 ≡ length inner = len_xor_bytes inner _ in
+    let h_len_tag : length sealed.1 ≡ 16 =
+        len_xor_bytes _ _ ∙ len_ghash_compute _ hdr sealed.0 in
+    let h_hdr : take 5 (hdr ++ sealed.0 ++ sealed.1) ≡ hdr =
+        let t = take_append_left hdr (sealed.0 ++ sealed.1) in
+        grind (auto, lengths, append_assoc, t) in
+    let h_pay : drop 5 (hdr ++ sealed.0 ++ sealed.1) ≡ sealed.0 ++ sealed.1 =
+        let d = drop_append_left hdr (sealed.0 ++ sealed.1) in
+        grind (auto, lengths, append_assoc, d) in
+    let h_ct : take (length sealed.0) (sealed.0 ++ sealed.1) ≡ sealed.0 =
+        take_append_left sealed.0 sealed.1 in
+    let h_tag : drop (length sealed.0) (sealed.0 ++ sealed.1) ≡ sealed.1 =
+        drop_append_left sealed.0 sealed.1 in
+    let step : length inner ≡ suc (length pt) = grind (auto, lengths) in
+    let h_strip : specs.strip_zero_tail inner (length inner) ≡ length inner =
+        let s = ap (specs.strip_zero_tail inner) step in
+        let g : get_or inner (length pt) 0 ≡ ct_type = grind (auto, elements, lengths) in
+        grind (auto, s, g, known.requires.1) in
+    let h_last : get_or inner (length pt) 0 ≡ ct_type = grind (auto, elements, lengths) in
+    let h_take_pt : take (length pt) inner ≡ pt = take_append_left pt [ ct_type ] in
+    grind (default_tactic, h_len_ct, h_len_tag, h_hdr, h_pay, h_ct, h_tag, h_strip, h_last, h_take_pt)
+
+pub identity-verify_fingerprints-returns-clause-signed {𝓁} :
+    identity-verify_fingerprints-returns-clause-signed-goal {𝓁}
+identity-verify_fingerprints-returns-clause-signed k ok_eq =
+    elim k.if-verify_es384.branch [
+      | inl w ↦
+          let m_eq : k.as_bytes-3.result.now ≡ (k.split_at-header.result.0.now ++ [ 46 ]) ++ encode_url_safe_no_pad k.fingerprint_payload.result =
+              k.as_bytes-3.ensures.same
+              ∙ k.push_str-2.ensures.value
+              ∙ ap (λ t. t ++ k.as_str.result.now)
+                  (k.push_str.ensures.value
+                   ∙ ap (λ t. t ++ [ 46 ]) k.from-sign_in.ensures.value)
+              ∙ ap (λ t. (k.split_at-header.result.0.now ++ [ 46 ]) ++ t)
+                  (k.as_str.ensures.value
+                   ∙ k.encode_url_safe_no_pad-payload_b64.ensures.exact
+                   ∙ ap encode_url_safe_no_pad k.as_bytes-2.ensures.same) in
+          let v_eq : verify_es384 k.args.key.now.x k.args.key.now.y ((k.split_at-header.result.0.now ++ [ 46 ]) ++ encode_url_safe_no_pad k.fingerprint_payload.result) k.in-Some-decode_url_safe.field-0 ≡ true =
+              rw (m_eq, k.as_slice.ensures.value) at (sym k.verify_es384.ensures.value ∙ w.if-verify_es384.is) in
+          (k.split_at-header.result.0.now, k.fingerprint_payload.result, k.in-Some-decode_url_safe.field-0, v_eq)
+      | inr w ↦ absurd (grind only (ok_eq, w.value-is))
+    ]
+
+pub identity-verify_answer-returns-clause-fresh {𝓁} :
+    identity-verify_answer-returns-clause-fresh-goal {𝓁}
+identity-verify_answer-returns-clause-fresh k _ _ =
+    (k.in_ok-jwt.field-0.claims, k.check_answer_exp.ensures.fresh k.in_ok-check_answer_exp.is)

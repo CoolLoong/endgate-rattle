@@ -1,0 +1,107 @@
+use crate::CompressionError;
+
+ghost { from Rattle.common.specs.Claims use Deflates, deflate_bound as spec_deflate_bound };
+ghost { from Rattle.format.specs.Deflate use inflate as spec_inflate };
+
+pub const MAX_DECOMPRESSED: usize = 64 * 1024 * 1024;
+
+pub fn deflate_bound(len: usize) -> usize
+    requires { spec_deflate_bound len < 2 ^ usize_bits }
+    ensures { result ≡ spec_deflate_bound len }
+{
+    len + 5 * (len / 65535 + 1)
+}
+
+pub fn raw_deflate(data: &[u8], level: u8) -> Vec<u8>
+    requires { spec_deflate_bound (length data.now) < 2 ^ usize_bits }
+    ensures deflates { Deflates data.now result }
+    ensures bounded { length result ≤ spec_deflate_bound (length data.now) }
+{
+    let bound = deflate_bound(data.len());
+    let mut out = Vec::<u8>::zeroed(bound);
+    let written = codec::deflate(data, level, out.as_mut_slice());
+    out.truncate(written);
+    out
+}
+
+pub fn raw_deflate_framed(header: u8, data: &[u8], level: u8) -> Vec<u8>
+    requires { spec_deflate_bound (length data.now) + 1 < 2 ^ usize_bits }
+    ensures {
+        (c : List ℕ)
+        × (result ≡ header ∷ c)
+        × Deflates data.now c
+        × (length c ≤ spec_deflate_bound (length data.now))
+    }
+{
+    let bound = deflate_bound(data.len());
+    let mut out = Vec::<u8>::zeroed(bound + 1);
+    let (hdr_slot, body_slot) = out.as_mut_slice().split_at_mut(1);
+    hdr_slot[0] = header;
+    let written = codec::deflate(data, level, body_slot);
+    out.truncate(written + 1);
+    out
+}
+
+pub fn raw_inflate_bounded(
+    payload: &[u8],
+    max_decompressed: usize,
+) -> Result<Vec<u8>, CompressionError>
+    requires { max_decompressed ≤ types.deflate_raw-MAX_DECOMPRESSED }
+    ensures spec { specs.RawInflateSpec payload.now max_decompressed result }
+    ensures ok_exact {
+        (out : List ℕ) → result ≡ Ok out →
+        (length out ≤ max_decompressed) × (spec_inflate payload.now ≡ Some (out, []))
+    }
+{
+    let initial = if payload.len() <= MAX_DECOMPRESSED / 10 {
+        let est = payload.len() * 10;
+        if est < 1024 { 1024 } else { est }
+    } else {
+        MAX_DECOMPRESSED
+    };
+    let mut capacity = if initial <= max_decompressed {
+        initial
+    } else {
+        max_decompressed
+    };
+    'grow: loop {
+        let mut out = Vec::<u8>::zeroed(capacity);
+        match codec::inflate(payload, out.as_mut_slice()) {
+            Ok((written, used)) => {
+                if used != payload.len() {
+                    return Err(CompressionError::Corrupt);
+                }
+                out.truncate(written);
+                return Ok(out);
+            }
+            Err(codec::Error::TooSmall) => {
+                if capacity < max_decompressed {
+                    capacity = if capacity == 0 {
+                        1
+                    } else if capacity <= max_decompressed / 2 {
+                        capacity * 2
+                    } else {
+                        max_decompressed
+                    };
+                } else {
+                    return Err(CompressionError::TooLarge);
+                }
+            }
+            Err(codec::Error::Invalid) => {
+                return Err(CompressionError::Corrupt);
+            }
+        }
+    }
+}
+
+pub fn raw_deflate_roundtrip(
+    data: &[u8],
+    level: u8,
+    max_decompressed: usize,
+) -> Result<Vec<u8>, CompressionError>
+    requires { (length data.now ≤ max_decompressed) × (max_decompressed ≤ types.deflate_raw-MAX_DECOMPRESSED) }
+    ensures { result ≡ Ok data.now }
+{
+    let compressed = raw_deflate(data, level);
+    raw_inflate_bounded(compressed.as_slice(), max_decompressed)
+}

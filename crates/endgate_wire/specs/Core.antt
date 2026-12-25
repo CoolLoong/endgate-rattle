@@ -1,0 +1,160 @@
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next
+from RattleGenerated.Prelude use bit_and
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_elem?, get_or, length
+from native.Nat use pow-suc
+from std.Bool use Bool, cond, false, not, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub u8_of_bool : Bool → ℕ
+u8_of_bool b = cond b 1 0
+
+abbrev pub clamp_u32 : ℕ → ℕ
+clamp_u32 n = cond (leb n 4294967295) n 4294967295
+
+abbrev pub zigzag : ℤ → ℕ
+zigzag (pos n) = 2 * n
+zigzag (negsuc k) = 2 * k + 1
+
+abbrev pub unzigzag : ℕ → ℤ
+unzigzag r = cond (eqb (r % 2) 0) (pos (r / 2)) (negsuc (r / 2))
+
+abbrev pub encode_uvarint : ℕ → ℕ → List ℕ
+encode_uvarint zero v = [ v % 128 ]
+encode_uvarint (suc fuel) v =
+    cond (ltb v 128) [ v ] ((128 + v % 128) ∷ encode_uvarint fuel (v / 128))
+
+abbrev pub encode_uvarint32 : ℕ → List ℕ
+encode_uvarint32 = encode_uvarint 4
+
+abbrev pub encode_uvarint64 : ℕ → List ℕ
+encode_uvarint64 = encode_uvarint 9
+
+abbrev pub decode_uvarint : ℕ → ℕ → List ℕ → Option (ℕ × ℕ)
+decode_uvarint zero _ _ = none
+decode_uvarint (suc _) _ [] = none
+decode_uvarint (suc steps) cap (b ∷ rest) =
+    cond (ltb b 128)
+      (some (b % cap, 1))
+      (elim (decode_uvarint steps (cap / 128) rest) [
+        | none ↦ none
+        | some p ↦ some ((b % 128) + 128 * p.0, 1 + p.1)
+      ])
+
+abbrev pub decode_uvarint32 : List ℕ → Option (ℕ × ℕ)
+decode_uvarint32 = decode_uvarint 5 (2 ^ 32)
+
+abbrev pub decode_uvarint64 : List ℕ → Option (ℕ × ℕ)
+decode_uvarint64 = decode_uvarint 10 (2 ^ 64)
+
+abbrev pub word_bit : ℕ → ℕ → Bool
+word_bit word shift = not (eqb (bit_and (word / 2 ^ shift) 1) 0)
+
+abbrev pub bitset_test : ℕ → List ℕ → ℕ → Bool
+bitset_test cap words bit =
+    cond (ltb bit cap && ltb bit 256)
+      (word_bit (get_or words (bit / 64) 0) (bit % 64))
+      false
+
+pub encode_uvarint_low : (fuel v : ℕ) → v < 128 → encode_uvarint fuel v ≡ [ v % 128 ]
+encode_uvarint_low zero _ _ = refl
+encode_uvarint_low (suc _) _ h = grind only h
+
+pub encode_uvarint_step : (fuel v : ℕ)
+    → fuel ≢ 0
+    → 128 ≤ v
+    → encode_uvarint fuel v ≡ (128 + v % 128) ∷ encode_uvarint (fuel - 1) (v / 128)
+encode_uvarint_step zero _ nz _ = absurd (nz refl)
+encode_uvarint_step (suc f) v _ ge =
+    let sub1 : suc f - 1 ≡ f = omega in
+    let step : encode_uvarint (suc f) v ≡ (128 + v % 128) ∷ encode_uvarint f (v / 128) = grind only ge in
+    step ∙ ap (λ k. (128 + v % 128) ∷ encode_uvarint k (v / 128)) (sym sub1)
+
+pub decode_uvarint_eof : (steps cap at : ℕ) (xs : List ℕ)
+    → length xs ≤ at
+    → decode_uvarint steps cap (drop at xs) ≡ none
+decode_uvarint_eof zero _ _ _ _ = refl
+decode_uvarint_eof (suc s) cap at xs h =
+    let empty : drop at xs ≡ [] = native.List.drop_of_length-le xs h in
+    ap (decode_uvarint (suc s) cap) empty
+
+pub decode_uvarint_hit : (steps cap at b : ℕ) (xs : List ℕ)
+    → 0 < steps
+    → get_elem? xs at ≡ some b
+    → b < 128
+    → decode_uvarint steps cap (drop at xs) ≡ some (b % cap, 1)
+decode_uvarint_hit zero _ _ _ _ pos_s _ _ = absurd (omega only pos_s)
+decode_uvarint_hit (suc s) cap at b xs _ found lt =
+    ap (decode_uvarint (suc s) cap) (drop_next xs at found) ∙ grind only lt
+
+pub decode_uvarint_last_overflow : (cap at b : ℕ) (xs : List ℕ)
+    → get_elem? xs at ≡ some b
+    → 128 ≤ b
+    → decode_uvarint 1 cap (drop at xs) ≡ none
+decode_uvarint_last_overflow cap at b xs found ge =
+    ap (decode_uvarint 1 cap) (drop_next xs at found) ∙ grind only ge
+
+pub decode_uvarint_more : (steps cap at b : ℕ) (xs : List ℕ)
+    → 1 < steps
+    → get_elem? xs at ≡ some b
+    → 128 ≤ b
+    → decode_uvarint steps cap (drop at xs)
+      ≡ elim (decode_uvarint (steps - 1) (cap / 128) (drop (at + 1) xs)) [
+          | none ↦ none
+          | some p ↦ some ((b % 128) + 128 * p.0, 1 + p.1)
+        ]
+decode_uvarint_more zero _ _ _ _ gt _ _ = absurd (omega only gt)
+decode_uvarint_more (suc zero) _ _ _ _ gt _ _ = absurd (omega only gt)
+decode_uvarint_more (suc (suc s)) cap at b xs _ found ge =
+    let sub1 : suc (suc s) - 1 ≡ suc s = omega in
+    ap (decode_uvarint (suc (suc s)) cap) (drop_next xs at found) ∙ grind only (ge, sub1)
+
+pub decode_encode_uvarint : (fuel top_cap v : ℕ) (rest : List ℕ)
+    → 0 < top_cap
+    → top_cap ≤ 128
+    → v < 128 ^ fuel * top_cap
+    → decode_uvarint (suc fuel) (128 ^ fuel * top_cap) (encode_uvarint fuel v ++ rest)
+      ≡ some (v, length (encode_uvarint fuel v))
+decode_encode_uvarint zero top_cap v rest _ le128 lt_cap =
+    let p0 : 128 ^ 0 ≡ 1 = refl in
+    let lt_top : v < top_cap = omega only (lt_cap, p0) in
+    let lt128 : v < 128 = omega only (lt_top, le128) in
+    let cap_eq : 128 ^ 0 * top_cap ≡ top_cap = omega only p0 in
+    grind only (lt128, lt_top, cap_eq)
+decode_encode_uvarint (suc f) top_cap v rest pos_top le128 lt_cap =
+    let ps = pow-suc 128 f in
+    let cap_div : (128 ^ (suc f) * top_cap) / 128 ≡ 128 ^ f * top_cap = grind only ps in
+    let v_div : v / 128 < 128 ^ f * top_cap = grind only (lt_cap, ps) in
+    let ways : (v < 128) ⊎ (128 ≤ v) = omega in
+    elim ways [
+      | inl small ↦ grind only (small, lt_cap)
+      | inr big ↦
+          let ih = decode_encode_uvarint f top_cap (v / 128) rest pos_top le128 v_div in
+          let head_ge : ltb (128 + v % 128) 128 ≡ false = grind in
+          let head_mod : (128 + v % 128) % 128 ≡ v % 128 = omega in
+          let rebuild : (v % 128) + 128 * (v / 128) ≡ v = omega in
+          grind only (big, cap_div, ih, head_ge, head_mod, rebuild)
+    ]
+
+pub decode_encode_uvarint32 : (v : ℕ) (rest : List ℕ)
+    → v < 2 ^ 32
+    → decode_uvarint32 (encode_uvarint32 v ++ rest) ≡ some (v, length (encode_uvarint32 v))
+decode_encode_uvarint32 v rest lt =
+    let eq32 : 128 ^ 4 * 16 ≡ 2 ^ 32 = refl in
+    subst (λ c. decode_uvarint 5 c (encode_uvarint 4 v ++ rest) ≡ some (v, length (encode_uvarint 4 v)))
+      eq32
+      (decode_encode_uvarint 4 16 v rest omega omega (omega only (lt, eq32)))
+
+pub decode_encode_uvarint64 : (v : ℕ) (rest : List ℕ)
+    → v < 2 ^ 64
+    → decode_uvarint64 (encode_uvarint64 v ++ rest) ≡ some (v, length (encode_uvarint64 v))
+decode_encode_uvarint64 v rest lt =
+    let eq64 : 128 ^ 9 * 2 ≡ 2 ^ 64 = refl in
+    subst (λ c. decode_uvarint 10 c (encode_uvarint 9 v ++ rest) ≡ some (v, length (encode_uvarint 9 v)))
+      eq64
+      (decode_encode_uvarint 9 2 v rest omega omega (omega only (lt, eq64)))

@@ -1,0 +1,149 @@
+from Prim.Native.Nat use bit_and, bit_or, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+from Rattle.core.specs.Numbers.Bits use big_endian, of_big_endian
+from Rattle.endgate_crypto.specs.Md5 use md5
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_or, length, take
+from std.Bool use cond, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none as None, some as Some
+
+abbrev pub uuid_msb : List ℕ → ℕ
+uuid_msb u = of_big_endian (take 8 u)
+
+abbrev pub uuid_lsb : List ℕ → ℕ
+uuid_lsb u = of_big_endian (drop 8 u)
+
+abbrev pub uuid_from_msb_lsb : ℕ → ℕ → List ℕ
+uuid_from_msb_lsb msb lsb = big_endian 8 msb ++ big_endian 8 lsb
+
+abbrev pub stamp_v3 : List ℕ → List ℕ
+stamp_v3 d = [
+  get_or d 0 0,
+  get_or d 1 0,
+  get_or d 2 0,
+  get_or d 3 0,
+  get_or d 4 0,
+  get_or d 5 0,
+  bit_or (bit_and (get_or d 6 0) 0x0f) 0x30,
+  get_or d 7 0,
+  bit_or (bit_and (get_or d 8 0) 0x3f) 0x80,
+  get_or d 9 0,
+  get_or d 10 0,
+  get_or d 11 0,
+  get_or d 12 0,
+  get_or d 13 0,
+  get_or d 14 0,
+  get_or d 15 0
+]
+
+abbrev pub name_uuid : List ℕ → List ℕ
+name_uuid name = stamp_v3 (md5 name)
+
+abbrev pub offline_prefix : List ℕ
+offline_prefix = [ 79, 102, 102, 108, 105, 110, 101, 80, 108, 97, 121, 101, 114, 58 ]
+
+abbrev pub xuid_prefix : List ℕ
+xuid_prefix = [ 112, 111, 99, 107, 101, 116, 45, 97, 117, 116, 104, 45, 49, 45, 120, 117, 105, 100, 58 ]
+
+abbrev pub offline_player_uuid : List ℕ → List ℕ
+offline_player_uuid username = name_uuid (offline_prefix ++ username)
+
+abbrev pub xuid_player_uuid : List ℕ → List ℕ
+xuid_player_uuid xuid = name_uuid (xuid_prefix ++ xuid)
+
+abbrev pub hex_encode_nibble : ℕ → ℕ
+hex_encode_nibble n = cond (ltb n 10) (48 + n) (87 + n)
+
+abbrev pub hex_decode_nibble : ℕ → Option ℕ
+hex_decode_nibble ch =
+    cond (leb 48 ch && leb ch 57)
+      (Some (ch - 48))
+      (cond (leb 97 ch && leb ch 102)
+        (Some (ch - 97 + 10))
+        (cond (leb 65 ch && leb ch 70)
+          (Some (ch - 65 + 10))
+          None))
+
+abbrev pub hex_decode_byte : ℕ → ℕ → Option ℕ
+hex_decode_byte hi_ch lo_ch =
+    elim (hex_decode_nibble hi_ch) [
+      | None ↦ None
+      | Some hi ↦ elim (hex_decode_nibble lo_ch) [
+        | None ↦ None
+        | Some lo ↦ Some (hi * 16 + lo)
+      ]
+    ]
+
+abbrev pub hex_hi : List ℕ → ℕ → ℕ
+hex_hi u idx = hex_encode_nibble (get_or u idx 0 / 16)
+
+abbrev pub hex_lo : List ℕ → ℕ → ℕ
+hex_lo u idx = hex_encode_nibble (get_or u idx 0 % 16)
+
+abbrev pub uuid_to_undashed : List ℕ → List ℕ
+uuid_to_undashed u = [
+  hex_hi u 0, hex_lo u 0, hex_hi u 1, hex_lo u 1,
+  hex_hi u 2, hex_lo u 2, hex_hi u 3, hex_lo u 3,
+  hex_hi u 4, hex_lo u 4, hex_hi u 5, hex_lo u 5,
+  hex_hi u 6, hex_lo u 6, hex_hi u 7, hex_lo u 7,
+  hex_hi u 8, hex_lo u 8, hex_hi u 9, hex_lo u 9,
+  hex_hi u 10, hex_lo u 10, hex_hi u 11, hex_lo u 11,
+  hex_hi u 12, hex_lo u 12, hex_hi u 13, hex_lo u 13,
+  hex_hi u 14, hex_lo u 14, hex_hi u 15, hex_lo u 15
+]
+
+abbrev pub uuid_to_dashed : List ℕ → List ℕ
+uuid_to_dashed u = [
+  hex_hi u 0, hex_lo u 0, hex_hi u 1, hex_lo u 1,
+  hex_hi u 2, hex_lo u 2, hex_hi u 3, hex_lo u 3,
+  45,
+  hex_hi u 4, hex_lo u 4, hex_hi u 5, hex_lo u 5,
+  45,
+  hex_hi u 6, hex_lo u 6, hex_hi u 7, hex_lo u 7,
+  45,
+  hex_hi u 8, hex_lo u 8, hex_hi u 9, hex_lo u 9,
+  45,
+  hex_hi u 10, hex_lo u 10, hex_hi u 11, hex_lo u 11,
+  hex_hi u 12, hex_lo u 12, hex_hi u 13, hex_lo u 13,
+  hex_hi u 14, hex_lo u 14, hex_hi u 15, hex_lo u 15
+]
+
+abbrev pub hex_decode_at : List ℕ → ℕ → Option ℕ
+hex_decode_at s pos = hex_decode_byte (get_or s pos 0) (get_or s (pos + 1) 0)
+
+abbrev pub collect_uuid16 :
+    Option ℕ → Option ℕ → Option ℕ → Option ℕ →
+    Option ℕ → Option ℕ → Option ℕ → Option ℕ →
+    Option ℕ → Option ℕ → Option ℕ → Option ℕ →
+    Option ℕ → Option ℕ → Option ℕ → Option ℕ →
+    Option (List ℕ)
+collect_uuid16 (Some b0) (Some b1) (Some b2) (Some b3) (Some b4) (Some b5) (Some b6) (Some b7) (Some b8) (Some b9) (Some b10) (Some b11) (Some b12) (Some b13) (Some b14) (Some b15) =
+    Some [ b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15 ]
+collect_uuid16 _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ = None
+
+abbrev pub parse_uuid_undashed : List ℕ → Option (List ℕ)
+parse_uuid_undashed s =
+    collect_uuid16
+      (hex_decode_at s 0) (hex_decode_at s 2) (hex_decode_at s 4) (hex_decode_at s 6)
+      (hex_decode_at s 8) (hex_decode_at s 10) (hex_decode_at s 12) (hex_decode_at s 14)
+      (hex_decode_at s 16) (hex_decode_at s 18) (hex_decode_at s 20) (hex_decode_at s 22)
+      (hex_decode_at s 24) (hex_decode_at s 26) (hex_decode_at s 28) (hex_decode_at s 30)
+
+abbrev pub parse_uuid_dashed : List ℕ → Option (List ℕ)
+parse_uuid_dashed s =
+    cond (eqb (get_or s 8 0) 45 && eqb (get_or s 13 0) 45 && eqb (get_or s 18 0) 45 && eqb (get_or s 23 0) 45)
+      (collect_uuid16
+        (hex_decode_at s 0) (hex_decode_at s 2) (hex_decode_at s 4) (hex_decode_at s 6)
+        (hex_decode_at s 9) (hex_decode_at s 11)
+        (hex_decode_at s 14) (hex_decode_at s 16)
+        (hex_decode_at s 19) (hex_decode_at s 21)
+        (hex_decode_at s 24) (hex_decode_at s 26) (hex_decode_at s 28) (hex_decode_at s 30) (hex_decode_at s 32) (hex_decode_at s 34))
+      None
+
+abbrev pub parse_uuid : List ℕ → Option (List ℕ)
+parse_uuid s =
+    cond (eqb (length s) 32)
+      (parse_uuid_undashed s)
+      (cond (eqb (length s) 36)
+        (parse_uuid_dashed s)
+        None)

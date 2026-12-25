@@ -1,0 +1,23 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.formats_tests.crate.given use
+    make_deep_toml_array-given,
+    make_nested_brackets-given
+from RattleGenerated.Prelude use ◌-◌, ◌≤◌
+
+abbrev pub make_nested_brackets {𝓁} : make_nested_brackets-given {𝓁, _}
+make_nested_brackets = record {
+  open_b = λ now. now.i ≤ now.args.depth;
+  open_b-measure = λ now. now.args.depth - now.i;
+  close_b = λ now. now.j ≤ now.args.depth;
+  close_b-measure = λ now. now.args.depth - now.j;
+}
+
+abbrev pub make_deep_toml_array {𝓁} : make_deep_toml_array-given {𝓁, _}
+make_deep_toml_array = record {
+  open_t = λ now. now.i ≤ now.args.depth;
+  open_t-measure = λ now. now.args.depth - now.i;
+  close_t = λ now. now.j ≤ now.args.depth;
+  close_t-measure = λ now. now.args.depth - now.j;
+}

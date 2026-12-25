@@ -1,0 +1,1472 @@
+use crate::config::server_info::ServerInfo;
+use crate::limits::PacketLimiterConfig;
+use crate::util::eq_ci;
+use endgate_formats::{TomlError, TomlValue, parse_toml};
+use std::string::StrExt;
+
+pub const DEFAULT_CONFIG: &str = r#"# Config version. Do not change this.
+config-version = "0.0.1"
+
+# What port should the proxy be bound to? By default, we'll bind to all addresses on port 19132.
+bind = "[::]:19132"
+
+# What should be the MOTD? Displayed in the Bedrock server list.
+motd = "Endgate Server"
+
+# What should we display for the maximum number of players?
+# Endgate does not enforce a hard player cap by itself.
+show-max-players = 500
+
+# Should we authenticate players with Microsoft/Xbox Live?
+# Disable only for local testing or offline-mode networks.
+online-mode = true
+
+# Should we forward IP addresses and other data to backend servers?
+# Available options: "none", "modern"
+player-info-forwarding-mode = "modern"
+
+# Public key file written for modern forwarding. Copy to Endstone backends.
+forwarding-key-file = "keys/forwarding_key.pem"
+
+# If enabled (and online-mode is true), a duplicate login kicks the existing online player instead of rejecting the new one.
+kick-existing-players = false
+
+# Should Endgate pass server list ping requests to a backend server?
+# Available options: "disabled", "description", "all"
+ping-passthrough = "disabled"
+
+# If not enabled (default is true) player IP addresses will be replaced by <ip address withheld> in logs.
+enable-player-address-logging = true
+
+# Optional TLS certificate and private key (PEM) for NetherNet HTTPS signaling.
+# Leave both empty to serve plain HTTP signaling.
+tls-certificate = ""
+tls-certificate-key = ""
+
+[packet-limiter]
+# Sliding-window rate limiter per client connection. Set a limit to -1 to disable it.
+interval = 7
+packets-per-second = -1
+bytes-per-second = -1
+decompressed-bytes-per-second = 5242880
+
+[servers]
+# Configure your backend servers here (host:port, optionally prefixed with nethernet://).
+lobby = "127.0.0.1:19133"
+
+# In what order we should try servers when a player logs in or is kicked from a server.
+try = [
+    "lobby"
+]
+
+[forced-hosts]
+# Configure your forced hosts here. Keys are matched case-insensitively.
+"lobby.example.com" = [
+    "lobby"
+]
+
+[advanced]
+# How large a packet batch would be before we compress it. Set to 0 to compress all, -1 to disable.
+compression-threshold = 256
+
+# How much compression should be done (from 0-9). Default -1 uses the standard level.
+compression-level = -1
+
+# How fast (in milliseconds) a client is allowed to reconnect after its last login. 0 disables it.
+login-ratelimit = 3000
+
+# How long (in milliseconds) to wait when connecting to a backend server before timing out.
+connection-timeout = 5000
+
+# How long (in milliseconds) a connection may remain idle before timing out.
+read-timeout = 30000
+
+# Shows ping requests to the proxy from clients.
+show-ping-requests = false
+
+# Attempt to move the player to the next fallback server on an unexpected backend disconnect.
+failover-on-unexpected-server-disconnect = true
+
+# Announce proxy commands (/server, /glist, /send, /endgate) to Bedrock clients for tab completion.
+announce-proxy-commands = true
+
+# Log proxy command executions to the console.
+log-command-executions = false
+
+# Log player connections, server switches, and disconnections.
+log-player-connections = true
+
+# Minimum interval (in milliseconds) between player commands. 0 disables command rate limiting.
+command-rate-limit = 50
+
+# Whether rate-limited commands should still be forwarded to the backend server.
+forward-commands-if-rate-limited = true
+
+# Kick a player after this many consecutive rate-limited commands. 0 disables kicking.
+kick-after-rate-limited-commands = 0
+
+[query]
+# Whether to enable responding to GameSpy 4 query responses or not.
+enabled = false
+
+# Port for GameSpy 4 query protocol (same port as bind shares the game UDP socket).
+port = 19132
+
+# Map name reported to query services.
+map = "Endgate"
+
+# Whether plugins should be shown in query responses.
+show-plugins = false
+
+[metrics]
+# Whether metrics will be reported to bStats (https://bstats.org).
+# bStats collects basic anonymous usage statistics such as player counts and OS details.
+enabled = true
+
+# A unique, anonymous UUID to identify this proxy instance.
+# Automatically generated when a new endgate.toml is created.
+id = ""
+
+# Whether to log a warning when reporting metrics to bStats fails.
+log-failure = false
+
+[plugins]
+# Python 3.11+ interpreter executable path.
+python-bin = "python3"
+
+# Event suspension timeouts in milliseconds.
+auth-timeout-ms = 2000
+route-timeout-ms = 1500
+command-timeout-ms = 1000
+ping-timeout-ms = 300
+message-timeout-ms = 1000
+
+# Deny logins if PreLogin/Login hooks time out or the plugin host disconnects.
+auth-fail-closed = false
+
+[resource-packs]
+# Enable proxy-managed resource pack distribution from the packs/ directory.
+enabled = false
+
+# Optional CDN base URL. Local packs are advertised at "<cdn-base-url><file name>" with proxy chunk fallback.
+cdn-base-url = ""
+
+# Require players to accept the resource packs to join.
+required = true
+
+# Action when a target server has incompatible resource packs, experiments, blocks, or registries: "deny" or "reconnect".
+on-mismatch = "deny"
+
+# Force-disable Vibrant Visuals on clients.
+force-disable-vibrant-visuals = false
+
+# Resource pack chunk size in bytes (65536-1048576).
+chunk-size = 262144
+
+# Default packs offered on all servers (file stem, "<uuid>", or "<uuid>@<version>").
+default = []
+
+[resource-packs.servers]
+# Additional packs per backend server, e.g.:
+# lobby = ["lobby-pack"]
+"#;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfigError {
+    TomlParse(TomlError),
+    UnknownField,
+    TypeMismatch,
+    IntOutOfRange,
+    InvalidValue,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PingPassthroughMode {
+    Disabled,
+    Description,
+    All,
+}
+
+impl PingPassthroughMode {
+    pub const fn enabled(&self) -> bool
+        ensures { result ≡ specs.pp_enabled self.now }
+    {
+        match *self {
+            PingPassthroughMode::Disabled => false,
+            PingPassthroughMode::Description => true,
+            PingPassthroughMode::All => true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlayerInfoForwarding {
+    None,
+    Modern,
+}
+
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub struct QueryConfig {
+    pub enabled: bool,
+    pub port: i32,
+    pub map: String,
+    pub show_plugins: bool,
+}
+
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub struct MetricsConfig {
+    pub enabled: bool,
+    pub id: String,
+    pub log_failure: bool,
+}
+
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub struct PluginsConfig {
+    pub python_bin: String,
+    pub auth_timeout_ms: i32,
+    pub route_timeout_ms: i32,
+    pub command_timeout_ms: i32,
+    pub ping_timeout_ms: i32,
+    pub message_timeout_ms: i32,
+    pub auth_fail_closed: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PackMismatchAction {
+    Deny,
+    Reconnect,
+}
+
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub struct ResourcePacksConfig {
+    pub enabled: bool,
+    pub cdn_base_url: String,
+    pub required: bool,
+    pub on_mismatch: PackMismatchAction,
+    pub force_disable_vibrant_visuals: bool,
+    pub chunk_size: i32,
+    pub default: Vec<String>,
+    pub servers: Vec<(String, Vec<String>)>,
+}
+
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub enum ValidationError {
+    EmptyBind,
+    InvalidCompressionThreshold(i32),
+    InvalidCompressionLevel(i32),
+    InvalidLoginRatelimit(i32),
+    InvalidCommandRateLimit(i32),
+    IncompleteTlsConfig,
+    InvalidPluginTimeout(i32),
+    InvalidServerAddress(String),
+    UnknownFallbackServer(String),
+    EmptyForcedHost(String),
+    UnknownForcedHostServer(String, String),
+    ModernForwardingRequiresOnlineMode,
+    InvalidQueryPort(i32),
+    InvalidResourcePackChunkSize(i32),
+    InvalidResourcePackCdnUrl,
+    UnknownResourcePackServer(String),
+}
+
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub enum ValidationWarning {
+    OfflineMode,
+    ForwardingDisabled,
+    NoServersConfigured,
+    CompressionThresholdZero,
+    CompressionLevelZero,
+}
+
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub struct ValidationReport {
+    pub errors: Vec<ValidationError>,
+    pub warnings: Vec<ValidationWarning>,
+}
+
+impl ValidationReport {
+    pub fn is_valid(&self) -> bool
+        ensures { result ≡ eqb (length self.now.errors) 0 }
+    {
+        self.errors.is_empty()
+    }
+}
+
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub struct ProxyConfig {
+    bind: String,
+    motd: String,
+    show_max_players: i32,
+    online_mode: bool,
+    kick_existing_players: bool,
+    player_info_forwarding_mode: PlayerInfoForwarding,
+    forwarding_key_file: String,
+    ping_passthrough: PingPassthroughMode,
+    enable_player_address_logging: bool,
+    packet_limiter: PacketLimiterConfig,
+    servers: Vec<(String, String)>,
+    attempt_connection_order: Vec<String>,
+    forced_hosts: Vec<(String, Vec<String>)>,
+    compression_threshold: i32,
+    compression_level: i32,
+    login_ratelimit: i32,
+    connection_timeout: i32,
+    read_timeout: i32,
+    show_ping_requests: bool,
+    log_command_executions: bool,
+    log_player_connections: bool,
+    failover_on_unexpected_server_disconnect: bool,
+    announce_proxy_commands: bool,
+    command_rate_limit: i32,
+    forward_commands_if_rate_limited: bool,
+    kick_after_rate_limited_commands: i32,
+    metrics: MetricsConfig,
+    plugins: PluginsConfig,
+    query: QueryConfig,
+    resource_packs: ResourcePacksConfig,
+    tls_certificate: String,
+    tls_certificate_key: String,
+}
+
+fn parse_i32_value(val: &TomlValue) -> Result<i32, ConfigError>
+    ensures { result ≡ specs.parse_i32_val val.now }
+{
+    let Some(n) = val.as_i64() else {
+        return Err(ConfigError::TypeMismatch);
+    };
+    if n < -2147483648 || n > 2147483647 {
+        Err(ConfigError::IntOutOfRange)
+    } else {
+        Ok(n as i32)
+    }
+}
+
+fn parse_bool_value(val: &TomlValue) -> Result<bool, ConfigError>
+    ensures { result ≡ specs.parse_bool_val val.now }
+{
+    match val.as_bool() {
+        Some(b) => Ok(b),
+        None => Err(ConfigError::TypeMismatch),
+    }
+}
+
+fn parse_str_value(val: &TomlValue) -> Result<String, ConfigError>
+    ensures { result ≡ specs.parse_str_val val.now }
+{
+    match val.as_str() {
+        Some(s) => Ok(String::from(s)),
+        None => Err(ConfigError::TypeMismatch),
+    }
+}
+
+fn parse_string_array(val: &TomlValue) -> Result<Vec<String>, ConfigError>
+    ensures { result ≡ specs.parse_str_array_val val.now }
+{
+    let Some(items) = val.as_array() else {
+        return Err(ConfigError::TypeMismatch);
+    };
+    let mut out: Vec<String> = Vec::with_capacity(items.len());
+    let mut i: usize = 0;
+    'str_arr: while i < items.len() {
+        let Some(s) = items[i].as_str() else {
+            return Err(ConfigError::TypeMismatch);
+        };
+        out.push(String::from(s));
+        i += 1;
+    }
+    Ok(out)
+}
+
+fn apply_plugins_entry(
+    key: &str,
+    entry_val: &TomlValue,
+    plg: &mut PluginsConfig,
+) -> Result<(), ConfigError>
+    ensures {
+        elim result [
+          | Ok _ ↦ specs.apply_plugins_entry key.now entry_val.now plg.old ≡ Ok plg.new
+          | Err e ↦ specs.apply_plugins_entry key.now entry_val.now plg.old ≡ Err e
+        ]
+    }
+{
+    match key {
+        "python-bin" => {
+            plg.python_bin = parse_str_value(entry_val)?;
+            return Ok(());
+        }
+        "auth-timeout-ms" => {
+            plg.auth_timeout_ms = parse_i32_value(entry_val)?;
+            return Ok(());
+        }
+        "route-timeout-ms" => {
+            plg.route_timeout_ms = parse_i32_value(entry_val)?;
+            return Ok(());
+        }
+        "command-timeout-ms" => {
+            plg.command_timeout_ms = parse_i32_value(entry_val)?;
+            return Ok(());
+        }
+        "ping-timeout-ms" => {
+            plg.ping_timeout_ms = parse_i32_value(entry_val)?;
+            return Ok(());
+        }
+        "message-timeout-ms" => {
+            plg.message_timeout_ms = parse_i32_value(entry_val)?;
+            return Ok(());
+        }
+        "auth-fail-closed" => {
+            plg.auth_fail_closed = parse_bool_value(entry_val)?;
+            return Ok(());
+        }
+        _ => return Err(ConfigError::UnknownField),
+    }
+}
+
+fn parse_plugins(val: &TomlValue, plg: &mut PluginsConfig) -> Result<(), ConfigError>
+    ensures {
+        elim result [
+          | Ok _ ↦ specs.parse_plugins val.now plg.old ≡ Ok plg.new
+          | Err e ↦ specs.parse_plugins val.now plg.old ≡ Err e
+        ]
+    }
+{
+    let Some(entries) = val.as_table() else {
+        return Err(ConfigError::TypeMismatch);
+    };
+    let mut i: usize = 0;
+    'plg_loop: while i < entries.len() {
+        apply_plugins_entry(entries[i].0.as_str(), &entries[i].1, plg)?;
+        i += 1;
+    }
+    Ok(())
+}
+
+fn parse_pack_mismatch_action(val: &TomlValue) -> Result<PackMismatchAction, ConfigError>
+    ensures { result ≡ specs.parse_pack_mismatch_action val.now }
+{
+    let Some(s) = val.as_str() else {
+        return Err(ConfigError::TypeMismatch);
+    };
+    let lower = s.to_ascii_lowercase();
+    match lower.as_str() {
+        "deny" => Ok(PackMismatchAction::Deny),
+        "reconnect" => Ok(PackMismatchAction::Reconnect),
+        _ => Err(ConfigError::InvalidValue),
+    }
+}
+
+fn parse_rp_servers(val: &TomlValue) -> Result<Vec<(String, Vec<String>)>, ConfigError>
+    ensures { result ≡ specs.parse_rp_servers val.now }
+{
+    let Some(entries) = val.as_table() else {
+        return Err(ConfigError::TypeMismatch);
+    };
+    let mut out: Vec<(String, Vec<String>)> = Vec::with_capacity(entries.len());
+    let mut i: usize = 0;
+    'rps_loop: while i < entries.len() {
+        let name = entries[i].0.clone();
+        let list = parse_string_array(&entries[i].1)?;
+        out.push((name, list));
+        i += 1;
+    }
+    Ok(out)
+}
+
+fn apply_rp_entry(
+    key: &str,
+    entry_val: &TomlValue,
+    rp: &mut ResourcePacksConfig,
+) -> Result<(), ConfigError>
+    ensures {
+        elim result [
+          | Ok _ ↦ specs.apply_rp_entry key.now entry_val.now rp.old ≡ Ok rp.new
+          | Err e ↦ specs.apply_rp_entry key.now entry_val.now rp.old ≡ Err e
+        ]
+    }
+{
+    match key {
+        "enabled" => {
+            rp.enabled = parse_bool_value(entry_val)?;
+            return Ok(());
+        }
+        "cdn-base-url" => {
+            rp.cdn_base_url = parse_str_value(entry_val)?;
+            return Ok(());
+        }
+        "required" => {
+            rp.required = parse_bool_value(entry_val)?;
+            return Ok(());
+        }
+        "on-mismatch" => {
+            rp.on_mismatch = parse_pack_mismatch_action(entry_val)?;
+            return Ok(());
+        }
+        "force-disable-vibrant-visuals" => {
+            rp.force_disable_vibrant_visuals = parse_bool_value(entry_val)?;
+            return Ok(());
+        }
+        "chunk-size" => {
+            rp.chunk_size = parse_i32_value(entry_val)?;
+            return Ok(());
+        }
+        "default" => {
+            rp.default = parse_string_array(entry_val)?;
+            return Ok(());
+        }
+        "servers" => {
+            rp.servers = parse_rp_servers(entry_val)?;
+            return Ok(());
+        }
+        _ => return Err(ConfigError::UnknownField),
+    }
+}
+
+fn parse_resource_packs(val: &TomlValue, rp: &mut ResourcePacksConfig) -> Result<(), ConfigError>
+    ensures {
+        elim result [
+          | Ok _ ↦ specs.parse_resource_packs val.now rp.old ≡ Ok rp.new
+          | Err e ↦ specs.parse_resource_packs val.now rp.old ≡ Err e
+        ]
+    }
+{
+    let Some(entries) = val.as_table() else {
+        return Err(ConfigError::TypeMismatch);
+    };
+    let mut i: usize = 0;
+    'rp_loop: while i < entries.len() {
+        apply_rp_entry(entries[i].0.as_str(), &entries[i].1, rp)?;
+        i += 1;
+    }
+    Ok(())
+}
+
+fn parse_metrics(val: &TomlValue, metrics: &mut MetricsConfig) -> Result<(), ConfigError>
+    ensures {
+        elim result [
+          | Ok _ ↦ specs.parse_metrics val.now metrics.old ≡ Ok metrics.new
+          | Err e ↦ specs.parse_metrics val.now metrics.old ≡ Err e
+        ]
+    }
+{
+    let Some(entries) = val.as_table() else {
+        return Err(ConfigError::TypeMismatch);
+    };
+    let mut i: usize = 0;
+    'met_loop: while i < entries.len() {
+        let key = entries[i].0.as_str();
+        let entry_val = &entries[i].1;
+        match key {
+            "enabled" => metrics.enabled = parse_bool_value(entry_val)?,
+            "id" => metrics.id = parse_str_value(entry_val)?,
+            "log-failure" => metrics.log_failure = parse_bool_value(entry_val)?,
+            _ => return Err(ConfigError::UnknownField),
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+fn parse_ping_passthrough(val: &TomlValue) -> Result<PingPassthroughMode, ConfigError>
+    ensures { result ≡ specs.parse_ping_passthrough val.now }
+{
+    let Some(s) = val.as_str() else {
+        return Err(ConfigError::TypeMismatch);
+    };
+    let lower = s.to_ascii_lowercase();
+    match lower.as_str() {
+        "disabled" => Ok(PingPassthroughMode::Disabled),
+        "description" => Ok(PingPassthroughMode::Description),
+        "all" => Ok(PingPassthroughMode::All),
+        _ => Err(ConfigError::InvalidValue),
+    }
+}
+
+fn parse_forwarding_mode(val: &TomlValue) -> Result<PlayerInfoForwarding, ConfigError>
+    ensures { result ≡ specs.parse_forwarding_mode val.now }
+{
+    let Some(s) = val.as_str() else {
+        return Err(ConfigError::TypeMismatch);
+    };
+    let lower = s.to_ascii_lowercase();
+    match lower.as_str() {
+        "none" => Ok(PlayerInfoForwarding::None),
+        "modern" => Ok(PlayerInfoForwarding::Modern),
+        _ => Err(ConfigError::InvalidValue),
+    }
+}
+
+fn parse_query(val: &TomlValue, q: &mut QueryConfig) -> Result<(), ConfigError>
+    ensures {
+        elim result [
+          | Ok _ ↦ specs.parse_query val.now q.old ≡ Ok q.new
+          | Err e ↦ specs.parse_query val.now q.old ≡ Err e
+        ]
+    }
+{
+    let Some(entries) = val.as_table() else {
+        return Err(ConfigError::TypeMismatch);
+    };
+    let mut i: usize = 0;
+    'q_loop: while i < entries.len() {
+        let key = entries[i].0.as_str();
+        let entry_val = &entries[i].1;
+        match key {
+            "enabled" => q.enabled = parse_bool_value(entry_val)?,
+            "port" => q.port = parse_i32_value(entry_val)?,
+            "map" => q.map = parse_str_value(entry_val)?,
+            "show-plugins" => q.show_plugins = parse_bool_value(entry_val)?,
+            _ => return Err(ConfigError::UnknownField),
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+fn parse_packet_limiter(
+    val: &TomlValue,
+    lim: &mut PacketLimiterConfig,
+) -> Result<(), ConfigError>
+    ensures {
+        elim result [
+          | Ok _ ↦ specs.parse_packet_limiter val.now lim.old ≡ Ok lim.new
+          | Err e ↦ specs.parse_packet_limiter val.now lim.old ≡ Err e
+        ]
+    }
+{
+    let Some(entries) = val.as_table() else {
+        return Err(ConfigError::TypeMismatch);
+    };
+    let mut i: usize = 0;
+    'pl_loop: while i < entries.len() {
+        let key = entries[i].0.as_str();
+        let entry_val = &entries[i].1;
+        match key {
+            "interval" => lim.interval = parse_i32_value(entry_val)?,
+            "packets-per-second" => lim.pps = parse_i32_value(entry_val)?,
+            "bytes-per-second" => lim.bytes = parse_i32_value(entry_val)?,
+            "decompressed-bytes-per-second" => {
+                lim.bytes_after_decompression = parse_i32_value(entry_val)?;
+            }
+            _ => return Err(ConfigError::UnknownField),
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+fn parse_servers(val: &TomlValue) -> Result<(Vec<(String, String)>, Vec<String>, bool), ConfigError>
+    ensures { result ≡ specs.parse_servers val.now }
+{
+    let Some(entries) = val.as_table() else {
+        return Err(ConfigError::TypeMismatch);
+    };
+    if entries.is_empty() {
+        return Ok((Vec::new(), Vec::new(), false));
+    }
+    let mut servers: Vec<(String, String)> = Vec::new();
+    let mut order: Vec<String> = Vec::new();
+    let mut i: usize = 0;
+    'srv_loop: while i < entries.len() {
+        let key = entries[i].0.as_str();
+        let entry_val = &entries[i].1;
+        if key == "try" {
+            order = parse_string_array(entry_val)?;
+        } else {
+            let Some(addr) = entry_val.as_str() else {
+                return Err(ConfigError::TypeMismatch);
+            };
+            servers.push((String::from(key), String::from(addr)));
+        }
+        i += 1;
+    }
+    Ok((servers, order, true))
+}
+
+fn parse_forced_hosts(val: &TomlValue) -> Result<Vec<(String, Vec<String>)>, ConfigError>
+    ensures { result ≡ specs.parse_forced_hosts val.now }
+{
+    let Some(entries) = val.as_table() else {
+        return Err(ConfigError::TypeMismatch);
+    };
+    let mut out: Vec<(String, Vec<String>)> = Vec::with_capacity(entries.len());
+    let mut i: usize = 0;
+    'fh_loop: while i < entries.len() {
+        let host = entries[i].0.as_str().to_ascii_lowercase();
+        let entry_val = &entries[i].1;
+        let list = match entry_val.as_str() {
+            Some(single) => {
+                let mut one: Vec<String> = Vec::with_capacity(1);
+                one.push(String::from(single));
+                one
+            }
+            None => parse_string_array(entry_val)?,
+        };
+        out.push((host, list));
+        i += 1;
+    }
+    Ok(out)
+}
+
+fn apply_advanced_entry(
+    key: &str,
+    entry_val: &TomlValue,
+    cfg: &mut ProxyConfig,
+) -> Result<(), ConfigError>
+    ensures {
+        elim result [
+          | Ok _ ↦ specs.apply_adv_entry key.now entry_val.now cfg.old ≡ Ok cfg.new
+          | Err e ↦ specs.apply_adv_entry key.now entry_val.now cfg.old ≡ Err e
+        ]
+    }
+{
+    match key {
+        "compression-threshold" => {
+            cfg.compression_threshold = parse_i32_value(entry_val)?;
+            return Ok(());
+        }
+        "compression-level" => {
+            cfg.compression_level = parse_i32_value(entry_val)?;
+            return Ok(());
+        }
+        "login-ratelimit" => {
+            cfg.login_ratelimit = parse_i32_value(entry_val)?;
+            return Ok(());
+        }
+        "connection-timeout" => {
+            cfg.connection_timeout = parse_i32_value(entry_val)?;
+            return Ok(());
+        }
+        "read-timeout" => {
+            cfg.read_timeout = parse_i32_value(entry_val)?;
+            return Ok(());
+        }
+        "show-ping-requests" => {
+            cfg.show_ping_requests = parse_bool_value(entry_val)?;
+            return Ok(());
+        }
+        "log-command-executions" => {
+            cfg.log_command_executions = parse_bool_value(entry_val)?;
+            return Ok(());
+        }
+        "log-player-connections" => {
+            cfg.log_player_connections = parse_bool_value(entry_val)?;
+            return Ok(());
+        }
+        "failover-on-unexpected-server-disconnect" => {
+            cfg.failover_on_unexpected_server_disconnect = parse_bool_value(entry_val)?;
+            return Ok(());
+        }
+        "announce-proxy-commands" => {
+            cfg.announce_proxy_commands = parse_bool_value(entry_val)?;
+            return Ok(());
+        }
+        "command-rate-limit" => {
+            cfg.command_rate_limit = parse_i32_value(entry_val)?;
+            return Ok(());
+        }
+        "forward-commands-if-rate-limited" => {
+            cfg.forward_commands_if_rate_limited = parse_bool_value(entry_val)?;
+            return Ok(());
+        }
+        "kick-after-rate-limited-commands" => {
+            cfg.kick_after_rate_limited_commands = parse_i32_value(entry_val)?;
+            return Ok(());
+        }
+        _ => return Err(ConfigError::UnknownField),
+    }
+}
+
+fn apply_advanced(val: &TomlValue, cfg: &mut ProxyConfig) -> Result<(), ConfigError>
+    ensures {
+        elim result [
+          | Ok _ ↦ specs.apply_advanced val.now cfg.old ≡ Ok cfg.new
+          | Err e ↦ specs.apply_advanced val.now cfg.old ≡ Err e
+        ]
+    }
+{
+    let Some(entries) = val.as_table() else {
+        return Err(ConfigError::TypeMismatch);
+    };
+    let mut i: usize = 0;
+    'adv_loop: while i < entries.len() {
+        apply_advanced_entry(entries[i].0.as_str(), &entries[i].1, cfg)?;
+        i += 1;
+    }
+    Ok(())
+}
+
+fn has_server_name(servers: &[(String, String)], name: &str) -> bool
+    ensures { result ≡ specs.has_server_key servers.now name.now }
+{
+    let mut i: usize = 0;
+    'srv_has: while i < servers.len() {
+        if servers[i].0.as_str() == name {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn apply_root_entry(
+    key: &str,
+    entry_val: &TomlValue,
+    cfg: &mut ProxyConfig,
+) -> Result<(), ConfigError>
+    ensures {
+        elim result [
+          | Ok _ ↦ specs.apply_root_entry key.now entry_val.now cfg.old ≡ Ok cfg.new
+          | Err e ↦ specs.apply_root_entry key.now entry_val.now cfg.old ≡ Err e
+        ]
+    }
+{
+    match key {
+        "config-version" => {
+            let _ = parse_str_value(entry_val)?;
+            return Ok(());
+        }
+        "bind" => {
+            cfg.bind = parse_str_value(entry_val)?;
+            return Ok(());
+        }
+        "tls-certificate" => {
+            cfg.tls_certificate = parse_str_value(entry_val)?;
+            return Ok(());
+        }
+        "tls-certificate-key" => {
+            cfg.tls_certificate_key = parse_str_value(entry_val)?;
+            return Ok(());
+        }
+        "motd" => {
+            cfg.motd = parse_str_value(entry_val)?;
+            return Ok(());
+        }
+        "show-max-players" => {
+            cfg.show_max_players = parse_i32_value(entry_val)?;
+            return Ok(());
+        }
+        "online-mode" => {
+            cfg.online_mode = parse_bool_value(entry_val)?;
+            return Ok(());
+        }
+        "kick-existing-players" => {
+            cfg.kick_existing_players = parse_bool_value(entry_val)?;
+            return Ok(());
+        }
+        "player-info-forwarding-mode" => {
+            cfg.player_info_forwarding_mode = parse_forwarding_mode(entry_val)?;
+            return Ok(());
+        }
+        "forwarding-key-file" => {
+            cfg.forwarding_key_file = parse_str_value(entry_val)?;
+            return Ok(());
+        }
+        "ping-passthrough" => {
+            cfg.ping_passthrough = parse_ping_passthrough(entry_val)?;
+            return Ok(());
+        }
+        "enable-player-address-logging" => {
+            cfg.enable_player_address_logging = parse_bool_value(entry_val)?;
+            return Ok(());
+        }
+        "packet-limiter" => {
+            parse_packet_limiter(entry_val, &mut cfg.packet_limiter)?;
+            return Ok(());
+        }
+        "servers" => {
+            let (srvs, ord, non_empty) = parse_servers(entry_val)?;
+            if non_empty {
+                cfg.servers = srvs;
+                cfg.attempt_connection_order = ord;
+            }
+            return Ok(());
+        }
+        "forced-hosts" => {
+            cfg.forced_hosts = parse_forced_hosts(entry_val)?;
+            return Ok(());
+        }
+        "advanced" => {
+            apply_advanced(entry_val, cfg)?;
+            return Ok(());
+        }
+        "metrics" => {
+            parse_metrics(entry_val, &mut cfg.metrics)?;
+            return Ok(());
+        }
+        "plugins" => {
+            parse_plugins(entry_val, &mut cfg.plugins)?;
+            return Ok(());
+        }
+        "query" => {
+            parse_query(entry_val, &mut cfg.query)?;
+            return Ok(());
+        }
+        "resource-packs" => {
+            parse_resource_packs(entry_val, &mut cfg.resource_packs)?;
+            return Ok(());
+        }
+        _ => return Err(ConfigError::UnknownField),
+    }
+}
+
+fn validate_servers_list(
+    srvs: &[(String, String)],
+    mut errors: Vec<ValidationError>,
+) -> Vec<ValidationError>
+    ensures { result ≡ specs.val_servers_errs srvs.now errors }
+{
+    let mut i: usize = 0;
+    'val_srvs: while i < srvs.len() {
+        if ServerInfo::parse(srvs[i].0.as_str(), srvs[i].1.as_str()).is_none() {
+            errors.push(ValidationError::InvalidServerAddress(srvs[i].0.clone()));
+        }
+        i += 1;
+    }
+    errors
+}
+
+fn validate_order_list(
+    srvs: &[(String, String)],
+    order: &[String],
+    mut errors: Vec<ValidationError>,
+) -> Vec<ValidationError>
+    ensures { result ≡ specs.val_order_errs srvs.now order.now errors }
+{
+    let mut j: usize = 0;
+    'val_order: while j < order.len() {
+        if !has_server_name(srvs, order[j].as_str()) {
+            errors.push(ValidationError::UnknownFallbackServer(order[j].clone()));
+        }
+        j += 1;
+    }
+    errors
+}
+
+fn validate_host_servers(
+    srvs: &[(String, String)],
+    host_name: &str,
+    host_servers: &[String],
+    mut errors: Vec<ValidationError>,
+) -> Vec<ValidationError>
+    ensures { result ≡ specs.val_host_srvs_errs srvs.now host_name.now host_servers.now errors }
+{
+    let mut m: usize = 0;
+    'val_host_srvs: while m < host_servers.len() {
+        if !has_server_name(srvs, host_servers[m].as_str()) {
+            errors.push(ValidationError::UnknownForcedHostServer(
+                String::from(host_name),
+                host_servers[m].clone(),
+            ));
+        }
+        m += 1;
+    }
+    errors
+}
+
+fn validate_forced_hosts_list(
+    srvs: &[(String, String)],
+    hosts: &[(String, Vec<String>)],
+    mut errors: Vec<ValidationError>,
+) -> Vec<ValidationError>
+    ensures { result ≡ specs.val_hosts_errs srvs.now hosts.now errors }
+{
+    let mut k: usize = 0;
+    'val_hosts: while k < hosts.len() {
+        let host_name = hosts[k].0.as_str();
+        let host_servers = hosts[k].1.as_slice();
+        if host_servers.is_empty() {
+            errors.push(ValidationError::EmptyForcedHost(hosts[k].0.clone()));
+        } else {
+            errors = validate_host_servers(srvs, host_name, host_servers, errors);
+        }
+        k += 1;
+    }
+    errors
+}
+
+fn validate_compression_fields(
+    cfg: &ProxyConfig,
+    mut errors: Vec<ValidationError>,
+    mut warnings: Vec<ValidationWarning>,
+) -> (Vec<ValidationError>, Vec<ValidationWarning>)
+    ensures { result ≡ specs.validate_comp_part cfg.now errors warnings }
+{
+    if cfg.compression_threshold < -1 || cfg.compression_threshold > 65535 {
+        errors.push(ValidationError::InvalidCompressionThreshold(
+            cfg.compression_threshold,
+        ));
+    } else if cfg.compression_threshold == 0 {
+        warnings.push(ValidationWarning::CompressionThresholdZero);
+    }
+
+    if cfg.compression_level < -1 || cfg.compression_level > 9 {
+        errors.push(ValidationError::InvalidCompressionLevel(
+            cfg.compression_level,
+        ));
+    } else if cfg.compression_level == 0 {
+        warnings.push(ValidationWarning::CompressionLevelZero);
+    }
+
+    (errors, warnings)
+}
+
+fn validate_limits_and_tls(
+    cfg: &ProxyConfig,
+    mut errors: Vec<ValidationError>,
+) -> Vec<ValidationError>
+    ensures { result ≡ specs.validate_limits_part cfg.now errors }
+{
+    if cfg.login_ratelimit < 0 {
+        errors.push(ValidationError::InvalidLoginRatelimit(cfg.login_ratelimit));
+    }
+
+    if cfg.command_rate_limit < 0 {
+        errors.push(ValidationError::InvalidCommandRateLimit(
+            cfg.command_rate_limit,
+        ));
+    }
+
+    if cfg.tls_certificate.is_empty() != cfg.tls_certificate_key.is_empty() {
+        errors.push(ValidationError::IncompleteTlsConfig);
+    }
+
+    errors
+}
+
+impl ProxyConfig {
+    pub fn default_base() -> ProxyConfig
+        ensures { result ≡ specs.default_base_config }
+    {
+        let mut servers: Vec<(String, String)> = Vec::with_capacity(1);
+        servers.push((String::from("lobby"), String::from("127.0.0.1:19133")));
+        let mut order: Vec<String> = Vec::with_capacity(1);
+        order.push(String::from("lobby"));
+        ProxyConfig {
+            bind: String::from("[::]:19132"),
+            motd: String::from("Endgate Server"),
+            show_max_players: 500,
+            online_mode: true,
+            kick_existing_players: false,
+            player_info_forwarding_mode: PlayerInfoForwarding::Modern,
+            forwarding_key_file: String::from("keys/forwarding_key.pem"),
+            ping_passthrough: PingPassthroughMode::Disabled,
+            enable_player_address_logging: true,
+            packet_limiter: PacketLimiterConfig {
+                interval: 7,
+                pps: -1,
+                bytes: -1,
+                bytes_after_decompression: 5242880,
+            },
+            servers,
+            attempt_connection_order: order,
+            forced_hosts: Vec::new(),
+            compression_threshold: 256,
+            compression_level: -1,
+            login_ratelimit: 3000,
+            connection_timeout: 5000,
+            read_timeout: 30000,
+            show_ping_requests: false,
+            log_command_executions: false,
+            log_player_connections: true,
+            failover_on_unexpected_server_disconnect: true,
+            announce_proxy_commands: true,
+            command_rate_limit: 50,
+            forward_commands_if_rate_limited: true,
+            kick_after_rate_limited_commands: 0,
+            metrics: MetricsConfig {
+                enabled: true,
+                id: String::new(),
+                log_failure: false,
+            },
+            plugins: PluginsConfig {
+                python_bin: String::from("python3"),
+                auth_timeout_ms: 2000,
+                route_timeout_ms: 1500,
+                command_timeout_ms: 1000,
+                ping_timeout_ms: 300,
+                message_timeout_ms: 1000,
+                auth_fail_closed: false,
+            },
+            query: QueryConfig {
+                enabled: false,
+                port: 19132,
+                map: String::from("Endgate"),
+                show_plugins: false,
+            },
+            resource_packs: ResourcePacksConfig {
+                enabled: false,
+                cdn_base_url: String::new(),
+                required: true,
+                on_mismatch: PackMismatchAction::Deny,
+                force_disable_vibrant_visuals: false,
+                chunk_size: 262144,
+                default: Vec::new(),
+                servers: Vec::new(),
+            },
+            tls_certificate: String::new(),
+            tls_certificate_key: String::new(),
+        }
+    }
+
+    pub fn from_toml_value(root: &TomlValue) -> Result<ProxyConfig, ConfigError>
+        ensures { result ≡ specs.decode_config root.now }
+    {
+        let Some(entries) = root.as_table() else {
+            return Err(ConfigError::TypeMismatch);
+        };
+        let mut cfg = ProxyConfig::default_base();
+        let mut i: usize = 0;
+        'root_loop: while i < entries.len() {
+            apply_root_entry(entries[i].0.as_str(), &entries[i].1, &mut cfg)?;
+            i += 1;
+        }
+        Ok(cfg)
+    }
+
+    pub fn from_toml_str(text: &str) -> Result<ProxyConfig, ConfigError>
+        ensures {
+            elim result [
+              | Ok cfg ↦ (val : _) × (specs.decode_config val ≡ Ok cfg)
+              | Err e ↦ (specs.is_toml_parse_err e ≡ true) ⊎ ((val : _) × (specs.decode_config val ≡ Err e))
+            ]
+        }
+    {
+        match parse_toml(text) {
+            Ok(val) => ProxyConfig::from_toml_value(&val),
+            Err(err) => Err(ConfigError::TomlParse(err)),
+        }
+    }
+
+    pub fn validate(&self) -> ValidationReport {
+        let mut errors: Vec<ValidationError> = Vec::new();
+        let mut warnings: Vec<ValidationWarning> = Vec::new();
+
+        if self.bind.is_empty() {
+            errors.push(ValidationError::EmptyBind);
+        }
+
+        if !self.online_mode {
+            warnings.push(ValidationWarning::OfflineMode);
+        }
+
+        match self.player_info_forwarding_mode {
+            PlayerInfoForwarding::None => {
+                warnings.push(ValidationWarning::ForwardingDisabled);
+            }
+            PlayerInfoForwarding::Modern => {
+                if !self.online_mode {
+                    errors.push(ValidationError::ModernForwardingRequiresOnlineMode);
+                }
+            }
+        }
+
+        if self.servers.is_empty() {
+            warnings.push(ValidationWarning::NoServersConfigured);
+        }
+
+        let (errors, warnings) = validate_compression_fields(self, errors, warnings);
+        let errors = validate_limits_and_tls(self, errors);
+
+        let srvs = self.servers.as_slice();
+        let errors = validate_servers_list(srvs, errors);
+        let errors = validate_order_list(srvs, self.attempt_connection_order.as_slice(), errors);
+        let mut errors = validate_forced_hosts_list(srvs, self.forced_hosts.as_slice(), errors);
+
+        if self.plugins.auth_timeout_ms <= 0 {
+            errors.push(ValidationError::InvalidPluginTimeout(
+                self.plugins.auth_timeout_ms,
+            ));
+        }
+        if self.plugins.route_timeout_ms <= 0 {
+            errors.push(ValidationError::InvalidPluginTimeout(
+                self.plugins.route_timeout_ms,
+            ));
+        }
+        if self.plugins.command_timeout_ms <= 0 {
+            errors.push(ValidationError::InvalidPluginTimeout(
+                self.plugins.command_timeout_ms,
+            ));
+        }
+        if self.plugins.ping_timeout_ms <= 0 {
+            errors.push(ValidationError::InvalidPluginTimeout(
+                self.plugins.ping_timeout_ms,
+            ));
+        }
+        if self.plugins.message_timeout_ms <= 0 {
+            errors.push(ValidationError::InvalidPluginTimeout(
+                self.plugins.message_timeout_ms,
+            ));
+        }
+        if self.query.port < 0 || self.query.port > 65535 {
+            errors.push(ValidationError::InvalidQueryPort(self.query.port));
+        }
+        if self.resource_packs.chunk_size < 65536 || self.resource_packs.chunk_size > 1048576 {
+            errors.push(ValidationError::InvalidResourcePackChunkSize(
+                self.resource_packs.chunk_size,
+            ));
+        }
+        if !self.resource_packs.cdn_base_url.is_empty() {
+            let u = self.resource_packs.cdn_base_url.as_bytes();
+            let http_ok = u.len() > 7 && &u[0..7] == b"http://";
+            let https_ok = u.len() > 8 && &u[0..8] == b"https://";
+            if !http_ok && !https_ok {
+                errors.push(ValidationError::InvalidResourcePackCdnUrl);
+            }
+        }
+        for rp_srv in self.resource_packs.servers.as_slice() {
+            if !has_server_name(srvs, rp_srv.0.as_str()) {
+                errors.push(ValidationError::UnknownResourcePackServer(rp_srv.0.clone()));
+            }
+        }
+
+        ValidationReport { errors, warnings }
+    }
+
+    pub fn keep_restart_settings(&mut self, running: &ProxyConfig)
+        ensures { self.new ≡ specs.keep_restart_settings self.old running.now }
+    {
+        self.bind = running.bind.clone();
+        self.online_mode = running.online_mode;
+        self.forwarding_key_file = running.forwarding_key_file.clone();
+        self.tls_certificate = running.tls_certificate.clone();
+        self.tls_certificate_key = running.tls_certificate_key.clone();
+        self.metrics = running.metrics.clone();
+    }
+
+    pub fn lookup_server(&self, name: &str) -> Option<&str>
+        ensures {
+            elim result [
+              | Some addr ↦ specs.lookup_server_val self.now.servers name.now ≡ Some addr.now
+              | None ↦ specs.lookup_server_val self.now.servers name.now ≡ None
+            ]
+        }
+    {
+        let srvs = self.servers.as_slice();
+        let mut i: usize = 0;
+        'srv_lookup: while i < srvs.len() {
+            if srvs[i].0.as_str() == name {
+                return Some(srvs[i].1.as_str());
+            }
+            i += 1;
+        }
+        None
+    }
+
+    pub fn lookup_forced_host(&self, host: &str) -> Option<&[String]>
+        ensures {
+            elim result [
+              | Some list ↦ specs.lookup_forced_host_val self.now.forced_hosts host.now ≡ Some list.now
+              | None ↦ specs.lookup_forced_host_val self.now.forced_hosts host.now ≡ None
+            ]
+        }
+    {
+        let lower = host.to_ascii_lowercase();
+        let hosts = self.forced_hosts.as_slice();
+        let mut i: usize = 0;
+        'fh_lookup: while i < hosts.len() {
+            if hosts[i].0.as_str() == lower.as_str() {
+                return Some(hosts[i].1.as_slice());
+            }
+            i += 1;
+        }
+        None
+    }
+
+    pub fn get_bind(&self) -> &str
+        ensures { result.now ≡ self.now.bind }
+    {
+        self.bind.as_str()
+    }
+
+    pub fn get_motd(&self) -> &str
+        ensures { result.now ≡ self.now.motd }
+    {
+        self.motd.as_str()
+    }
+
+    pub const fn get_show_max_players(&self) -> i32
+        ensures { result ≡ self.now.show_max_players }
+    {
+        self.show_max_players
+    }
+
+    pub const fn is_online_mode(&self) -> bool
+        ensures { result ≡ self.now.online_mode }
+    {
+        self.online_mode
+    }
+
+    pub const fn is_online_mode_kick_existing_players(&self) -> bool
+        ensures { result ≡ self.now.kick_existing_players }
+    {
+        self.kick_existing_players
+    }
+
+    pub const fn get_player_info_forwarding_mode(&self) -> PlayerInfoForwarding
+        ensures { result ≡ self.now.player_info_forwarding_mode }
+    {
+        self.player_info_forwarding_mode
+    }
+
+    pub fn get_forwarding_key_file(&self) -> &str
+        ensures { result.now ≡ self.now.forwarding_key_file }
+    {
+        self.forwarding_key_file.as_str()
+    }
+
+    pub fn get_servers(&self) -> &[(String, String)]
+        ensures { result.now ≡ self.now.servers }
+    {
+        self.servers.as_slice()
+    }
+
+    pub fn get_attempt_connection_order(&self) -> &[String]
+        ensures { result.now ≡ self.now.attempt_connection_order }
+    {
+        self.attempt_connection_order.as_slice()
+    }
+
+    pub fn get_forced_hosts(&self) -> &[(String, Vec<String>)]
+        ensures { result.now ≡ self.now.forced_hosts }
+    {
+        self.forced_hosts.as_slice()
+    }
+
+    pub const fn get_ping_passthrough(&self) -> PingPassthroughMode
+        ensures { result ≡ self.now.ping_passthrough }
+    {
+        self.ping_passthrough
+    }
+
+    pub const fn is_enable_player_address_logging(&self) -> bool
+        ensures { result ≡ self.now.enable_player_address_logging }
+    {
+        self.enable_player_address_logging
+    }
+
+    pub const fn get_packet_limiter_config(&self) -> PacketLimiterConfig
+        ensures { result ≡ self.now.packet_limiter }
+    {
+        self.packet_limiter
+    }
+
+    pub const fn get_compression_threshold(&self) -> i32
+        ensures { result ≡ self.now.compression_threshold }
+    {
+        self.compression_threshold
+    }
+
+    pub const fn get_compression_level(&self) -> i32
+        ensures { result ≡ self.now.compression_level }
+    {
+        self.compression_level
+    }
+
+    pub const fn get_login_ratelimit(&self) -> i32
+        ensures { result ≡ self.now.login_ratelimit }
+    {
+        self.login_ratelimit
+    }
+
+    pub const fn get_connect_timeout(&self) -> i32
+        ensures { result ≡ self.now.connection_timeout }
+    {
+        self.connection_timeout
+    }
+
+    pub const fn get_read_timeout(&self) -> i32
+        ensures { result ≡ self.now.read_timeout }
+    {
+        self.read_timeout
+    }
+
+    pub const fn is_show_ping_requests(&self) -> bool
+        ensures { result ≡ self.now.show_ping_requests }
+    {
+        self.show_ping_requests
+    }
+
+    pub const fn is_log_command_executions(&self) -> bool
+        ensures { result ≡ self.now.log_command_executions }
+    {
+        self.log_command_executions
+    }
+
+    pub const fn is_log_player_connections(&self) -> bool
+        ensures { result ≡ self.now.log_player_connections }
+    {
+        self.log_player_connections
+    }
+
+    pub const fn is_failover_on_unexpected_server_disconnect(&self) -> bool
+        ensures { result ≡ self.now.failover_on_unexpected_server_disconnect }
+    {
+        self.failover_on_unexpected_server_disconnect
+    }
+
+    pub const fn is_announce_proxy_commands(&self) -> bool
+        ensures { result ≡ self.now.announce_proxy_commands }
+    {
+        self.announce_proxy_commands
+    }
+
+    pub const fn get_command_rate_limit(&self) -> i32
+        ensures { result ≡ self.now.command_rate_limit }
+    {
+        self.command_rate_limit
+    }
+
+    pub const fn is_forward_commands_if_rate_limited(&self) -> bool
+        ensures { result ≡ self.now.forward_commands_if_rate_limited }
+    {
+        self.forward_commands_if_rate_limited
+    }
+
+    pub const fn get_kick_after_rate_limited_commands(&self) -> i32
+        ensures { result ≡ self.now.kick_after_rate_limited_commands }
+    {
+        self.kick_after_rate_limited_commands
+    }
+
+    pub const fn is_kick_on_command_rate_limit(&self) -> bool
+        ensures { result ≡ specs.is_positive_i32 self.now.kick_after_rate_limited_commands }
+    {
+        self.kick_after_rate_limited_commands > 0
+    }
+
+    pub fn get_metrics(&self) -> &MetricsConfig
+        ensures { result.now ≡ self.now.metrics }
+    {
+        &self.metrics
+    }
+
+    pub fn get_plugins(&self) -> &PluginsConfig
+        ensures { result.now ≡ self.now.plugins }
+    {
+        &self.plugins
+    }
+
+    pub fn get_query(&self) -> &QueryConfig
+        ensures { result.now ≡ self.now.query }
+    {
+        &self.query
+    }
+
+    pub fn get_resource_packs(&self) -> &ResourcePacksConfig
+        ensures { result.now ≡ self.now.resource_packs }
+    {
+        &self.resource_packs
+    }
+
+    pub fn get_tls_certificate(&self) -> &str
+        ensures { result.now ≡ self.now.tls_certificate }
+    {
+        self.tls_certificate.as_str()
+    }
+
+    pub fn get_tls_certificate_key(&self) -> &str
+        ensures { result.now ≡ self.now.tls_certificate_key }
+    {
+        self.tls_certificate_key.as_str()
+    }
+}

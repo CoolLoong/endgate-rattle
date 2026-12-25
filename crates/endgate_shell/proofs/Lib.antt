@@ -1,0 +1,56 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_exact_clones, with_lists, with_powers
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_take, drop_at, drop_next, has_some, is_nil, take_next
+from Rattle.endgate_shell.crate.needs use
+    os-abi-impl-Itimerspec-disarm-returns-clause-zero_value-goal,
+    os-abi-impl-Itimerspec-one_shot_after_ns-returns-clause-layout-goal,
+    os-abi-impl-SockAddr-encode_v4-returns-goal,
+    os-abi-impl-SockAddr-to_raw_128-returns-clause-layout-goal
+use Rattle.endgate_shell.specs as specs
+from native.List use drop, elements, ext_get_or, lengths, replicate, take, take-length
+from std.List use List, [], ◌∷◌, append-nil, append_assoc
+from std.Path use ◌≡◌
+
+pub ruleset default_tactic = (
+    auto, with_elements, with_exact_clones, with_lists, with_powers, elements, lengths,
+    at_take, take_next, drop_at, drop_next, has_some, is_nil, take-length, append_assoc, append-nil)
+
+pub os-abi-impl-Itimerspec-disarm-returns-clause-zero_value {𝓁} :
+    os-abi-impl-Itimerspec-disarm-returns-clause-zero_value-goal {𝓁}
+os-abi-impl-Itimerspec-disarm-returns-clause-zero_value _ =
+    let z8 : List ℕ = [ 0, 0, 0, 0, 0, 0, 0, 0 ] in
+    let h1 : drop 16 (take 24 (replicate 32 0)) ≡ z8 =
+        ext_get_or 0 _ _ (grind (lengths)) λ i p. grind (lengths, elements) in
+    let h2 : drop 24 (take 32 (replicate 32 0)) ≡ z8 =
+        ext_get_or 0 _ _ (grind (lengths)) λ i p. grind (lengths, elements) in
+    grind (default_tactic, h1, h2)
+
+pub os-abi-impl-Itimerspec-one_shot_after_ns-returns-clause-layout {𝓁} :
+    os-abi-impl-Itimerspec-one_shot_after_ns-returns-clause-layout-goal {𝓁}
+os-abi-impl-Itimerspec-one_shot_after_ns-returns-clause-layout known =
+    let h_armed : known.if-delay_ns-eq0.armed ≡ specs.arm_delay_ns known.args.delay_ns =
+        grind auto in
+    ext_get_or 0 _ _ (grind (lengths, with_lists, with_powers)) λ i p.
+        grind only (
+            elements, lengths, with_lists, with_powers, h_armed,
+            known.sec.is, known.nsec.is,
+            known.index.ensures.value, known.copy_from_slice.ensures.value, known.to_le_bytes.ensures.value,
+            known.index-2.ensures.value, known.copy_from_slice-2.ensures.value, known.to_le_bytes-2.ensures.value,
+            known.ranges-returned-raw.raw-length, known.ranges-returned-raw-2.raw-length, p)
+
+pub os-abi-impl-SockAddr-encode_v4-returns {𝓁} : os-abi-impl-SockAddr-encode_v4-returns-goal {𝓁}
+os-abi-impl-SockAddr-encode_v4-returns known =
+    ext_get_or 0 _ _ (grind default_tactic) λ i p. grind default_tactic
+
+pub os-abi-impl-SockAddr-to_raw_128-returns-clause-layout {𝓁} :
+    os-abi-impl-SockAddr-to_raw_128-returns-clause-layout-goal {𝓁}
+os-abi-impl-SockAddr-to_raw_128-returns-clause-layout known =
+    let h0 : known.match-self.value.0 ≡ (specs.sockaddr_to_raw_128 known.args.self).0 =
+        ext_get_or 0 _ _ (grind default_tactic) λ i p. grind default_tactic in
+    let h1 : known.match-self.value.1 ≡ (specs.sockaddr_to_raw_128 known.args.self).1 =
+        ext_get_or 0 _ _ (grind default_tactic) λ i p. grind default_tactic in
+    grind (default_tactic, h0, h1)

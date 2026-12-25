@@ -1,0 +1,1033 @@
+use crate::os::abi::{EpollEvent, Itimerspec, NANOS_PER_SEC, SockAddr};
+use std::os::linux;
+
+pub type SysResult<T> = core::result::Result<T, i32>;
+
+pub const EINTR: i32 = 4;
+pub const EAGAIN: i32 = 11;
+pub const EWOULDBLOCK: i32 = 11;
+pub const EINVAL: i32 = 22;
+pub const EAFNOSUPPORT: i32 = 97;
+pub const EADDRNOTAVAIL: i32 = 99;
+pub const EINPROGRESS: i32 = 115;
+
+pub const SHUT_RD: u32 = 0;
+pub const SHUT_WR: u32 = 1;
+pub const SHUT_RDWR: u32 = 2;
+
+const EPOLL_CLOEXEC: u32 = 0x80000;
+const EPOLL_CTL_ADD: u32 = 1;
+const EPOLL_CTL_DEL: u32 = 2;
+const EPOLL_CTL_MOD: u32 = 3;
+
+const CLOCK_MONOTONIC: u32 = 1;
+const NONBLOCK_CLOEXEC: u32 = 0x80800;
+const TCGETS: u32 = 0x5401;
+
+const AF_UNIX_U32: u32 = 1;
+const AF_INET_U32: u32 = 2;
+const AF_INET6_U32: u32 = 10;
+const SOCK_STREAM_NB: u32 = 0x80801;
+const SOCK_DGRAM_NB: u32 = 0x80802;
+
+const SOL_SOCKET: u32 = 1;
+const SO_REUSEADDR: u32 = 2;
+const SO_SNDBUF: u32 = 7;
+const SO_RCVBUF: u32 = 8;
+const SO_REUSEPORT: u32 = 15;
+const IPPROTO_TCP: u32 = 6;
+const TCP_NODELAY: u32 = 1;
+const IPPROTO_IPV6: u32 = 41;
+const IPV6_V6ONLY: u32 = 26;
+const MSG_DONTWAIT: u32 = 0x40;
+const MSG_NOSIGNAL: u32 = 0x4000;
+const MAX_EPOLL_WAIT_EVENTS: usize = 256;
+const MAX_EPOLL_RAW_BYTES: usize = 3072;
+const DEFAULT_UDP_BUF_BYTES: u32 = 4 * 1024 * 1024;
+const TCP_LISTEN_BACKLOG: u32 = 1024;
+
+#[total]
+pub fn errno_from_ret(ret: isize) -> i32 {
+    if ret < 0 && ret >= -4095 {
+        (-ret) as i32
+    } else {
+        5
+    }
+}
+
+#[total]
+pub fn check_fd(ret: isize) -> SysResult<u32>
+    ensures { (fd : ℕ) → result ≡ Ok fd → fd ≤ 0x7fff_ffff }
+{
+    if ret >= 0 && ret <= 0x7fff_ffff {
+        Ok(ret as u32)
+    } else {
+        Err(errno_from_ret(ret))
+    }
+}
+
+#[total]
+pub fn check_zero(ret: isize) -> SysResult<()> {
+    if ret == 0 {
+        Ok(())
+    } else {
+        Err(errno_from_ret(ret))
+    }
+}
+
+#[total]
+pub fn check_count(ret: isize) -> SysResult<usize> {
+    if ret >= 0 {
+        Ok(ret as usize)
+    } else {
+        Err(errno_from_ret(ret))
+    }
+}
+
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn is_terminal_fd(fd: u32) -> bool {
+    if fd > 0x7fff_ffff {
+        return false;
+    }
+    let mut termios = [0u8; 36];
+    linux::ioctl_tcgets(fd, TCGETS, &mut termios) == 0
+}
+
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn monotonic_now_ns() -> u64 {
+    let mut raw = [0u8; 16];
+    if linux::clock_gettime(CLOCK_MONOTONIC, &mut raw) != 0 {
+        return 0;
+    }
+    let sec = u64::from_le_bytes([
+        raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+    ]);
+    let nsec = u64::from_le_bytes([
+        raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
+    ]);
+    sec.saturating_mul(NANOS_PER_SEC).saturating_add(nsec)
+}
+
+#[partial]
+#[never_panics]
+#[unconfined]
+fn close_raw_fd(fd: u32) {
+    unsafe {
+        let _ = linux::close(fd);
+    }
+}
+
+#[partial]
+#[never_panics]
+#[unconfined]
+fn query_sockname(fd: u32) -> SysResult<SockAddr> {
+    let mut buf = [0u8; 128];
+    let mut len = [128u8, 0, 0, 0];
+    check_zero(linux::getsockname(fd, &mut buf, &mut len))?;
+    match SockAddr::decode_sockaddr(&buf, &len) {
+        Some(addr) => Ok(addr),
+        None => Err(EINVAL),
+    }
+}
+
+#[partial]
+#[never_panics]
+#[unconfined]
+fn set_sock_reuseaddr(fd: u32, enabled: bool) -> SysResult<()> {
+    let val = (if enabled { 1u32 } else { 0u32 }).to_le_bytes();
+    check_zero(linux::setsockopt_reuseaddr(
+        fd,
+        SOL_SOCKET,
+        SO_REUSEADDR,
+        Some(&val),
+        4,
+    ))
+}
+
+#[partial]
+#[never_panics]
+#[unconfined]
+fn set_sock_reuseport(fd: u32, enabled: bool) -> SysResult<()> {
+    let val = (if enabled { 1u32 } else { 0u32 }).to_le_bytes();
+    check_zero(linux::setsockopt_reuseport(
+        fd,
+        SOL_SOCKET,
+        SO_REUSEPORT,
+        Some(&val),
+        4,
+    ))
+}
+
+#[partial]
+#[never_panics]
+#[unconfined]
+fn set_sock_rcvbuf(fd: u32, bytes: u32) -> SysResult<()> {
+    let val = bytes.to_le_bytes();
+    check_zero(linux::setsockopt_rcvbuf(
+        fd,
+        SOL_SOCKET,
+        SO_RCVBUF,
+        Some(&val),
+        4,
+    ))
+}
+
+#[partial]
+#[never_panics]
+#[unconfined]
+fn set_sock_sndbuf(fd: u32, bytes: u32) -> SysResult<()> {
+    let val = bytes.to_le_bytes();
+    check_zero(linux::setsockopt_sndbuf(
+        fd,
+        SOL_SOCKET,
+        SO_SNDBUF,
+        Some(&val),
+        4,
+    ))
+}
+
+#[partial]
+#[never_panics]
+#[unconfined]
+fn set_sock_v6only(fd: u32, enabled: bool) -> SysResult<()> {
+    let val = (if enabled { 1u32 } else { 0u32 }).to_le_bytes();
+    check_zero(linux::setsockopt_ipv6_v6only(
+        fd,
+        IPPROTO_IPV6,
+        IPV6_V6ONLY,
+        Some(&val),
+        4,
+    ))
+}
+
+#[partial]
+#[never_panics]
+#[unconfined]
+fn bind_sockaddr(fd: u32, addr: SockAddr) -> isize {
+    match addr {
+        SockAddr::V4 { ip, port } => {
+            let raw = SockAddr::encode_v4(ip, port);
+            linux::bind(fd, Some(&raw), 16)
+        }
+        SockAddr::V6 {
+            ip,
+            port,
+            flowinfo,
+            scope_id,
+        } => {
+            let raw = SockAddr::encode_v6(ip, port, flowinfo, scope_id);
+            linux::bind(fd, Some(&raw), 28)
+        }
+    }
+}
+
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn recvfrom_raw_fd(fd: u32, buf: &mut [u8]) -> SysResult<(usize, SockAddr)> {
+    let mut peer = [0u8; 128];
+    let mut len = [128u8, 0, 0, 0];
+    let n = check_count(linux::recvfrom(fd, buf, 0, &mut peer, &mut len))?;
+    match SockAddr::decode_sockaddr(&peer, &len) {
+        Some(addr) => Ok((n, addr)),
+        None => Err(EINVAL),
+    }
+}
+
+pub struct EpollPoller {
+    fd: u32,
+    closed: bool,
+}
+
+impl EpollPoller {
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn create() -> SysResult<EpollPoller> {
+        let fd = check_fd(linux::epoll_create1(EPOLL_CLOEXEC))?;
+        Ok(EpollPoller { fd, closed: false })
+    }
+
+    #[total]
+    pub const fn raw_fd(&self) -> u32 {
+        self.fd
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn add(&self, fd: u32, events: u32, token: u64) -> SysResult<()> {
+        let raw = EpollEvent::new(events, token).encode();
+        check_zero(linux::epoll_ctl_add(self.fd, EPOLL_CTL_ADD, fd, Some(&raw)))
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn modify(&self, fd: u32, events: u32, token: u64) -> SysResult<()> {
+        let raw = EpollEvent::new(events, token).encode();
+        check_zero(linux::epoll_ctl_mod(self.fd, EPOLL_CTL_MOD, fd, Some(&raw)))
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn delete(&self, fd: u32) -> SysResult<()> {
+        check_zero(linux::epoll_ctl_del(self.fd, EPOLL_CTL_DEL, fd))
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn poll(&self, out: &mut [EpollEvent], timeout_ms: Option<u32>) -> SysResult<usize>
+        ensures { (n : ℕ) → result ≡ Ok n → n ≤ length out.old }
+    {
+        self.wait(out, timeout_ms)
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn wait(&self, out: &mut [EpollEvent], timeout_ms: Option<u32>) -> SysResult<usize>
+        ensures { (n : ℕ) → result ≡ Ok n → n ≤ length out.old }
+    {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        let max_ev = if out.len() < MAX_EPOLL_WAIT_EVENTS {
+            out.len()
+        } else {
+            MAX_EPOLL_WAIT_EVENTS
+        };
+        let mut raw_buf = [0u8; MAX_EPOLL_RAW_BYTES];
+        let byte_len = max_ev * 12;
+        let timeout_arg = match timeout_ms {
+            None => 0xffff_ffffu32,
+            Some(ms) => {
+                if ms > 0x7fff_ffff {
+                    0x7fff_ffff
+                } else {
+                    ms
+                }
+            }
+        };
+        let ret = linux::epoll_wait(
+            self.fd,
+            &mut raw_buf[0..byte_len],
+            max_ev as u32,
+            timeout_arg,
+        );
+        let ready = check_count(ret)?;
+        let count = if ready <= max_ev { ready } else { max_ev };
+        let mut i: usize = 0;
+        while i < count {
+            let base = i * 12;
+            let raw_ev = [
+                raw_buf[base],
+                raw_buf[base + 1],
+                raw_buf[base + 2],
+                raw_buf[base + 3],
+                raw_buf[base + 4],
+                raw_buf[base + 5],
+                raw_buf[base + 6],
+                raw_buf[base + 7],
+                raw_buf[base + 8],
+                raw_buf[base + 9],
+                raw_buf[base + 10],
+                raw_buf[base + 11],
+            ];
+            out[i] = EpollEvent::decode(raw_ev);
+            i += 1;
+        }
+        Ok(count)
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn close(&mut self) {
+        if !self.closed {
+            self.closed = true;
+            close_raw_fd(self.fd);
+        }
+    }
+}
+
+impl Drop for EpollPoller {
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+pub struct EventFd {
+    fd: u32,
+    closed: bool,
+}
+
+impl EventFd {
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn create() -> SysResult<EventFd> {
+        let fd = check_fd(linux::eventfd2(0, NONBLOCK_CLOEXEC))?;
+        Ok(EventFd { fd, closed: false })
+    }
+
+    #[total]
+    pub const fn raw_fd(&self) -> u32 {
+        self.fd
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn notify(&self) -> SysResult<()> {
+        let bytes = 1u64.to_le_bytes();
+        let ret = linux::write(self.fd, &bytes);
+        if ret == 8 {
+            Ok(())
+        } else {
+            let err = errno_from_ret(ret);
+            if err == EAGAIN {
+                Ok(())
+            } else {
+                Err(err)
+            }
+        }
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn drain(&self) -> SysResult<u64> {
+        let mut buf = [0u8; 8];
+        let ret = linux::read(self.fd, &mut buf);
+        if ret == 8 {
+            Ok(u64::from_le_bytes(buf))
+        } else if ret >= 0 {
+            Ok(0)
+        } else {
+            let err = errno_from_ret(ret);
+            if err == EAGAIN {
+                Ok(0)
+            } else {
+                Err(err)
+            }
+        }
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn close(&mut self) {
+        if !self.closed {
+            self.closed = true;
+            close_raw_fd(self.fd);
+        }
+    }
+}
+
+impl Drop for EventFd {
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+pub struct TimerFd {
+    fd: u32,
+    closed: bool,
+}
+
+impl TimerFd {
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn create() -> SysResult<TimerFd> {
+        let fd = check_fd(linux::timerfd_create(CLOCK_MONOTONIC, NONBLOCK_CLOEXEC))?;
+        Ok(TimerFd { fd, closed: false })
+    }
+
+    #[total]
+    pub const fn raw_fd(&self) -> u32 {
+        self.fd
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn arm_after_ns(&self, delay_ns: u64) -> SysResult<()> {
+        let new_spec = Itimerspec::one_shot_after_ns(delay_ns);
+        let mut old_spec = [0u8; 32];
+        check_zero(linux::timerfd_settime(
+            self.fd,
+            0,
+            Some(&new_spec),
+            &mut old_spec,
+        ))
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn disarm(&self) -> SysResult<()> {
+        let new_spec = Itimerspec::disarm();
+        let mut old_spec = [0u8; 32];
+        check_zero(linux::timerfd_settime(
+            self.fd,
+            0,
+            Some(&new_spec),
+            &mut old_spec,
+        ))
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn drain(&self) -> SysResult<u64> {
+        let mut buf = [0u8; 8];
+        let ret = linux::read(self.fd, &mut buf);
+        if ret == 8 {
+            Ok(u64::from_le_bytes(buf))
+        } else if ret >= 0 {
+            Ok(0)
+        } else {
+            let err = errno_from_ret(ret);
+            if err == EAGAIN {
+                Ok(0)
+            } else {
+                Err(err)
+            }
+        }
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn close(&mut self) {
+        if !self.closed {
+            self.closed = true;
+            close_raw_fd(self.fd);
+        }
+    }
+}
+
+impl Drop for TimerFd {
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+pub struct UdpSocketOs {
+    fd: u32,
+    domain_v6: bool,
+    closed: bool,
+}
+
+impl UdpSocketOs {
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn probe_v6_dual_stack() -> SysResult<()> {
+        let fd = check_fd(linux::socket(AF_INET6_U32, SOCK_DGRAM_NB, 0))?;
+        let res = set_sock_v6only(fd, false);
+        close_raw_fd(fd);
+        res
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn bind(addr: SockAddr) -> SysResult<UdpSocketOs> {
+        let (domain, domain_v6) = match addr {
+            SockAddr::V4 { .. } => (AF_INET_U32, false),
+            SockAddr::V6 { .. } => (AF_INET6_U32, true),
+        };
+        let fd = check_fd(linux::socket(domain, SOCK_DGRAM_NB, 0))?;
+        let sock = UdpSocketOs {
+            fd,
+            domain_v6,
+            closed: false,
+        };
+        if addr.is_v6_unspecified() {
+            if let Err(err) = set_sock_v6only(fd, false) {
+                drop(sock);
+                return Err(err);
+            }
+        }
+        match check_zero(bind_sockaddr(fd, addr)) {
+            Ok(()) => Ok(sock),
+            Err(err) => {
+                drop(sock);
+                Err(err)
+            }
+        }
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn bind_reuseport(addr: SockAddr) -> SysResult<UdpSocketOs> {
+        let (domain, domain_v6) = match addr {
+            SockAddr::V4 { .. } => (AF_INET_U32, false),
+            SockAddr::V6 { .. } => (AF_INET6_U32, true),
+        };
+        let fd = check_fd(linux::socket(domain, SOCK_DGRAM_NB, 0))?;
+        let sock = UdpSocketOs {
+            fd,
+            domain_v6,
+            closed: false,
+        };
+        if addr.is_v6_unspecified() {
+            if let Err(err) = set_sock_v6only(fd, false) {
+                drop(sock);
+                return Err(err);
+            }
+        }
+        let _ = set_sock_reuseaddr(fd, true);
+        if let Err(err) = set_sock_reuseport(fd, true) {
+            drop(sock);
+            return Err(err);
+        }
+        let _ = set_sock_rcvbuf(fd, DEFAULT_UDP_BUF_BYTES);
+        let _ = set_sock_sndbuf(fd, DEFAULT_UDP_BUF_BYTES);
+        match check_zero(bind_sockaddr(fd, addr)) {
+            Ok(()) => Ok(sock),
+            Err(err) => {
+                drop(sock);
+                Err(err)
+            }
+        }
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn set_buf_sizes(&self, rcv: u32, snd: u32) {
+        let _ = set_sock_rcvbuf(self.fd, rcv);
+        let _ = set_sock_sndbuf(self.fd, snd);
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn bind_v4(ip: [u8; 4], port: u16) -> SysResult<UdpSocketOs> {
+        UdpSocketOs::bind(SockAddr::v4(ip, port))
+    }
+
+    #[total]
+    pub const fn raw_fd(&self) -> u32 {
+        self.fd
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn set_reuseaddr(&self, enabled: bool) -> SysResult<()> {
+        set_sock_reuseaddr(self.fd, enabled)
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn local_addr(&self) -> SysResult<SockAddr> {
+        query_sockname(self.fd)
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn sendto(&self, data: &[u8], target: SockAddr) -> SysResult<usize> {
+        let eff = if self.domain_v6 {
+            match target {
+                SockAddr::V4 { ip, port } => SockAddr::to_v4_mapped_v6(ip, port),
+                SockAddr::V6 { .. } => target,
+            }
+        } else {
+            target.normalize_mapped_v4()
+        };
+        let ret = match eff {
+            SockAddr::V4 { ip, port } => {
+                let raw = SockAddr::encode_v4(ip, port);
+                linux::sendto(self.fd, data, 0, Some(&raw), 16)
+            }
+            SockAddr::V6 {
+                ip,
+                port,
+                flowinfo,
+                scope_id,
+            } => {
+                let raw = SockAddr::encode_v6(ip, port, flowinfo, scope_id);
+                linux::sendto(self.fd, data, 0, Some(&raw), 28)
+            }
+        };
+        check_count(ret)
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn recvfrom(&self, buf: &mut [u8]) -> SysResult<(usize, SockAddr)> {
+        let mut peer = [0u8; 128];
+        let mut len = [128u8, 0, 0, 0];
+        let n = check_count(linux::recvfrom(fd_of(self), buf, 0, &mut peer, &mut len))?;
+        match SockAddr::decode_sockaddr(&peer, &len) {
+            Some(addr) => Ok((n, addr.normalize_mapped_v4())),
+            None => Err(EINVAL),
+        }
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn close(&mut self) {
+        if !self.closed {
+            self.closed = true;
+            close_raw_fd(self.fd);
+        }
+    }
+}
+
+#[total]
+const fn fd_of(u: &UdpSocketOs) -> u32 {
+    u.fd
+}
+
+impl Drop for UdpSocketOs {
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+pub struct TcpStreamOs {
+    fd: u32,
+    closed: bool,
+}
+
+impl TcpStreamOs {
+    #[total]
+    pub const fn from_raw_fd(fd: u32) -> TcpStreamOs {
+        TcpStreamOs { fd, closed: false }
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn connect(addr: SockAddr) -> SysResult<TcpStreamOs> {
+        let domain = match addr {
+            SockAddr::V4 { .. } => AF_INET_U32,
+            SockAddr::V6 { .. } => AF_INET6_U32,
+        };
+        let fd = check_fd(linux::socket(domain, SOCK_STREAM_NB, 0))?;
+        let stream = TcpStreamOs { fd, closed: false };
+        let ret = match addr {
+            SockAddr::V4 { ip, port } => {
+                let raw = SockAddr::encode_v4(ip, port);
+                linux::connect(fd, Some(&raw), 16)
+            }
+            SockAddr::V6 {
+                ip,
+                port,
+                flowinfo,
+                scope_id,
+            } => {
+                let raw = SockAddr::encode_v6(ip, port, flowinfo, scope_id);
+                linux::connect(fd, Some(&raw), 28)
+            }
+        };
+        if ret == 0 {
+            Ok(stream)
+        } else {
+            let err = errno_from_ret(ret);
+            if err == EINPROGRESS {
+                Ok(stream)
+            } else {
+                drop(stream);
+                Err(err)
+            }
+        }
+    }
+
+    #[total]
+    pub const fn raw_fd(&self) -> u32 {
+        self.fd
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn local_addr(&self) -> SysResult<SockAddr> {
+        match query_sockname(self.fd) {
+            Ok(addr) => Ok(addr.normalize_mapped_v4()),
+            Err(e) => Err(e),
+        }
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn read(&self, buf: &mut [u8]) -> SysResult<usize> {
+        check_count(linux::read(self.fd, buf))
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn write(&self, data: &[u8]) -> SysResult<usize> {
+        check_count(linux::sendto(
+            self.fd,
+            data,
+            MSG_DONTWAIT | MSG_NOSIGNAL,
+            None,
+            0,
+        ))
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn set_nodelay(&self, enabled: bool) -> SysResult<()> {
+        let val = (if enabled { 1u32 } else { 0u32 }).to_le_bytes();
+        check_zero(linux::setsockopt_nodelay(
+            self.fd,
+            IPPROTO_TCP,
+            TCP_NODELAY,
+            Some(&val),
+            4,
+        ))
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn shutdown(&self, how: u32) -> SysResult<()> {
+        check_zero(linux::shutdown(self.fd, how))
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn close(&mut self) {
+        if !self.closed {
+            self.closed = true;
+            close_raw_fd(self.fd);
+        }
+    }
+}
+
+impl Drop for TcpStreamOs {
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+pub struct TcpListenerOs {
+    fd: u32,
+    closed: bool,
+}
+
+impl TcpListenerOs {
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn bind(addr: SockAddr) -> SysResult<TcpListenerOs> {
+        let domain = match addr {
+            SockAddr::V4 { .. } => AF_INET_U32,
+            SockAddr::V6 { .. } => AF_INET6_U32,
+        };
+        let fd = check_fd(linux::socket(domain, SOCK_STREAM_NB, 0))?;
+        let listener = TcpListenerOs { fd, closed: false };
+        if addr.is_v6_unspecified() {
+            if let Err(err) = set_sock_v6only(fd, false) {
+                drop(listener);
+                return Err(err);
+            }
+        }
+        let _ = set_sock_reuseaddr(fd, true);
+        let nodelay = 1u32.to_le_bytes();
+        let _ = linux::setsockopt_nodelay(fd, IPPROTO_TCP, TCP_NODELAY, Some(&nodelay), 4);
+        if let Err(err) = check_zero(bind_sockaddr(fd, addr)) {
+            drop(listener);
+            return Err(err);
+        }
+        if let Err(err) = check_zero(linux::listen(fd, TCP_LISTEN_BACKLOG)) {
+            drop(listener);
+            return Err(err);
+        }
+        Ok(listener)
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn bind_v4(ip: [u8; 4], port: u16) -> SysResult<TcpListenerOs> {
+        TcpListenerOs::bind(SockAddr::v4(ip, port))
+    }
+
+    #[total]
+    pub const fn raw_fd(&self) -> u32 {
+        self.fd
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn set_reuseaddr(&self, enabled: bool) -> SysResult<()> {
+        set_sock_reuseaddr(self.fd, enabled)
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn local_addr(&self) -> SysResult<SockAddr> {
+        query_sockname(self.fd)
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn accept(&self) -> SysResult<(TcpStreamOs, SockAddr)> {
+        let mut peer = [0u8; 128];
+        let mut len = [128u8, 0, 0, 0];
+        let fd = check_fd(linux::accept4(self.fd, &mut peer, &mut len, NONBLOCK_CLOEXEC))?;
+        let stream = TcpStreamOs::from_raw_fd(fd);
+        match SockAddr::decode_sockaddr(&peer, &len) {
+            Some(addr) => Ok((stream, addr.normalize_mapped_v4())),
+            None => {
+                drop(stream);
+                Err(EINVAL)
+            }
+        }
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn close(&mut self) {
+        if !self.closed {
+            self.closed = true;
+            close_raw_fd(self.fd);
+        }
+    }
+}
+
+impl Drop for TcpListenerOs {
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn chmod_0600(path: &str) -> bool {
+    use std::fs::{Permissions, set_permissions};
+    use std::os::unix::fs::PermissionsExt;
+    set_permissions(path, Permissions::from_mode(0o600)).is_ok()
+}
+
+pub struct UnixListenerOs {
+    fd: u32,
+    path: String,
+    closed: bool,
+}
+
+impl UnixListenerOs {
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn bind(path: &str) -> SysResult<UnixListenerOs> {
+        let pb = path.as_bytes();
+        if pb.is_empty() || pb.len() >= 108 {
+            return Err(EINVAL);
+        }
+        let mut i: usize = 0;
+        while i < pb.len() {
+            if pb[i] == 0 {
+                return Err(EINVAL);
+            }
+            i += 1;
+        }
+        let _ = std::fs::remove_file(path);
+        let fd = check_fd(linux::socket(AF_UNIX_U32, SOCK_STREAM_NB, 0))?;
+        let listener = UnixListenerOs {
+            fd,
+            path: String::from(path),
+            closed: false,
+        };
+        let mut raw = [0u8; 110];
+        raw[0] = 1;
+        raw[1] = 0;
+        let n = pb.len();
+        raw[2..2 + n].copy_from_slice(pb);
+        let sun_len = (2 + n + 1) as u32;
+        if let Err(err) = check_zero(linux::bind(fd, Some(&raw[0..sun_len as usize]), sun_len)) {
+            drop(listener);
+            return Err(err);
+        }
+        let _ = chmod_0600(path);
+        if let Err(err) = check_zero(linux::listen(fd, TCP_LISTEN_BACKLOG)) {
+            drop(listener);
+            return Err(err);
+        }
+        Ok(listener)
+    }
+
+    #[total]
+    pub const fn raw_fd(&self) -> u32 {
+        self.fd
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn accept(&self) -> SysResult<TcpStreamOs> {
+        let mut peer = [0u8; 128];
+        let mut len = [128u8, 0, 0, 0];
+        let fd = check_fd(linux::accept4(self.fd, &mut peer, &mut len, NONBLOCK_CLOEXEC))?;
+        Ok(TcpStreamOs::from_raw_fd(fd))
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn close(&mut self) {
+        if !self.closed {
+            self.closed = true;
+            close_raw_fd(self.fd);
+            if !self.path.is_empty() {
+                let _ = std::fs::remove_file(self.path.as_str());
+            }
+        }
+    }
+}
+
+impl Drop for UnixListenerOs {
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn drop(&mut self) {
+        self.close();
+    }
+}

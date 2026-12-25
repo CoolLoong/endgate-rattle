@@ -1,0 +1,31 @@
+module(name = "endgate_rattle", version = "0.0.1")
+
+bazel_dep(name = "platforms", version = "1.1.0")
+bazel_dep(name = "rules_shell", version = "0.8.0")
+bazel_dep(name = "rattle")
+archive_override(
+    module_name = "rattle",
+    integrity = "sha256-Tl1DC8PaCsKQr2XZeJmSPgjLKUHpUljRmGZsi3UkRvA=",
+    patch_cmds = [
+        "mv antt _upstream_antt && ln -sfn ../_upstream_antt/lib rattle/antt/lib && ln -sfn ../_upstream_antt/port rattle/antt/port && for f in rattle/* rattle/.[!.]*; do [ -e \"$f\" ] || [ -L \"$f\" ] || continue; b=\"${f#rattle/}\"; rm -rf \"$b\"; mv \"$f\" .; done && rmdir rattle",
+        "python3 -c 'p=\"bazel/rules.bzl\"; s=open(p).read(); a=\"tags = [\\\"manual\\\"], **_among(attributes, _ATTRIBUTES)\"; b=\"tags = [\\\"manual\\\"] + [t for t in attributes.get(\\\"tags\\\", []) if t != \\\"manual\\\"], **_among(attributes, _ATTRIBUTES)\"; c=\"\\\"tags\\\": [\\\"manual\\\"],\"; d=\"\\\"tags\\\": [\\\"manual\\\"] + [t for t in attributes.get(\\\"tags\\\", []) if t != \\\"manual\\\"],\"; assert a in s and c in s; open(p,\"w\").write(s.replace(a,b,1).replace(c,d,1))'",
+    ],
+    strip_prefix = "rattle-3237c1496bb7566637d2bacf51c67d8c984d4e56",
+    urls = ["https://github.com/anthropics/rattle/archive/3237c1496bb7566637d2bacf51c67d8c984d4e56.tar.gz"],
+)
+
+rattle_compiler = use_repo_rule("//bazel:rattle_compiler.bzl", "rattle_compiler")
+rattle_compiler(
+    name = "rattle_prebuilt",
+    archive_sha256 = "71fce15c5c67b74e81a5236d9e5d1a3018adb6ad7244cd82bafa6cd810b3d78f",
+    archive_url = "https://github.com/mikamika06/rattleup/releases/download/rattle-3237c1496/rattle-x86_64-linux.tar.zst",
+    compiler_sha256 = "f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0",
+)
+
+rattle_ds_repo = use_repo_rule("//bazel:rattle_ds.bzl", "rattle_ds_repo")
+rattle_ds_repo(
+    name = "rattle_ds",
+    archive_sha256 = "5b9ce003a9a52d768ff138fa6a79ce664b83ddff936528cefe6365ed27e66e22",
+    archive_url = "https://github.com/omnet-systems/rattle-ds/archive/dc9ac9c5f36b3b25dff3d98cdb197d2e62bfed63.tar.gz",
+    strip_prefix = "rattle-ds-dc9ac9c5f36b3b25dff3d98cdb197d2e62bfed63",
+)

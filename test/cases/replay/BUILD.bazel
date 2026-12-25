@@ -1,0 +1,16 @@
+load("//bazel:defs.bzl", "endgate_test")
+
+endgate_test(
+    name = "replay_tests",
+    data = [
+        "//test/kit:fixtures/capture_2259.pkf.gz",
+        "//test/kit:fixtures/manifest.json",
+    ],
+    tags = ["exclusive"],
+    deps = [
+        "//crates/endgate_formats",
+        "//crates/endgate_protocol",
+        "//crates/endgate_shell",
+        "//test/kit:endgate_testkit",
+    ],
+)

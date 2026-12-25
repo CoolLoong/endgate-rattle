@@ -1,0 +1,131 @@
+use endgate_protocol::{
+    ActorRuntimeID, ActorUniqueID, Bytes, ProtocolVersion, StartGameView, encode,
+    normalize_experiments_enabled,
+};
+
+pub const INCOMPAT_RESOURCE_PACKS: u8 = 1u8 << 0;
+pub const INCOMPAT_EXPERIMENTS: u8 = 1u8 << 1;
+pub const INCOMPAT_BLOCKS: u8 = 1u8 << 2;
+pub const INCOMPAT_BLOCK_BREAKING: u8 = 1u8 << 3;
+pub const INCOMPAT_REGISTRIES: u8 = 1u8 << 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegistryStatus {
+    First,
+    Same,
+    Different,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClientSettings {
+    pub chunk_radius: Option<(i32, u8)>,
+    pub cache_enabled: Option<bool>,
+}
+
+impl ClientSettings {
+    pub const fn new() -> ClientSettings {
+        ClientSettings {
+            chunk_radius: None,
+            cache_enabled: None,
+        }
+    }
+
+    pub const fn view_distance(&self) -> Option<i32> {
+        match self.chunk_radius {
+            Some((r, _)) => Some(r),
+            None => None,
+        }
+    }
+
+    pub fn replay_frames(&self, v: ProtocolVersion) -> Vec<Bytes> {
+        let mut out = Vec::with_capacity(2);
+        if let Some(enabled) = self.cache_enabled {
+            out.push(encode::encode_client_cache_status(v, enabled));
+        }
+        if let Some((radius, max_radius)) = self.chunk_radius {
+            out.push(encode::encode_request_chunk_radius(v, radius, max_radius));
+        }
+        out
+    }
+}
+
+fn str_slice_eq(a: &[String], b: &[String]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    'sse_l: while i < a.len() {
+        if a[i].as_str() != b[i].as_str() {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct JoinedInfo {
+    pub runtime_id: ActorRuntimeID,
+    pub unique_id: ActorUniqueID,
+    pub block_registry_checksum: u64,
+    pub block_network_ids_are_hashes: bool,
+    pub server_auth_block_breaking: bool,
+    pub experiments: Vec<String>,
+}
+
+impl JoinedInfo {
+    pub fn from_start_game(sg: &StartGameView) -> JoinedInfo {
+        JoinedInfo {
+            runtime_id: sg.runtime_id,
+            unique_id: sg.entity_id,
+            block_registry_checksum: sg.block_registry_checksum,
+            block_network_ids_are_hashes: sg.block_network_ids_are_hashes,
+            server_auth_block_breaking: sg.server_auth_block_breaking,
+            experiments: normalize_experiments_enabled(sg.experiments.as_slice()),
+        }
+    }
+
+    pub fn find_incompatibility(&self, sg: &StartGameView) -> Option<(u8, &'static str)> {
+        let mut reasons: u8 = 0;
+        let mut msg: &'static str = "";
+        if sg.block_registry_checksum != self.block_registry_checksum
+            || sg.block_network_ids_are_hashes != self.block_network_ids_are_hashes
+        {
+            reasons = reasons | INCOMPAT_BLOCKS;
+            msg = "it has other blocks than the server you joined";
+        }
+        if sg.server_auth_block_breaking != self.server_auth_block_breaking {
+            reasons = reasons | INCOMPAT_BLOCK_BREAKING;
+            if msg.is_empty() {
+                msg = "it breaks blocks differently from the server you joined";
+            }
+        }
+        let incoming = normalize_experiments_enabled(sg.experiments.as_slice());
+        if !str_slice_eq(self.experiments.as_slice(), incoming.as_slice()) {
+            reasons = reasons | INCOMPAT_EXPERIMENTS;
+            if msg.is_empty() {
+                msg = "it runs other experiments than the server you joined";
+            }
+        }
+        if reasons == 0 {
+            None
+        } else {
+            Some((reasons, msg))
+        }
+    }
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct Route {
+    pub candidates: Vec<String>,
+    pub next_index: usize,
+}
+
+impl Route {
+    pub fn new(candidates: Vec<String>) -> Route {
+        Route {
+            candidates,
+            next_index: 0,
+        }
+    }
+}

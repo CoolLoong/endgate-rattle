@@ -1,0 +1,40 @@
+from Prim.Native.Nat use ℕ
+from Rattle.endgate_auth.specs.Jwt use bytes_eq
+from Rattle.endgate_auth.types use binding-OfferCheck as OfferCheck
+from Rattle.endgate_crypto.specs.Ecdsa use list_eq_nat_true, p384_key_eqb, p384_key_eqb_true
+from Rattle.endgate_crypto.types use ecdsa-P384VerifyingKey as P384VerifyingKey
+from std.Bool use Bool, true, ◌&&◌
+from std.List use List
+from std.Option use Option, none, some
+from std.Path use sym, ◌≡◌
+
+abbrev pub opt_bytes_eq : Option (List ℕ) → List ℕ → Bool
+opt_bytes_eq none _ = true
+opt_bytes_eq (some expected) actual = bytes_eq expected actual
+
+abbrev pub binding_ok : OfferCheck → P384VerifyingKey → List ℕ → List ℕ → Bool
+binding_ok offer key xuid cpk =
+    p384_key_eqb key offer.key
+    && opt_bytes_eq offer.expected_xuid xuid
+    && opt_bytes_eq offer.expected_cpk cpk
+
+pub binding_ok_implies_key :
+    (offer : OfferCheck) (key : P384VerifyingKey) (xuid cpk : List ℕ)
+    → binding_ok offer key xuid cpk ≡ true
+    → (key.x ≡ offer.key.x)
+      × (key.y ≡ offer.key.y)
+      × ((x : List ℕ) → offer.expected_xuid ≡ some x → xuid ≡ x)
+      × ((c : List ℕ) → offer.expected_cpk ≡ some c → cpk ≡ c)
+binding_ok_implies_key offer key xuid cpk h =
+    let hk = p384_key_eqb_true key offer.key (grind only h) in
+    let hx0 : opt_bytes_eq offer.expected_xuid xuid ≡ true = grind only h in
+    let hx : (x : List ℕ) → offer.expected_xuid ≡ some x → xuid ≡ x =
+      λ x ex.
+        let b : bytes_eq x xuid ≡ true = rw ex at hx0 in
+        sym (list_eq_nat_true x xuid b) in
+    let hc0 : opt_bytes_eq offer.expected_cpk cpk ≡ true = grind only h in
+    let hc : (c : List ℕ) → offer.expected_cpk ≡ some c → cpk ≡ c =
+      λ c ec.
+        let b : bytes_eq c cpk ≡ true = rw ec at hc0 in
+        sym (list_eq_nat_true c cpk b) in
+    (hk.0, hk.1, hx, hc)

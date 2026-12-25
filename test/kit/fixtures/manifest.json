@@ -1,0 +1,959 @@
+{
+  "format": "PKF1+gzip",
+  "protocol": 2259,
+  "minecraft_version": "1.26.71",
+  "source": "pkcapture (Endstone 0.11.18 + BDS 1.26.71 real capture)",
+  "fixture_file": "capture_2259.pkf.gz",
+  "fixture_sha256": "b3bd089e73d882afe6e85120b781ce1232f14ddc8e104dff09f86dcd11a62fd0",
+  "fixture_bytes_gz": 341440,
+  "fixture_bytes_raw": 2283659,
+  "frame_count": 301,
+  "unique_packet_ids": 181,
+  "c2s_unique": 61,
+  "s2c_unique": 134,
+  "sessions": [
+    {
+      "index": 0,
+      "player_name": "BotAlpha",
+      "player_runtime_id": 1,
+      "player_unique_id": -8589934591
+    },
+    {
+      "index": 1,
+      "player_name": "BotBeta",
+      "player_runtime_id": 6,
+      "player_unique_id": -8589934586
+    },
+    {
+      "index": 2,
+      "player_name": "BotGamma",
+      "player_runtime_id": 51,
+      "player_unique_id": -8589934536
+    }
+  ],
+  "c2s_packet_ids": [
+    1,
+    4,
+    8,
+    9,
+    18,
+    30,
+    31,
+    33,
+    34,
+    35,
+    36,
+    44,
+    45,
+    47,
+    56,
+    62,
+    64,
+    68,
+    69,
+    75,
+    77,
+    78,
+    84,
+    90,
+    93,
+    97,
+    98,
+    101,
+    102,
+    105,
+    113,
+    115,
+    125,
+    129,
+    132,
+    135,
+    138,
+    139,
+    140,
+    144,
+    147,
+    152,
+    154,
+    175,
+    182,
+    184,
+    185,
+    193,
+    306,
+    307,
+    312,
+    315,
+    321,
+    322,
+    323,
+    340,
+    351,
+    354,
+    358,
+    364,
+    367
+  ],
+  "s2c_packet_ids": [
+    2,
+    3,
+    5,
+    6,
+    7,
+    9,
+    11,
+    12,
+    13,
+    14,
+    15,
+    17,
+    19,
+    21,
+    22,
+    25,
+    26,
+    27,
+    28,
+    29,
+    30,
+    31,
+    32,
+    36,
+    39,
+    40,
+    41,
+    42,
+    43,
+    44,
+    45,
+    46,
+    47,
+    48,
+    49,
+    50,
+    51,
+    52,
+    54,
+    56,
+    58,
+    59,
+    60,
+    61,
+    63,
+    65,
+    67,
+    70,
+    72,
+    74,
+    75,
+    76,
+    80,
+    81,
+    82,
+    83,
+    85,
+    86,
+    87,
+    88,
+    93,
+    96,
+    100,
+    103,
+    105,
+    106,
+    107,
+    108,
+    110,
+    111,
+    112,
+    114,
+    118,
+    119,
+    121,
+    122,
+    123,
+    124,
+    130,
+    133,
+    136,
+    138,
+    142,
+    143,
+    145,
+    146,
+    148,
+    149,
+    151,
+    152,
+    153,
+    158,
+    159,
+    160,
+    161,
+    162,
+    165,
+    169,
+    172,
+    174,
+    176,
+    179,
+    180,
+    186,
+    187,
+    188,
+    189,
+    191,
+    196,
+    198,
+    199,
+    300,
+    302,
+    303,
+    308,
+    310,
+    313,
+    314,
+    316,
+    317,
+    318,
+    320,
+    325,
+    326,
+    327,
+    337,
+    338,
+    339,
+    341,
+    344,
+    355,
+    357,
+    366,
+    367
+  ],
+  "schema_kinds": {
+    "1": {
+      "name": "LoginPacket",
+      "kind": "control"
+    },
+    "2": {
+      "name": "PlayStatusPacket",
+      "kind": "control"
+    },
+    "3": {
+      "name": "ServerToClientHandshakePacket",
+      "kind": "control"
+    },
+    "4": {
+      "name": "ClientToServerHandshakePacket",
+      "kind": "control"
+    },
+    "5": {
+      "name": "DisconnectPacket",
+      "kind": "control"
+    },
+    "6": {
+      "name": "ResourcePacksInfoPacket",
+      "kind": "control"
+    },
+    "7": {
+      "name": "ResourcePackStackPacket",
+      "kind": "control"
+    },
+    "8": {
+      "name": "ResourcePackClientResponsePacket",
+      "kind": "pass"
+    },
+    "9": {
+      "name": "TextPacket",
+      "kind": "pass"
+    },
+    "11": {
+      "name": "StartGamePacket",
+      "kind": "control+id"
+    },
+    "12": {
+      "name": "AddPlayerPacket",
+      "kind": "control+id"
+    },
+    "13": {
+      "name": "AddActorPacket",
+      "kind": "control+id"
+    },
+    "14": {
+      "name": "RemoveActorPacket",
+      "kind": "control+id"
+    },
+    "15": {
+      "name": "AddItemActorPacket",
+      "kind": "control+id"
+    },
+    "17": {
+      "name": "TakeItemActorPacket",
+      "kind": "id"
+    },
+    "18": {
+      "name": "MoveActorAbsolutePacket",
+      "kind": "id"
+    },
+    "19": {
+      "name": "MovePlayerPacket",
+      "kind": "id"
+    },
+    "21": {
+      "name": "UpdateBlockPacket",
+      "kind": "pass"
+    },
+    "22": {
+      "name": "AddPaintingPacket",
+      "kind": "control+id"
+    },
+    "25": {
+      "name": "LevelEventPacket",
+      "kind": "pass"
+    },
+    "26": {
+      "name": "BlockEventPacket",
+      "kind": "pass"
+    },
+    "27": {
+      "name": "ActorEventPacket",
+      "kind": "id"
+    },
+    "28": {
+      "name": "MobEffectPacket",
+      "kind": "control+id"
+    },
+    "29": {
+      "name": "UpdateAttributesPacket",
+      "kind": "id"
+    },
+    "30": {
+      "name": "InventoryTransactionPacket",
+      "kind": "id"
+    },
+    "31": {
+      "name": "MobEquipmentPacket",
+      "kind": "id"
+    },
+    "32": {
+      "name": "MobArmorEquipmentPacket",
+      "kind": "id"
+    },
+    "33": {
+      "name": "InteractPacket",
+      "kind": "id"
+    },
+    "34": {
+      "name": "BlockPickRequestPacket",
+      "kind": "pass"
+    },
+    "35": {
+      "name": "ActorPickRequestPacket",
+      "kind": "id"
+    },
+    "36": {
+      "name": "PlayerActionPacket",
+      "kind": "control+id"
+    },
+    "39": {
+      "name": "SetActorDataPacket",
+      "kind": "id"
+    },
+    "40": {
+      "name": "SetActorMotionPacket",
+      "kind": "id"
+    },
+    "41": {
+      "name": "SetActorLinkPacket",
+      "kind": "control+id"
+    },
+    "42": {
+      "name": "SetHealthPacket",
+      "kind": "pass"
+    },
+    "43": {
+      "name": "SetSpawnPositionPacket",
+      "kind": "control"
+    },
+    "44": {
+      "name": "AnimatePacket",
+      "kind": "id"
+    },
+    "45": {
+      "name": "RespawnPacket",
+      "kind": "control+id"
+    },
+    "46": {
+      "name": "ContainerOpenPacket",
+      "kind": "control+id"
+    },
+    "47": {
+      "name": "ContainerClosePacket",
+      "kind": "control"
+    },
+    "48": {
+      "name": "PlayerHotbarPacket",
+      "kind": "pass"
+    },
+    "49": {
+      "name": "InventoryContentPacket",
+      "kind": "pass"
+    },
+    "50": {
+      "name": "InventorySlotPacket",
+      "kind": "pass"
+    },
+    "51": {
+      "name": "ContainerSetDataPacket",
+      "kind": "pass"
+    },
+    "52": {
+      "name": "CraftingDataPacket",
+      "kind": "pass"
+    },
+    "54": {
+      "name": "GuiDataPickItemPacket",
+      "kind": "pass"
+    },
+    "56": {
+      "name": "BlockActorDataPacket",
+      "kind": "pass"
+    },
+    "58": {
+      "name": "LevelChunkPacket",
+      "kind": "control"
+    },
+    "59": {
+      "name": "SetCommandsEnabledPacket",
+      "kind": "pass"
+    },
+    "60": {
+      "name": "SetDifficultyPacket",
+      "kind": "pass"
+    },
+    "61": {
+      "name": "ChangeDimensionPacket",
+      "kind": "control"
+    },
+    "62": {
+      "name": "SetPlayerGameTypePacket",
+      "kind": "pass"
+    },
+    "63": {
+      "name": "PlayerListPacket",
+      "kind": "control+id"
+    },
+    "64": {
+      "name": "SimpleEventPacket",
+      "kind": "pass"
+    },
+    "65": {
+      "name": "LegacyTelemetryEventPacket",
+      "kind": "id"
+    },
+    "67": {
+      "name": "ClientboundMapItemDataPacket",
+      "kind": "id"
+    },
+    "68": {
+      "name": "MapInfoRequestPacket",
+      "kind": "id"
+    },
+    "69": {
+      "name": "RequestChunkRadiusPacket",
+      "kind": "control"
+    },
+    "70": {
+      "name": "ChunkRadiusUpdatedPacket",
+      "kind": "control"
+    },
+    "72": {
+      "name": "GameRulesChangedPacket",
+      "kind": "pass"
+    },
+    "74": {
+      "name": "BossEventPacket",
+      "kind": "control+id"
+    },
+    "75": {
+      "name": "ShowCreditsPacket",
+      "kind": "id"
+    },
+    "76": {
+      "name": "AvailableCommandsPacket",
+      "kind": "control"
+    },
+    "77": {
+      "name": "CommandRequestPacket",
+      "kind": "control+id"
+    },
+    "78": {
+      "name": "CommandBlockUpdatePacket",
+      "kind": "id"
+    },
+    "80": {
+      "name": "UpdateTradePacket",
+      "kind": "id"
+    },
+    "81": {
+      "name": "UpdateEquipPacket",
+      "kind": "id"
+    },
+    "82": {
+      "name": "ResourcePackDataInfoPacket",
+      "kind": "pass"
+    },
+    "83": {
+      "name": "ResourcePackChunkDataPacket",
+      "kind": "pass"
+    },
+    "84": {
+      "name": "ResourcePackChunkRequestPacket",
+      "kind": "pass"
+    },
+    "85": {
+      "name": "TransferPacket",
+      "kind": "control"
+    },
+    "86": {
+      "name": "PlaySoundPacket",
+      "kind": "id"
+    },
+    "87": {
+      "name": "StopSoundPacket",
+      "kind": "pass"
+    },
+    "88": {
+      "name": "SetTitlePacket",
+      "kind": "pass"
+    },
+    "90": {
+      "name": "StructureBlockUpdatePacket",
+      "kind": "id"
+    },
+    "93": {
+      "name": "PlayerSkinPacket",
+      "kind": "pass"
+    },
+    "96": {
+      "name": "SetLastHurtByPacket",
+      "kind": "pass"
+    },
+    "97": {
+      "name": "BookEditPacket",
+      "kind": "pass"
+    },
+    "98": {
+      "name": "NpcRequestPacket",
+      "kind": "id"
+    },
+    "100": {
+      "name": "ModalFormRequestPacket",
+      "kind": "pass"
+    },
+    "101": {
+      "name": "ModalFormResponsePacket",
+      "kind": "pass"
+    },
+    "102": {
+      "name": "ServerSettingsRequestPacket",
+      "kind": "pass"
+    },
+    "103": {
+      "name": "ServerSettingsResponsePacket",
+      "kind": "pass"
+    },
+    "105": {
+      "name": "SetDefaultGameTypePacket",
+      "kind": "pass"
+    },
+    "106": {
+      "name": "RemoveObjectivePacket",
+      "kind": "control"
+    },
+    "107": {
+      "name": "SetDisplayObjectivePacket",
+      "kind": "control"
+    },
+    "108": {
+      "name": "SetScorePacket",
+      "kind": "control+id"
+    },
+    "110": {
+      "name": "UpdateBlockSyncedPacket",
+      "kind": "id"
+    },
+    "111": {
+      "name": "MoveActorDeltaPacket",
+      "kind": "id"
+    },
+    "112": {
+      "name": "SetScoreboardIdentityPacket",
+      "kind": "id"
+    },
+    "113": {
+      "name": "SetLocalPlayerAsInitializedPacket",
+      "kind": "id"
+    },
+    "114": {
+      "name": "UpdateSoftEnumPacket",
+      "kind": "pass"
+    },
+    "115": {
+      "name": "NetworkStackLatencyPacket",
+      "kind": "pass"
+    },
+    "118": {
+      "name": "SpawnParticleEffectPacket",
+      "kind": "id"
+    },
+    "119": {
+      "name": "AvailableActorIdentifiersPacket",
+      "kind": "control"
+    },
+    "121": {
+      "name": "NetworkChunkPublisherUpdatePacket",
+      "kind": "control"
+    },
+    "122": {
+      "name": "BiomeDefinitionListPacket",
+      "kind": "control"
+    },
+    "123": {
+      "name": "LevelSoundEventPacket",
+      "kind": "id"
+    },
+    "124": {
+      "name": "LevelEventGenericPacket",
+      "kind": "pass"
+    },
+    "125": {
+      "name": "LecternUpdatePacket",
+      "kind": "pass"
+    },
+    "129": {
+      "name": "ClientCacheStatusPacket",
+      "kind": "control"
+    },
+    "130": {
+      "name": "OnScreenTextureAnimationPacket",
+      "kind": "pass"
+    },
+    "132": {
+      "name": "StructureTemplateDataRequestPacket",
+      "kind": "id"
+    },
+    "133": {
+      "name": "StructureTemplateDataResponsePacket",
+      "kind": "pass"
+    },
+    "135": {
+      "name": "ClientCacheBlobStatusPacket",
+      "kind": "pass"
+    },
+    "136": {
+      "name": "ClientCacheMissResponsePacket",
+      "kind": "pass"
+    },
+    "138": {
+      "name": "EmotePacket",
+      "kind": "id"
+    },
+    "139": {
+      "name": "MultiplayerSettingsPacket",
+      "kind": "pass"
+    },
+    "140": {
+      "name": "SettingsCommandPacket",
+      "kind": "pass"
+    },
+    "142": {
+      "name": "CompletedUsingItemPacket",
+      "kind": "pass"
+    },
+    "143": {
+      "name": "NetworkSettingsPacket",
+      "kind": "control"
+    },
+    "144": {
+      "name": "PlayerAuthInputPacket",
+      "kind": "control+id"
+    },
+    "145": {
+      "name": "CreativeContentPacket",
+      "kind": "pass"
+    },
+    "146": {
+      "name": "PlayerEnchantOptionsPacket",
+      "kind": "pass"
+    },
+    "147": {
+      "name": "ItemStackRequestPacket",
+      "kind": "pass"
+    },
+    "148": {
+      "name": "ItemStackResponsePacket",
+      "kind": "pass"
+    },
+    "149": {
+      "name": "PlayerArmorDamagePacket",
+      "kind": "pass"
+    },
+    "151": {
+      "name": "UpdatePlayerGameTypePacket",
+      "kind": "id"
+    },
+    "152": {
+      "name": "EmoteListPacket",
+      "kind": "id"
+    },
+    "153": {
+      "name": "PositionTrackingDBServerBroadcastPacket",
+      "kind": "pass"
+    },
+    "154": {
+      "name": "PositionTrackingDBClientRequestPacket",
+      "kind": "pass"
+    },
+    "158": {
+      "name": "AnimateEntityPacket",
+      "kind": "id"
+    },
+    "159": {
+      "name": "CameraShakePacket",
+      "kind": "pass"
+    },
+    "160": {
+      "name": "PlayerFogPacket",
+      "kind": "pass"
+    },
+    "161": {
+      "name": "CorrectPlayerMovePredictionPacket",
+      "kind": "pass"
+    },
+    "162": {
+      "name": "ItemRegistryPacket",
+      "kind": "control"
+    },
+    "165": {
+      "name": "SyncActorPropertyPacket",
+      "kind": "pass"
+    },
+    "169": {
+      "name": "NpcDialoguePacket",
+      "kind": "id"
+    },
+    "172": {
+      "name": "UpdateSubChunkBlocksPacket",
+      "kind": "id"
+    },
+    "174": {
+      "name": "SubChunkPacket",
+      "kind": "pass"
+    },
+    "175": {
+      "name": "SubChunkRequestPacket",
+      "kind": "pass"
+    },
+    "176": {
+      "name": "PlayerStartItemCooldownPacket",
+      "kind": "pass"
+    },
+    "179": {
+      "name": "TickingAreasLoadStatusPacket",
+      "kind": "pass"
+    },
+    "180": {
+      "name": "DimensionDataPacket",
+      "kind": "control"
+    },
+    "182": {
+      "name": "ChangeMobPropertyPacket",
+      "kind": "id"
+    },
+    "184": {
+      "name": "RequestAbilityPacket",
+      "kind": "pass"
+    },
+    "185": {
+      "name": "RequestPermissionsPacket",
+      "kind": "id"
+    },
+    "186": {
+      "name": "ToastRequestPacket",
+      "kind": "pass"
+    },
+    "187": {
+      "name": "UpdateAbilitiesPacket",
+      "kind": "id"
+    },
+    "188": {
+      "name": "UpdateAdventureSettingsPacket",
+      "kind": "pass"
+    },
+    "189": {
+      "name": "DeathInfoPacket",
+      "kind": "pass"
+    },
+    "191": {
+      "name": "FeatureRegistryPacket",
+      "kind": "pass"
+    },
+    "193": {
+      "name": "RequestNetworkSettingsPacket",
+      "kind": "pass"
+    },
+    "196": {
+      "name": "UpdateClientInputLocksPacket",
+      "kind": "control"
+    },
+    "198": {
+      "name": "CameraPresetsPacket",
+      "kind": "pass"
+    },
+    "199": {
+      "name": "UnlockedRecipesPacket",
+      "kind": "pass"
+    },
+    "300": {
+      "name": "CameraInstructionPacket",
+      "kind": "id"
+    },
+    "302": {
+      "name": "TrimDataPacket",
+      "kind": "pass"
+    },
+    "303": {
+      "name": "OpenSignPacket",
+      "kind": "pass"
+    },
+    "306": {
+      "name": "PlayerToggleCrafterSlotRequestPacket",
+      "kind": "pass"
+    },
+    "307": {
+      "name": "SetPlayerInventoryOptionsPacket",
+      "kind": "pass"
+    },
+    "308": {
+      "name": "SetHudPacket",
+      "kind": "pass"
+    },
+    "310": {
+      "name": "ClientboundCloseFormPacket",
+      "kind": "pass"
+    },
+    "312": {
+      "name": "ServerboundLoadingScreenPacket",
+      "kind": "pass"
+    },
+    "313": {
+      "name": "JigsawStructureDataPacket",
+      "kind": "pass"
+    },
+    "314": {
+      "name": "CurrentStructureFeaturePacket",
+      "kind": "pass"
+    },
+    "315": {
+      "name": "ServerboundDiagnosticsPacket",
+      "kind": "pass"
+    },
+    "316": {
+      "name": "CameraAimAssistPacket",
+      "kind": "pass"
+    },
+    "317": {
+      "name": "ContainerRegistryCleanupPacket",
+      "kind": "pass"
+    },
+    "318": {
+      "name": "MovementEffectPacket",
+      "kind": "id"
+    },
+    "320": {
+      "name": "CameraAimAssistPresetsPacket",
+      "kind": "pass"
+    },
+    "321": {
+      "name": "ClientCameraAimAssistPacket",
+      "kind": "pass"
+    },
+    "322": {
+      "name": "ClientMovementPredictionSyncPacket",
+      "kind": "id"
+    },
+    "323": {
+      "name": "UpdateClientOptionsPacket",
+      "kind": "pass"
+    },
+    "325": {
+      "name": "PlayerUpdateEntityOverridesPacket",
+      "kind": "id"
+    },
+    "326": {
+      "name": "PlayerLocationPacket",
+      "kind": "id"
+    },
+    "327": {
+      "name": "ClientboundControlSchemeSetPacket",
+      "kind": "pass"
+    },
+    "337": {
+      "name": "VoxelShapesPacket",
+      "kind": "pass"
+    },
+    "338": {
+      "name": "CameraSplinePacket",
+      "kind": "pass"
+    },
+    "339": {
+      "name": "CameraAimAssistActorPriorityPacket",
+      "kind": "pass"
+    },
+    "340": {
+      "name": "ResourcePacksReadyForValidationPacket",
+      "kind": "pass"
+    },
+    "341": {
+      "name": "LocatorBarPacket",
+      "kind": "id"
+    },
+    "344": {
+      "name": "SyncWorldClocksPacket",
+      "kind": "pass"
+    },
+    "351": {
+      "name": "SetPlayerFurnaceOptionsPacket",
+      "kind": "pass"
+    },
+    "354": {
+      "name": "ServerboundStonecutterSetRecipePacket",
+      "kind": "pass"
+    },
+    "355": {
+      "name": "ClientboundStonecutterSetRecipePacket",
+      "kind": "id"
+    },
+    "357": {
+      "name": "SetPassengerOfBlockPacket",
+      "kind": "id"
+    },
+    "358": {
+      "name": "ServerboundCursorItemDragPacket",
+      "kind": "pass"
+    },
+    "364": {
+      "name": "PlayerToggleArmorVisibilityRequestPacket",
+      "kind": "pass"
+    },
+    "366": {
+      "name": "VirtualContainerOpenPacket",
+      "kind": "pass"
+    },
+    "367": {
+      "name": "VirtualContainerClosePacket",
+      "kind": "pass"
+    }
+  }
+}

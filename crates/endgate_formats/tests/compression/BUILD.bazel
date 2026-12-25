@@ -1,0 +1,8 @@
+load("//bazel:defs.bzl", "endgate_test")
+
+endgate_test(
+    name = "compression_tests",
+    deps = [
+        "//crates/endgate_formats",
+    ],
+)

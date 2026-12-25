@@ -1,0 +1,265 @@
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleIntegers.Integer use leb_ℤ, ltb_ℤ, negsuc, pos, positive_part, ℤ
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, length, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+
+pub record ProxyVersionModel : Type 0 where
+  pub name : List ℕ
+  pub vendor : List ℕ
+  pub version : List ℕ
+
+pub data TristateModel : Type 0 where
+  TrueState : TristateModel
+  FalseState : TristateModel
+  UndefinedState : TristateModel
+
+abbrev pub limits-permission-Tristate-fields : TristateModel → Unit {0} ⊎ (Unit {0} ⊎ (Unit {0} ⊎ ⊥))
+limits-permission-Tristate-fields TrueState = inl tt
+limits-permission-Tristate-fields FalseState = inr (inl tt)
+limits-permission-Tristate-fields UndefinedState = inr (inr (inl tt))
+
+abbrev pub tristate_as_bool : TristateModel → Bool
+tristate_as_bool TrueState = true
+tristate_as_bool FalseState = false
+tristate_as_bool UndefinedState = false
+
+abbrev pub tristate_from_bool : Bool → TristateModel
+tristate_from_bool true = TrueState
+tristate_from_bool false = FalseState
+
+abbrev pub tristate_from_option : Option Bool → TristateModel
+tristate_from_option (some true) = TrueState
+tristate_from_option (some false) = FalseState
+tristate_from_option none = UndefinedState
+
+abbrev pub tristate_to_option : TristateModel → Option Bool
+tristate_to_option TrueState = some true
+tristate_to_option FalseState = some false
+tristate_to_option UndefinedState = none
+
+abbrev pub COALESCE_MS_NAT : ℕ
+COALESCE_MS_NAT = 50
+
+abbrev pub U64_MAX_NAT : ℕ
+U64_MAX_NAT = 18446744073709551615
+
+pub record CounterModel : Type 0 where
+  pub interval_ms : ℕ
+  pub entries : List (ℕ × ℕ)
+  pub sum : ℕ
+
+abbrev pub sum_counts : List (ℕ × ℕ) → ℕ
+sum_counts [] = 0
+sum_counts (x ∷ xs) = x.1 + sum_counts xs
+
+abbrev pub is_expired : ℕ → ℕ → (ℕ × ℕ) → Bool
+is_expired interval_ms now_ms entry =
+  leb entry.0 now_ms && leb interval_ms (now_ms - entry.0)
+
+abbrev pub evict_expired : ℕ → ℕ → List (ℕ × ℕ) → List (ℕ × ℕ)
+evict_expired _ _ [] = []
+evict_expired interval_ms now_ms (x ∷ xs) =
+  cond (is_expired interval_ms now_ms x) (evict_expired interval_ms now_ms xs) (x ∷ xs)
+
+abbrev pub can_coalesce : ℕ → (ℕ × ℕ) → Bool
+can_coalesce now_ms last =
+  leb last.0 now_ms && ltb (now_ms - last.0) COALESCE_MS_NAT
+
+abbrev pub coalesce_or_push : ℕ → ℕ → List (ℕ × ℕ) → List (ℕ × ℕ)
+coalesce_or_push now_ms added entries =
+  elim (get_elem? entries (length entries - 1)) [
+    | none ↦ [ (now_ms, added) ]
+    | some last ↦
+        cond (can_coalesce now_ms last)
+          (take (length entries - 1) entries ++ [ (last.0, last.1 + added) ])
+          (entries ++ [ (now_ms, added) ])
+  ]
+
+abbrev pub capped_add_delta : ℕ → ℕ → ℕ
+capped_add_delta current count =
+  cond (leb count (U64_MAX_NAT - current)) count (U64_MAX_NAT - current)
+
+abbrev pub empty_counter : ℕ → CounterModel
+empty_counter interval_ms = record {
+  interval_ms = interval_ms;
+  entries = [];
+  sum = 0;
+}
+
+abbrev pub counter_step : CounterModel → ℕ → ℕ → CounterModel
+counter_step c count now_ms =
+  let evicted = evict_expired c.interval_ms now_ms c.entries in
+  let evicted_sum = sum_counts evicted in
+  let added = capped_add_delta evicted_sum count in
+  record {
+    interval_ms = c.interval_ms;
+    entries = coalesce_or_push now_ms added evicted;
+    sum = evicted_sum + added;
+  }
+
+abbrev pub counter_exceeds : CounterModel → ℕ → Bool
+counter_exceeds c max_per_sec =
+  ltb (max_per_sec * c.interval_ms) (c.sum * 1000)
+
+pub record LimiterModel : Type 0 where
+  pub packets_counter : Option CounterModel
+  pub bytes_counter : Option CounterModel
+  pub packets_limit : ℕ
+  pub bytes_limit : ℕ
+
+abbrev pub limiter_new : ℤ → ℤ → ℤ → LimiterModel
+limiter_new pps bps window_secs =
+  let win_ms = positive_part window_secs * 1000 in
+  let p_lim = positive_part pps in
+  let b_lim = positive_part bps in
+  record {
+    packets_counter = cond (ltb 0 win_ms && ltb 0 p_lim) (some (empty_counter win_ms)) none;
+    bytes_counter = cond (ltb 0 win_ms && ltb 0 b_lim) (some (empty_counter win_ms)) none;
+    packets_limit = p_lim;
+    bytes_limit = b_lim;
+  }
+
+abbrev pub limiter_account : LimiterModel → ℕ → ℕ → ℕ → (LimiterModel × Bool)
+limiter_account lim packets bytes now_ms =
+  let after_packets : Option CounterModel × Bool =
+    elim lim.packets_counter [
+      | none ↦ (none, true)
+      | some pc ↦
+          let pc1 = counter_step pc packets now_ms in
+          (some pc1, not (counter_exceeds pc1 lim.packets_limit))
+    ] in
+  cond after_packets.1
+    (elim lim.bytes_counter [
+      | none ↦
+          (record {
+            packets_counter = after_packets.0;
+            bytes_counter = none;
+            packets_limit = lim.packets_limit;
+            bytes_limit = lim.bytes_limit;
+          }, true)
+      | some bc ↦
+          let bc1 = counter_step bc bytes now_ms in
+          (record {
+            packets_counter = after_packets.0;
+            bytes_counter = some bc1;
+            packets_limit = lim.packets_limit;
+            bytes_limit = lim.bytes_limit;
+          }, not (counter_exceeds bc1 lim.bytes_limit))
+    ])
+    (record {
+      packets_counter = after_packets.0;
+      bytes_counter = lim.bytes_counter;
+      packets_limit = lim.packets_limit;
+      bytes_limit = lim.bytes_limit;
+    }, false)
+
+pub record PacketLimitsModel : Type 0 where
+  pub wire : Option LimiterModel
+  pub decompressed : Option LimiterModel
+
+abbrev pub packet_limits_disabled : ℤ → ℤ → ℤ → ℤ → Bool
+packet_limits_disabled interval pps bytes bytes_after_decomp =
+  leb_ℤ interval (pos 0)
+  || (leb_ℤ pps (pos 0) && leb_ℤ bytes (pos 0) && leb_ℤ bytes_after_decomp (pos 0))
+
+abbrev pub packet_limits_from_config : ℤ → ℤ → ℤ → ℤ → Option PacketLimitsModel
+packet_limits_from_config interval pps bytes bytes_after_decomp =
+  cond (packet_limits_disabled interval pps bytes bytes_after_decomp)
+    none
+    (some (record {
+      wire =
+        cond (ltb_ℤ (pos 0) pps || ltb_ℤ (pos 0) bytes)
+          (some (limiter_new pps bytes interval))
+          none;
+      decompressed =
+        cond (ltb_ℤ (pos 0) bytes_after_decomp)
+          (some (limiter_new (negsuc 0) bytes_after_decomp interval))
+          none;
+    }))
+
+abbrev pub packet_limits_account : PacketLimitsModel → ℕ → ℕ → ℕ → ℕ → (PacketLimitsModel × Bool)
+packet_limits_account lim wire_batch_len frame_count decompressed_total_len now_ms =
+  let after_wire : Option LimiterModel × Bool =
+    elim lim.wire [
+      | none ↦ (none, true)
+      | some w ↦
+          let res = limiter_account w frame_count wire_batch_len now_ms in
+          (some res.0, res.1)
+    ] in
+  cond after_wire.1
+    (elim lim.decompressed [
+      | none ↦
+          (record {
+            wire = after_wire.0;
+            decompressed = none;
+          }, true)
+      | some d ↦
+          let res = limiter_account d 0 decompressed_total_len now_ms in
+          (record {
+            wire = after_wire.0;
+            decompressed = some res.0;
+          }, res.1)
+    ])
+    (record {
+      wire = after_wire.0;
+      decompressed = lim.decompressed;
+    }, false)
+
+abbrev pub PRUNE_AT_NAT : ℕ
+PRUNE_AT_NAT = 1024
+
+pub record RatelimiterModel (K : Type 0) : Type 0 where
+  pub window_ms : ℕ
+  pub entries : List (K × ℕ)
+
+abbrev pub nonneg_ms : ℤ → ℕ
+nonneg_ms ms = positive_part ms
+
+abbrev pub entry_active : {K : Type 0} → ℕ → ℕ → (K × ℕ) → Bool
+entry_active window_ms now_ms entry =
+  ltb now_ms (entry.1 + window_ms)
+
+abbrev pub filter_active : {K : Type 0} → ℕ → ℕ → List (K × ℕ) → List (K × ℕ)
+filter_active _ _ [] = []
+filter_active window_ms now_ms (x ∷ xs) =
+  cond (entry_active window_ms now_ms x)
+    (x ∷ filter_active window_ms now_ms xs)
+    (filter_active window_ms now_ms xs)
+
+abbrev pub maybe_prune : {K : Type 0} → ℕ → ℕ → List (K × ℕ) → List (K × ℕ)
+maybe_prune window_ms now_ms entries =
+  cond (leb PRUNE_AT_NAT (length entries))
+    (filter_active window_ms now_ms entries)
+    entries
+
+abbrev pub has_active_entry : {K : Type 0} → (K → K → Bool) → K → ℕ → ℕ → List (K × ℕ) → Bool
+has_active_entry _ _ _ _ [] = false
+has_active_entry eq key window_ms now_ms (x ∷ xs) =
+  cond (eq x.0 key && entry_active window_ms now_ms x)
+    true
+    (has_active_entry eq key window_ms now_ms xs)
+
+abbrev pub remove_key : {K : Type 0} → (K → K → Bool) → K → List (K × ℕ) → List (K × ℕ)
+remove_key _ _ [] = []
+remove_key eq key (x ∷ xs) =
+  cond (eq x.0 key)
+    (remove_key eq key xs)
+    (x ∷ remove_key eq key xs)
+
+abbrev pub upsert_entry : {K : Type 0} → (K → K → Bool) → K → ℕ → List (K × ℕ) → List (K × ℕ)
+upsert_entry eq key now_ms entries =
+  remove_key eq key entries ++ [ (key, now_ms) ]
+
+abbrev pub ratelimiter_attempt :
+    {K : Type 0} → (K → K → Bool) → RatelimiterModel K → K → ℕ → (RatelimiterModel K × Bool)
+ratelimiter_attempt eq rl key now_ms =
+  cond (eqb rl.window_ms 0)
+    (rl, true)
+    (let pruned = maybe_prune rl.window_ms now_ms rl.entries in
+     cond (has_active_entry eq key rl.window_ms now_ms pruned)
+       (record { window_ms = rl.window_ms; entries = pruned }, false)
+       (record { window_ms = rl.window_ms; entries = upsert_entry eq key now_ms pruned }, true))

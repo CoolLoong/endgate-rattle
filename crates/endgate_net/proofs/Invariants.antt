@@ -1,0 +1,861 @@
+from RattleGenerated.Prelude use ThisTarget, ◌<◌
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Text.Str use IsBoundary
+use Rattle.endgate_net.crate.given as given
+use Rattle.endgate_net.specs as specs
+from Rattle.endgate_net.types use
+    dtls-DtlsEngine as DtlsEngineV,
+    dtls-DtlsState as DtlsState,
+    tls_client-TlsClient as TlsClientV,
+    tls_client-TlsPhase as TlsPhase,
+    tls_server-TlsServerPhase as TlsServerPhase,
+    tls_server-TlsServerSession as TlsServerV
+from RattleGenerated.Prelude use length, ◌*◌, ◌+◌, ◌-◌, ◌≡◌, ◌≤◌
+from std.Bool use true
+from std.Logic use ◌≢◌
+
+abbrev DtlsInv : DtlsEngineV → Type 0
+DtlsInv s =
+    (s.state ≡ DtlsState.Established → s.peer_fp_ok ≡ true)
+    × (length s.inbound_app ≢ 0 → s.state ≡ DtlsState.Established)
+    × (length s.inbound_app ≤ 256)
+
+abbrev TlsClientInv : TlsClientV → Type 0
+TlsClientInv s =
+    (length s.hs_buf ≤ 262144)
+    × (length s.rec_buf ≤ 18437)
+    × (length s.app_in ≢ 0 → s.phase ≡ TlsPhase.Connected)
+
+abbrev TlsServerInv : TlsServerV → Type 0
+TlsServerInv s =
+    (length s.hs_buf ≤ 262144)
+    × (length s.rec_buf ≤ 18437)
+    × (length s.app_in ≢ 0 → s.phase ≡ TlsServerPhase.Connected)
+
+abbrev pub signal_http-eq_ascii_ci_bytes {𝓁} : given.signal_http-eq_ascii_ci_bytes-given {𝓁, _}
+signal_http-eq_ascii_ci_bytes = record {
+  ci_b = λ now. now.i ≤ length now.args.a.now;
+  ci_b-measure = λ now. length now.args.a - now.i;
+}
+
+abbrev pub signal_http-find_byte {𝓁} : given.signal_http-find_byte-given {𝓁, _}
+signal_http-find_byte = record {
+  fb = λ now. now.i ≤ length now.args.b.now;
+  fb-measure = λ now. length now.args.b - now.i;
+}
+
+abbrev pub signal_http-find_crlf_crlf {𝓁} : given.signal_http-find_crlf_crlf-given {𝓁, _}
+signal_http-find_crlf_crlf = record {
+  fc4 = λ now. now.i ≤ now.lim;
+  fc4-measure = λ now. now.lim - now.i;
+}
+
+abbrev pub signal_http-find_lf {𝓁} : given.signal_http-find_lf-given {𝓁, _}
+signal_http-find_lf = record {
+  flf = λ now. now.i ≤ length now.args.b.now;
+  flf-measure = λ now. length now.args.b - now.i;
+}
+
+abbrev pub signal_http-trim_ws_bytes {𝓁} : given.signal_http-trim_ws_bytes-given {𝓁, _}
+signal_http-trim_ws_bytes = record {
+  tl = λ now. now.lo ≤ length now.args.b.now;
+  tl-measure = λ now. length now.args.b - now.lo;
+  tr = λ now. (now.lo ≤ now.hi) × (now.hi ≤ length now.args.b.now);
+  tr-measure = λ now. now.hi - now.lo;
+}
+
+abbrev pub signal_http-trim_ws_str {𝓁} : given.signal_http-trim_ws_str-given {𝓁, _}
+signal_http-trim_ws_str = record {
+  tsl = λ now. (now.lo ≤ length now.b.now) × IsBoundary now.args.s.now now.lo;
+  tsl-measure = λ now. length now.b - now.lo;
+  tsr = λ now. (now.lo ≤ now.hi) × (now.hi ≤ length now.b.now) × IsBoundary now.args.s.now now.hi;
+  tsr-measure = λ now. now.hi - now.lo;
+}
+
+abbrev pub signal_http-parse_usize_dec {𝓁} : given.signal_http-parse_usize_dec-given {𝓁, _}
+signal_http-parse_usize_dec = record {
+  pud = λ now. now.i ≤ length now.args.b.now;
+  pud-measure = λ now. length now.args.b - now.i;
+}
+
+abbrev pub signal_http-parse_u32_dec {𝓁} : given.signal_http-parse_u32_dec-given {𝓁, _}
+signal_http-parse_u32_dec = record {
+  pu32 = λ now. (now.i ≤ length now.args.b.now) × (now.acc ≤ 4294967295);
+  pu32-measure = λ now. length now.args.b - now.i;
+}
+
+abbrev pub signal_http-parse_u16_dec {𝓁} : given.signal_http-parse_u16_dec-given {𝓁, _}
+signal_http-parse_u16_dec = record {
+  pu16 = λ now. (now.i ≤ length now.args.b.now) × (now.acc ≤ 65535);
+  pu16-measure = λ now. length now.args.b - now.i;
+}
+
+abbrev pub signal_http-head {𝓁} : given.signal_http-head-given {𝓁, _}
+signal_http-head = record {
+  hscan = λ now. now.pos ≤ length now.hdr.now;
+  hscan-measure = λ now. length now.hdr - now.pos;
+}
+
+abbrev pub signal_http-parse_request {𝓁} : given.signal_http-parse_request-given {𝓁, _}
+signal_http-parse_request = record {
+  host_s = λ now. now.pos ≤ length now.rb.now;
+  host_s-measure = λ now. length now.rb - now.pos;
+}
+
+abbrev pub frame-fragment_message {𝓁} : given.frame-fragment_message-given {𝓁, _}
+frame-fragment_message = record {
+  frag = λ now. (now.idx ≤ now.count) × (now.off ≤ length now.args.msg.now);
+  frag-measure = λ now. now.count - now.idx;
+}
+
+abbrev pub cert-format_sha256_fingerprint {𝓁} : given.cert-format_sha256_fingerprint-given {𝓁, _}
+cert-format_sha256_fingerprint = record {
+  fp_f = λ now. now.i ≤ 32;
+  fp_f-measure = λ now. 32 - now.i;
+}
+
+abbrev pub cert-parse_sha256_fingerprint {𝓁} : given.cert-parse_sha256_fingerprint-given {𝓁, _}
+cert-parse_sha256_fingerprint = record {
+  fp_p = λ now. now.i ≤ 32;
+  fp_p-measure = λ now. 32 - now.i;
+}
+
+abbrev pub identity-find_byte {𝓁} : given.identity-find_byte-given {𝓁, _}
+identity-find_byte = record {
+  fb_id = λ now. now.i ≤ length now.args.b.now;
+  fb_id-measure = λ now. length now.args.b - now.i;
+}
+
+abbrev pub identity-rfind_byte {𝓁} : given.identity-rfind_byte-given {𝓁, _}
+identity-rfind_byte = record {
+  rfb_id = λ now. now.i ≤ length now.args.b.now;
+  rfb_id-measure = λ now. now.i;
+}
+
+abbrev pub identity-strip_prefix_str {𝓁} : given.identity-strip_prefix_str-given {𝓁, _}
+identity-strip_prefix_str = record {
+  sp_id = λ now. now.i ≤ length now.pb.now;
+  sp_id-measure = λ now. length now.pb - now.i;
+}
+
+abbrev pub identity-trim_ws_str {𝓁} : given.identity-trim_ws_str-given {𝓁, _}
+identity-trim_ws_str = record {
+  id_tl = λ now. (now.lo ≤ length now.b.now) × IsBoundary now.args.s.now now.lo;
+  id_tl-measure = λ now. length now.b - now.lo;
+  id_tr = λ now. (now.lo ≤ now.hi) × (now.hi ≤ length now.b.now) × IsBoundary now.args.s.now now.hi;
+  id_tr-measure = λ now. now.hi - now.lo;
+}
+
+abbrev pub identity-trim_trailing_eq {𝓁} : given.identity-trim_trailing_eq-given {𝓁, _}
+identity-trim_trailing_eq = record {
+  id_teq = λ now. (now.end ≤ length now.b.now) × IsBoundary now.args.s.now now.end;
+  id_teq-measure = λ now. now.end;
+}
+
+abbrev pub identity-to_ascii_upper_string {𝓁} : given.identity-to_ascii_upper_string-given {𝓁, _}
+identity-to_ascii_upper_string = record {
+  up_s = λ now. now.i ≤ length now.b.now;
+  up_s-measure = λ now. length now.b - now.i;
+}
+
+abbrev pub identity-fingerprint_payload {𝓁} : given.identity-fingerprint_payload-given {𝓁, _}
+identity-fingerprint_payload = record {
+  fp_lines = λ now. now.pos ≤ length now.b.now;
+  fp_lines-measure = λ now. length now.b - now.pos;
+}
+
+abbrev pub identity-insert_session_line {𝓁} : given.identity-insert_session_line-given {𝓁, _}
+identity-insert_session_line = record {
+  ins_m = λ now. (now.pos ≤ length now.b.now) × (now.split_at_pos ≤ length now.b.now);
+  ins_m-measure = λ now. length now.b - now.pos;
+}
+
+abbrev pub identity-read_assertion {𝓁} : given.identity-read_assertion-given {𝓁, _}
+identity-read_assertion = record {
+  find_id = λ now. now.pos ≤ length now.b.now;
+  find_id-measure = λ now. length now.b - now.pos;
+}
+
+abbrev pub identity-find_double_dot {𝓁} : given.identity-find_double_dot-given {𝓁, _}
+identity-find_double_dot = record {
+  fdd = λ now. now.i ≤ now.lim;
+  fdd-measure = λ now. now.lim - now.i;
+}
+
+abbrev pub sdp-ice_credentials_from_seed {𝓁} : given.sdp-ice_credentials_from_seed-given {𝓁, _}
+sdp-ice_credentials_from_seed = record {
+  uf = λ now. now.i ≤ 4;
+  uf-measure = λ now. 4 - now.i;
+  pw = λ now. now.j ≤ 24;
+  pw-measure = λ now. 24 - now.j;
+}
+
+abbrev pub sdp-push_hex_u16 {𝓁} : given.sdp-push_hex_u16-given {𝓁, _}
+sdp-push_hex_u16 = record {
+  hx_e = λ now. now.n ≤ 4;
+  hx_e-measure = λ now. 4 - now.n;
+  hx_r = λ now. now.i ≤ now.n;
+  hx_r-measure = λ now. now.i;
+}
+
+abbrev pub sdp-push_ip_str {𝓁} : given.sdp-push_ip_str-given {𝓁, _}
+sdp-push_ip_str = record {
+  v6_s = λ now. now.i ≤ 8;
+  v6_s-measure = λ now. 8 - now.i;
+}
+
+abbrev pub gs4-encode_gs4_stat {𝓁} : given.gs4-encode_gs4_stat-given {𝓁, _}
+gs4-encode_gs4_stat = record {
+  gs4_pl = λ now. now.i ≤ length now.args.players.now;
+  gs4_pl-measure = λ now. length now.args.players - now.i;
+}
+
+abbrev pub sdp-build_vanilla_sdp_candidates {𝓁} : given.sdp-build_vanilla_sdp_candidates-given {𝓁, _}
+sdp-build_vanilla_sdp_candidates = record {
+  cand_e = λ now. now.i ≤ length now.args.candidates.now;
+  cand_e-measure = λ now. length now.args.candidates - now.i;
+}
+
+abbrev pub sdp-find_byte {𝓁} : given.sdp-find_byte-given {𝓁, _}
+sdp-find_byte = record {
+  fb_s = λ now. now.i ≤ length now.args.b.now;
+  fb_s-measure = λ now. length now.args.b - now.i;
+}
+
+abbrev pub sdp-strip_prefix_str {𝓁} : given.sdp-strip_prefix_str-given {𝓁, _}
+sdp-strip_prefix_str = record {
+  sp_s = λ now. now.i ≤ length now.pb.now;
+  sp_s-measure = λ now. length now.pb - now.i;
+}
+
+abbrev pub sdp-trim_ws_str {𝓁} : given.sdp-trim_ws_str-given {𝓁, _}
+sdp-trim_ws_str = record {
+  st_l = λ now. (now.lo ≤ length now.b.now) × IsBoundary now.args.s.now now.lo;
+  st_l-measure = λ now. length now.b - now.lo;
+  st_r = λ now. (now.lo ≤ now.hi) × (now.hi ≤ length now.b.now) × IsBoundary now.args.s.now now.hi;
+  st_r-measure = λ now. now.hi - now.lo;
+}
+
+abbrev pub sdp-parse_usize_dec {𝓁} : given.sdp-parse_usize_dec-given {𝓁, _}
+sdp-parse_usize_dec = record {
+  sd_us = λ now. (now.i ≤ length now.args.b.now) × (now.acc ≤ 1000000000 + 9);
+  sd_us-measure = λ now. length now.args.b - now.i;
+}
+
+abbrev pub sdp-parse_u16_dec {𝓁} : given.sdp-parse_u16_dec-given {𝓁, _}
+sdp-parse_u16_dec = record {
+  sd_u16 = λ now. (now.i ≤ length now.args.b.now) × (now.acc ≤ 65535);
+  sd_u16-measure = λ now. length now.args.b - now.i;
+}
+
+abbrev pub sdp-parse_ipv4 {𝓁} : given.sdp-parse_ipv4-given {𝓁, _}
+sdp-parse_ipv4 = record {
+  v4_p = λ now. (now.idx ≤ 4) × (now.pos ≤ length now.args.s.now);
+  v4_p-measure = λ now. 4 - now.idx;
+}
+
+abbrev pub sdp-parse_hex_u16 {𝓁} : given.sdp-parse_hex_u16-given {𝓁, _}
+sdp-parse_hex_u16 = record {
+  hx16 = λ now. (now.i ≤ length now.args.b.now) × (now.acc < 65536);
+  hx16-measure = λ now. length now.args.b - now.i;
+}
+
+abbrev pub sdp-parse_ipv6 {𝓁} : given.sdp-parse_ipv6-given {𝓁, _}
+sdp-parse_ipv6 = record {
+  v6_p = λ now. (now.pos ≤ length now.args.s.now) × (now.left_n ≤ 8) × (now.right_n ≤ 8);
+  v6_p-measure = λ now. length now.args.s - now.pos;
+  v6_g = λ now. (now.start ≤ now.pos) × (now.pos ≤ length now.args.s.now);
+  v6_g-measure = λ now. length now.args.s - now.pos;
+  v6_m = λ now. now.k ≤ now.right_n;
+  v6_m-measure = λ now. now.right_n - now.k;
+}
+
+abbrev pub sdp-parse_candidate_addr {𝓁} : given.sdp-parse_candidate_addr-given {𝓁, _}
+sdp-parse_candidate_addr = record {
+  cand_t = λ now. (now.pos ≤ length now.b.now) × (now.tok_idx ≤ 6);
+  cand_t-measure = λ now. 6 - now.tok_idx;
+  cand_sp = λ now. now.pos ≤ length now.b.now;
+  cand_sp-measure = λ now. length now.b - now.pos;
+  cand_w = λ now. (now.start ≤ now.pos) × (now.pos ≤ length now.b.now);
+  cand_w-measure = λ now. length now.b - now.pos;
+}
+
+abbrev pub sdp-parse_sdp {𝓁} : given.sdp-parse_sdp-given {𝓁, _}
+sdp-parse_sdp = record {
+  sdp_l = λ now. now.pos ≤ length now.b.now;
+  sdp_l-measure = λ now. length now.b - now.pos;
+}
+
+abbrev pub stun-sha1_compress {𝓁} : given.stun-sha1_compress-given {𝓁, _}
+stun-sha1_compress = record {
+  s1_ld = λ now. now.i ≤ 16;
+  s1_ld-measure = λ now. 16 - now.i;
+  s1_ex = λ now. (16 ≤ now.j) × (now.j ≤ 80);
+  s1_ex-measure = λ now. 80 - now.j;
+  s1_rn = λ now. now.t ≤ 80;
+  s1_rn-measure = λ now. 80 - now.t;
+}
+
+abbrev pub stun-sha1 {𝓁} : given.stun-sha1-given {𝓁, _}
+stun-sha1 = record {
+  s1_bl = λ now. now.blk_idx ≤ now.full_blocks;
+  s1_bl-measure = λ now. now.full_blocks - now.blk_idx;
+  s1_cp = λ now. now.k ≤ now.rem_len;
+  s1_cp-measure = λ now. now.rem_len - now.k;
+  s1_out = λ now. now.w ≤ 5;
+  s1_out-measure = λ now. 5 - now.w;
+}
+
+abbrev pub stun-hmac_sha1 {𝓁} : given.stun-hmac_sha1-given {𝓁, _}
+stun-hmac_sha1 = record {
+  hk_cp = λ now. now.i ≤ 20;
+  hk_cp-measure = λ now. 20 - now.i;
+  k_cp = λ now. now.i ≤ length now.args.key.now;
+  k_cp-measure = λ now. length now.args.key - now.i;
+  ip_lp = λ now. now.i ≤ 64;
+  ip_lp-measure = λ now. 64 - now.i;
+  op_lp = λ now. now.j ≤ 64;
+  op_lp-measure = λ now. 64 - now.j;
+  in_cp = λ now. now.m ≤ 20;
+  in_cp-measure = λ now. 20 - now.m;
+}
+
+abbrev pub stun-request_ufrag {𝓁} : given.stun-request_ufrag-given {𝓁, _}
+stun-request_ufrag = record {
+  ru_sc = λ now. now.pos ≤ now.end;
+  ru_sc-measure = λ now. now.end - now.pos;
+  colon_u = λ now. now.ci ≤ length now.ub.now;
+  colon_u-measure = λ now. length now.ub - now.ci;
+}
+
+abbrev pub stun-build_binding_response {𝓁} : given.stun-build_binding_response-given {𝓁, _}
+stun-build_binding_response = record {
+  v6_x = λ now. now.k ≤ 12;
+  v6_x-measure = λ now. 12 - now.k;
+}
+
+abbrev pub stun-verify_mi_and_fp {𝓁} : given.stun-verify_mi_and_fp-given {𝓁, _}
+stun-verify_mi_and_fp = record {
+  vm_sc = λ now. now.pos ≤ now.args.end;
+  vm_sc-measure = λ now. now.args.end - now.pos;
+}
+
+abbrev pub stun-verify_binding_request {𝓁} : given.stun-verify_binding_request-given {𝓁, _}
+stun-verify_binding_request = record {
+  vr_sc = λ now. now.pos ≤ now.end;
+  vr_sc-measure = λ now. now.end - now.pos;
+}
+
+abbrev pub stun-verify_binding_response {𝓁} : given.stun-verify_binding_response-given {𝓁, _}
+stun-verify_binding_response = record {
+  vrs_sc = λ now. now.pos ≤ now.end;
+  vrs_sc-measure = λ now. now.end - now.pos;
+  v6_d = λ now. now.k ≤ 12;
+  v6_d-measure = λ now. 12 - now.k;
+}
+
+abbrev pub dtls-prf_sha256 {𝓁} : given.dtls-prf_sha256-given {𝓁, _}
+dtls-prf_sha256 = record {
+  prf_lp = λ now. (now.idx ≤ now.blocks) × (length now.out ≡ now.idx * 32);
+  prf_lp-measure = λ now. now.blocks - now.idx;
+}
+
+abbrev pub dtls-build_hs_fragments {𝓁} : given.dtls-build_hs_fragments-given {𝓁, _}
+dtls-build_hs_fragments = record {
+  hf_sp = λ now. now.off ≤ length now.args.body.now;
+  hf_sp-measure = λ now. length now.args.body - now.off;
+}
+
+abbrev pub dtls-ct_eq_12 {𝓁} : given.dtls-ct_eq_12-given {𝓁, _}
+dtls-ct_eq_12 = record {
+  ceq12 = λ now. now.i ≤ 12;
+  ceq12-measure = λ now. 12 - now.i;
+}
+
+abbrev pub dtls-ct_eq_32 {𝓁} : given.dtls-ct_eq_32-given {𝓁, _}
+dtls-ct_eq_32 = record {
+  ceq32d = λ now. now.i ≤ 32;
+  ceq32d-measure = λ now. 32 - now.i;
+}
+
+abbrev pub dtls-impl-DtlsEngine-new {𝓁} : given.dtls-impl-DtlsEngine-new-given {𝓁, _}
+dtls-impl-DtlsEngine-new = record {
+  ec_pk = λ now. now.i ≤ 32;
+  ec_pk-measure = λ now. 32 - now.i;
+}
+
+abbrev pub dtls-impl-DtlsEngine-handle_timeout {𝓁} : given.dtls-impl-DtlsEngine-handle_timeout-given {𝓁, _}
+dtls-impl-DtlsEngine-handle_timeout = record {
+  retx = λ now. now.i ≤ length now.self.old.last_flight;
+  retx-measure = λ now. length now.self.last_flight - now.i;
+}
+
+abbrev pub dtls-impl-DtlsEngine-emit_hs_plain {𝓁} : given.dtls-impl-DtlsEngine-emit_hs_plain-given {𝓁, _}
+dtls-impl-DtlsEngine-emit_hs_plain = record {
+  em_f = λ now. (now.i ≤ length now.frags) × DtlsInv now.self.old;
+  em_f-measure = λ now. length now.frags - now.i;
+}
+
+abbrev pub dtls-impl-DtlsEngine-handle_hs_message {𝓁} : given.dtls-impl-DtlsEngine-handle_hs_message-given {𝓁, _}
+dtls-impl-DtlsEngine-handle_hs_message = record {
+  sh_ex = λ now. now.epos ≤ length now.args.body.now;
+  sh_ex-measure = λ now. length now.args.body - now.epos;
+  cs_sc = λ now. now.ci ≤ now.cs_len;
+  cs_sc-measure = λ now. now.cs_len - now.ci;
+  ch_ex = λ now. now.epos ≤ length now.args.body.now;
+  ch_ex-measure = λ now. length now.args.body - now.epos;
+  sr_p = λ now. now.pi ≤ now.plen;
+  sr_p-measure = λ now. now.plen - now.pi;
+}
+
+abbrev pub dtls-impl-DtlsEngine-ingest_handshake_payload {𝓁} : given.dtls-impl-DtlsEngine-ingest_handshake_payload-given {𝓁, _}
+dtls-impl-DtlsEngine-ingest_handshake_payload = record {
+  hs_recs = λ now. (now.off ≤ length now.args.payload.now) × DtlsInv now.self.old;
+  hs_recs-measure = λ now. length now.args.payload - now.off;
+  find_s = λ now. now.si ≤ length now.self.old.reass;
+  find_s-measure = λ now. length now.self.reass - now.si;
+  cp_fg = λ now. now.k ≤ now.frag_len;
+  cp_fg-measure = λ now. now.frag_len - now.k;
+  drain_r = λ now. (now.guard ≤ 16) × DtlsInv now.self.old;
+  drain_r-measure = λ now. 16 - now.guard;
+  scan_r = λ now. now.ri ≤ length now.self.old.reass;
+  scan_r-measure = λ now. length now.self.reass - now.ri;
+}
+
+abbrev pub dtls-impl-DtlsEngine-handle_datagram {𝓁} : given.dtls-impl-DtlsEngine-handle_datagram-given {𝓁, _}
+dtls-impl-DtlsEngine-handle_datagram = record {
+  dtls_r = λ now. (now.pos ≤ length now.args.data.now) × DtlsInv now.self.old;
+  dtls_r-measure = λ now. length now.args.data - now.pos;
+}
+
+abbrev pub sctp-impl-SctpEngine-append_sack_chunk {𝓁} : given.sctp-impl-SctpEngine-append_sack_chunk-given {𝓁, _}
+sctp-impl-SctpEngine-append_sack_chunk = record {
+  sk_c = λ now. now.oi ≤ length now.args.self.now.ooo_recv;
+  sk_c-measure = λ now. length now.args.self.ooo_recv - now.oi;
+  sk_s = λ now. now.pos < length now.offs;
+  sk_s-measure = λ now. now.pos;
+  sk_g = λ now. (now.gi ≤ length now.offs) × (length now.gap_starts ≤ 32) × (length now.gap_starts ≡ length now.gap_ends);
+  sk_g-measure = λ now. length now.offs - now.gi;
+  sk_w = λ now. now.bi ≤ now.num_gaps;
+  sk_w-measure = λ now. now.num_gaps - now.bi;
+}
+
+abbrev pub sctp-impl-SctpEngine-build_next_tx_packet {𝓁} : given.sctp-impl-SctpEngine-build_next_tx_packet-given {𝓁, _}
+sctp-impl-SctpEngine-build_next_tx_packet = record {
+  idle_d = λ now. now.shifts ≤ now.idle_periods;
+  idle_d-measure = λ now. now.idle_periods - now.shifts;
+  tx_rtx = λ now. now.i ≤ length now.self.old.in_flight;
+  tx_rtx-measure = λ now. length now.self.in_flight - now.i;
+  tx_new = λ now. now.self.old.pending_tx ≡ now.self.old.pending_tx;
+  tx_new-measure = λ now. length now.self.pending_tx;
+}
+
+abbrev pub sctp-impl-SctpEngine-handle_timeout {𝓁} : given.sctp-impl-SctpEngine-handle_timeout-given {𝓁, _}
+sctp-impl-SctpEngine-handle_timeout = record {
+  rt_if = λ now. now.i ≤ length now.self.old.in_flight;
+  rt_if-measure = λ now. length now.self.in_flight - now.i;
+}
+
+abbrev pub sctp-impl-SctpEngine-send_reliable_framed_msg {𝓁} : given.sctp-impl-SctpEngine-send_reliable_framed_msg-given {𝓁, _}
+sctp-impl-SctpEngine-send_reliable_framed_msg = record {
+  fr_cnt = λ now. (now.c_fi ≤ now.frame_count) × (now.c_off ≤ now.total);
+  fr_cnt-measure = λ now. now.frame_count - now.c_fi;
+  fr_enq = λ now. (now.fi ≤ now.frame_count) × (now.f_off ≤ now.total);
+  fr_enq-measure = λ now. now.frame_count - now.fi;
+  fr_ch = λ now. (now.cidx ≤ now.f_chunks) × (now.sub_off ≤ now.f_len) × (now.f_off + now.f_len ≤ now.total);
+  fr_ch-measure = λ now. now.f_chunks - now.cidx;
+}
+
+abbrev pub sctp-impl-SctpEngine-send_data_msg_owned {𝓁} : given.sctp-impl-SctpEngine-send_data_msg_owned-given {𝓁, _}
+sctp-impl-SctpEngine-send_data_msg_owned = record {
+  sd_ch = λ now. (now.idx ≤ now.total_chunks) × (now.off ≤ now.total);
+  sd_ch-measure = λ now. now.total_chunks - now.idx;
+}
+
+abbrev pub sctp-impl-SctpEngine-process_ordered_slice {𝓁} : given.sctp-impl-SctpEngine-process_ordered_slice-given {𝓁, _}
+sctp-impl-SctpEngine-process_ordered_slice = record {
+  sr_f = λ now. now.i ≤ length now.self.old.stream_reass;
+  sr_f-measure = λ now. length now.self.stream_reass - now.i;
+}
+
+abbrev pub sctp-impl-SctpEngine-drain_ooo {𝓁} : given.sctp-impl-SctpEngine-drain_ooo-given {𝓁, _}
+sctp-impl-SctpEngine-drain_ooo = record {
+  dr_o = λ now. now.guard ≤ 1024;
+  dr_o-measure = λ now. 1024 - now.guard;
+  sc_o = λ now. now.i ≤ length now.self.old.ooo_recv;
+  sc_o-measure = λ now. length now.self.ooo_recv - now.i;
+}
+
+abbrev pub sctp-impl-SctpEngine-handle_packet_batched {𝓁} : given.sctp-impl-SctpEngine-handle_packet_batched-given {𝓁, _}
+sctp-impl-SctpEngine-handle_packet_batched = record {
+  ch_lp = λ now. now.pos ≤ length now.args.pkt.now;
+  ch_lp-measure = λ now. length now.args.pkt - now.pos;
+  ia_pm = λ now. now.ppos ≤ length now.body.now;
+  ia_pm-measure = λ now. length now.body - now.ppos;
+  dp_o = λ now. now.di ≤ length now.self.old.ooo_recv;
+  dp_o-measure = λ now. length now.self.ooo_recv - now.di;
+  ak_pop = λ now. now.self.old.in_flight ≡ now.self.old.in_flight;
+  ak_pop-measure = λ now. length now.self.in_flight;
+  sm_pop = λ now. now.self.old.send_msgs ≡ now.self.old.send_msgs;
+  sm_pop-measure = λ now. length now.self.send_msgs;
+  ak_gap = λ now. (now.gi ≤ now.num_gaps) × (now.fi_hint ≤ length now.self.old.in_flight);
+  ak_gap-measure = λ now. now.num_gaps - now.gi;
+  ak_gin = λ now. now.fi_hint ≤ length now.self.old.in_flight;
+  ak_gin-measure = λ now. length now.self.in_flight - now.fi_hint;
+  ak_miss = λ now. now.mi ≤ length now.self.old.in_flight;
+  ak_miss-measure = λ now. length now.self.in_flight - now.mi;
+  ft_f = λ now. now.fi ≤ length now.self.old.ooo_recv;
+  ft_f-measure = λ now. length now.self.ooo_recv - now.fi;
+}
+
+abbrev pub conn-pick_initial_remote {𝓁} : given.conn-pick_initial_remote-given {𝓁, _}
+conn-pick_initial_remote = record {
+  pir_l = λ now. now.i ≤ length now.args.candidates.now;
+  pir_l-measure = λ now. length now.args.candidates - now.i;
+}
+
+abbrev pub conn-impl-Connection-send_stun_check {𝓁} : given.conn-impl-Connection-send_stun_check-given {𝓁, _}
+conn-impl-Connection-send_stun_check = record {
+  st_c = λ now. (now.i ≤ now.n) × (now.n ≤ length now.self.old.remote_candidates);
+  st_c-measure = λ now. now.n - now.i;
+}
+
+abbrev pub conn-impl-Connection-flush_sctp_tx_in_place {𝓁} : given.conn-impl-Connection-flush_sctp_tx_in_place-given {𝓁, _}
+conn-impl-Connection-flush_sctp_tx_in_place = record {
+  fs_d = λ now. now.guard ≤ 64;
+  fs_d-measure = λ now. 64 - now.guard;
+}
+
+abbrev pub conn-impl-Connection-flush_dtls_transmits {𝓁} : given.conn-impl-Connection-flush_dtls_transmits-given {𝓁, _}
+conn-impl-Connection-flush_dtls_transmits = record {
+  fd_t = λ now. now.guard ≤ 256;
+  fd_t-measure = λ now. 256 - now.guard;
+}
+
+abbrev pub conn-impl-Connection-drive_rx_only {𝓁} : given.conn-impl-Connection-drive_rx_only-given {𝓁, _}
+conn-impl-Connection-drive_rx_only = record {
+  ap_lp = λ now. now.app_guard ≤ 256;
+  ap_lp-measure = λ now. 256 - now.app_guard;
+  ev_lp = λ now. now.ev_guard ≤ 256;
+  ev_lp-measure = λ now. 256 - now.ev_guard;
+}
+
+abbrev pub conn-impl-Connection-drive {𝓁} : given.conn-impl-Connection-drive-given {𝓁, _}
+conn-impl-Connection-drive = record {
+  us_lp = λ now. now.u_guard ≤ 64;
+  us_lp-measure = λ now. 64 - now.u_guard;
+}
+
+abbrev pub conn-impl-Host-flush_dirty {𝓁} : given.conn-impl-Host-flush_dirty-given {𝓁, _}
+conn-impl-Host-flush_dirty = record {
+  fl_d = λ now. now.i ≤ length now.dirty;
+  fl_d-measure = λ now. length now.dirty - now.i;
+}
+
+abbrev pub conn-impl-Host-remove_slot {𝓁} : given.conn-impl-Host-remove_slot-given {𝓁, _}
+conn-impl-Host-remove_slot = record {
+  rm_a = λ now. now.i ≤ length now.hp.addr_keys;
+  rm_a-measure = λ now. length now.hp.addr_keys - now.i;
+}
+
+abbrev pub conn-impl-Host-complete_dtls_step {𝓁} : given.conn-impl-Host-complete_dtls_step-given {𝓁, _}
+conn-impl-Host-complete_dtls_step = record {
+  cd_p = λ now. (now.guard ≤ 16) × (now.idx < length now.self.old.peers);
+  cd_p-measure = λ now. 16 - now.guard;
+}
+
+abbrev pub conn-impl-Host-handle_timeout {𝓁} : given.conn-impl-Host-handle_timeout-given {𝓁, _}
+conn-impl-Host-handle_timeout = record {
+  ht_p = λ now. now.i ≤ length now.self.old.peers;
+  ht_p-measure = λ now. length now.self.peers - now.i;
+}
+
+abbrev pub conn-impl-Host-poll_timeout_ms {𝓁} : given.conn-impl-Host-poll_timeout_ms-given {𝓁, _}
+conn-impl-Host-poll_timeout_ms = record {
+  pt_p = λ now. now.i ≤ length now.args.self.now.peers;
+  pt_p-measure = λ now. length now.args.self.peers - now.i;
+}
+
+abbrev pub conn-impl-Host-pump_idx {𝓁} : given.conn-impl-Host-pump_idx-given {𝓁, _}
+conn-impl-Host-pump_idx = record {
+  ptx = λ now. now.tx_g ≤ 1024;
+  ptx-measure = λ now. 1024 - now.tx_g;
+  pev = λ now. now.ev_g ≤ 32;
+  pev-measure = λ now. 32 - now.ev_g;
+  pms = λ now. now.msg_g ≤ 1024;
+  pms-measure = λ now. 1024 - now.msg_g;
+}
+
+abbrev pub roots-trust_anchors_from_ders {𝓁} : given.roots-trust_anchors_from_ders-given {𝓁, _}
+roots-trust_anchors_from_ders = record {
+  ta_d = λ now. now.i ≤ length now.args.ders.now;
+  ta_d-measure = λ now. length now.args.ders - now.i;
+}
+
+abbrev pub http1-eq_ascii_ci {𝓁} : given.http1-eq_ascii_ci-given {𝓁, _}
+http1-eq_ascii_ci = record {
+  ci = λ now. now.i ≤ length now.ab.now;
+  ci-measure = λ now. length now.ab - now.i;
+}
+
+abbrev pub http1-parse_u16_decimal {𝓁} : given.http1-parse_u16_decimal-given {𝓁, _}
+http1-parse_u16_decimal = record {
+  pu16 = λ now. (now.i ≤ length now.b.now) × (now.acc ≤ 65535);
+  pu16-measure = λ now. length now.b - now.i;
+}
+
+abbrev pub http1-parse_usize_decimal {𝓁} : given.http1-parse_usize_decimal-given {𝓁, _}
+http1-parse_usize_decimal = record {
+  pusz = λ now. (now.i ≤ length now.b.now) × (now.acc ≤ 41943040 + 9);
+  pusz-measure = λ now. length now.b - now.i;
+}
+
+abbrev pub http1-parse_usize_hex {𝓁} : given.http1-parse_usize_hex-given {𝓁, _}
+http1-parse_usize_hex = record {
+  phex = λ now. (now.i ≤ length now.args.s.now) × (now.acc ≤ 67108864 + 15);
+  phex-measure = λ now. length now.args.s - now.i;
+}
+
+abbrev pub http1-trim_ascii_bytes {𝓁} : given.http1-trim_ascii_bytes-given {𝓁, _}
+http1-trim_ascii_bytes = record {
+  tr_l = λ now. now.s ≤ length now.args.b.now;
+  tr_l-measure = λ now. length now.args.b - now.s;
+  tr_r = λ now. (now.s ≤ now.e) × (now.e ≤ length now.args.b.now);
+  tr_r-measure = λ now. now.e - now.s;
+}
+
+abbrev pub http1-trim_ascii_str {𝓁} : given.http1-trim_ascii_str-given {𝓁, _}
+http1-trim_ascii_str = record {
+  ts_l = λ now. (now.lo ≤ length now.b.now) × IsBoundary now.args.s.now now.lo;
+  ts_l-measure = λ now. length now.b - now.lo;
+  ts_r = λ now. (now.lo ≤ now.hi) × (now.hi ≤ length now.b.now) × IsBoundary now.args.s.now now.hi;
+  ts_r-measure = λ now. now.hi - now.lo;
+}
+
+abbrev pub http1-find_byte {𝓁} : given.http1-find_byte-given {𝓁, _}
+http1-find_byte = record {
+  fb = λ now. now.i ≤ length now.args.b.now;
+  fb-measure = λ now. length now.args.b - now.i;
+}
+
+abbrev pub http1-rfind_byte {𝓁} : given.http1-rfind_byte-given {𝓁, _}
+http1-rfind_byte = record {
+  rfb = λ now. now.i ≤ length now.args.b.now;
+  rfb-measure = λ now. now.i;
+}
+
+abbrev pub http1-find_crlf {𝓁} : given.http1-find_crlf-given {𝓁, _}
+http1-find_crlf = record {
+  fcrlf = λ now. now.i ≤ now.limit;
+  fcrlf-measure = λ now. now.limit - now.i;
+}
+
+abbrev pub http1-find_crlf_crlf {𝓁} : given.http1-find_crlf_crlf-given {𝓁, _}
+http1-find_crlf_crlf = record {
+  fc2 = λ now. now.i ≤ now.limit;
+  fc2-measure = λ now. now.limit - now.i;
+}
+
+abbrev pub http1-strip_ascii_prefix {𝓁} : given.http1-strip_ascii_prefix-given {𝓁, _}
+http1-strip_ascii_prefix = record {
+  sp = λ now. now.i ≤ length now.pb.now;
+  sp-measure = λ now. length now.pb - now.i;
+}
+
+abbrev pub http1-build_get_request {𝓁} : given.http1-build_get_request-given {𝓁, _}
+http1-build_get_request = record {
+  hdr_b = λ now. now.i ≤ length now.args.headers.now;
+  hdr_b-measure = λ now. length now.args.headers - now.i;
+}
+
+abbrev pub http1-build_post_request {𝓁} : given.http1-build_post_request-given {𝓁, _}
+http1-build_post_request = record {
+  hdr_p = λ now. now.i ≤ length now.args.headers.now;
+  hdr_p-measure = λ now. length now.args.headers - now.i;
+}
+
+abbrev pub http1-impl-HttpResponse-first_value {𝓁} : given.http1-impl-HttpResponse-first_value-given {𝓁, _}
+http1-impl-HttpResponse-first_value = record {
+  fv = λ now. now.i ≤ length now.args.self.now.headers;
+  fv-measure = λ now. length now.args.self.headers - now.i;
+}
+
+abbrev pub http1-dechunk {𝓁} : given.http1-dechunk-given {𝓁, _}
+http1-dechunk = record {
+  dch = λ now. now.pos ≤ length now.args.raw.now;
+  dch-measure = λ now. length now.args.raw - now.pos;
+}
+
+abbrev pub http1-parse_http_response {𝓁} : given.http1-parse_http_response-given {𝓁, _}
+http1-parse_http_response = record {
+  hline = λ now. now.line_start ≤ length now.head_bytes.now + 1;
+  hline-measure = λ now. length now.head_bytes + 1 - now.line_start;
+}
+
+abbrev pub tls13-impl-TlsTrafficKeys-decrypt_record {𝓁} : given.tls13-impl-TlsTrafficKeys-decrypt_record-given {𝓁, _}
+tls13-impl-TlsTrafficKeys-decrypt_record = record {
+  strip_pad = λ now.
+    (now.end ≤ length now.inner)
+    × (specs.strip_zero_tail now.inner now.end ≡ specs.strip_zero_tail now.inner (length now.inner));
+  strip_pad-measure = λ now. now.end;
+}
+
+abbrev pub tls13-impl-TlsClientKeys-from_entropy {𝓁} : given.tls13-impl-TlsClientKeys-from_entropy-given {𝓁, _}
+tls13-impl-TlsClientKeys-from_entropy = record {
+  cp_pk = λ now. now.i ≤ 32;
+  cp_pk-measure = λ now. 32 - now.i;
+}
+
+abbrev pub tls13-is_ip_literal {𝓁} : given.tls13-is_ip_literal-given {𝓁, _}
+tls13-is_ip_literal = record {
+  ip_c = λ now. now.i ≤ length now.b.now;
+  ip_c-measure = λ now. length now.b - now.i;
+}
+
+abbrev pub tls13-parse_server_hello {𝓁} : given.tls13-parse_server_hello-given {𝓁, _}
+tls13-parse_server_hello = record {
+  sh_ext = λ now. now.pos ≤ length now.exts.now;
+  sh_ext-measure = λ now. length now.exts - now.pos;
+}
+
+abbrev pub tls13-validate_encrypted_extensions {𝓁} : given.tls13-validate_encrypted_extensions-given {𝓁, _}
+tls13-validate_encrypted_extensions = record {
+  ee_ext = λ now. now.pos ≤ length now.exts.now;
+  ee_ext-measure = λ now. length now.exts - now.pos;
+}
+
+abbrev pub tls13-parse_certificate_message {𝓁} : given.tls13-parse_certificate_message-given {𝓁, _}
+tls13-parse_certificate_message = record {
+  cert_e = λ now. now.pos ≤ length now.entries.now;
+  cert_e-measure = λ now. length now.entries - now.pos;
+}
+
+abbrev pub http1-http_response_complete {𝓁} : given.http1-http_response_complete-given {𝓁, _}
+http1-http_response_complete = record {
+  hcomp = λ now. now.line_start ≤ length now.head_bytes.now + 1;
+  hcomp-measure = λ now. length now.head_bytes + 1 - now.line_start;
+}
+
+abbrev pub signaling_client-format_host_port {𝓁} : given.signaling_client-format_host_port-given {𝓁, _}
+signaling_client-format_host_port = record {
+  sc_col = λ now. now.i ≤ length now.hb.now;
+  sc_col-measure = λ now. length now.hb - now.i;
+}
+
+abbrev pub ping_client-format_host_port {𝓁} : given.ping_client-format_host_port-given {𝓁, _}
+ping_client-format_host_port = record {
+  pc_col = λ now. now.i ≤ length now.hb.now;
+  pc_col-measure = λ now. length now.hb - now.i;
+}
+
+abbrev pub tls_client-ct_eq_32 {𝓁} : given.tls_client-ct_eq_32-given {𝓁, _}
+tls_client-ct_eq_32 = record {
+  tceq32 = λ now. now.i ≤ 32;
+  tceq32-measure = λ now. 32 - now.i;
+}
+
+abbrev pub tls_client-impl-TlsClient-send_app {𝓁} : given.tls_client-impl-TlsClient-send_app-given {𝓁, _}
+tls_client-impl-TlsClient-send_app = record {
+  tx_app = λ now. now.off ≤ length now.args.data.now;
+  tx_app-measure = λ now. length now.args.data - now.off;
+}
+
+abbrev pub tls_client-impl-TlsClient-drain_handshake {𝓁} : given.tls_client-impl-TlsClient-drain_handshake-given {𝓁, _}
+tls_client-impl-TlsClient-drain_handshake = record {
+  dr_hs = λ now. (now.guard ≤ 16) × TlsClientInv now.self.old;
+  dr_hs-measure = λ now. 16 - now.guard;
+  c_sl = λ now. now.ci ≤ now.clen;
+  c_sl-measure = λ now. now.clen - now.ci;
+}
+
+abbrev pub tls_client-impl-TlsClient-drain_post_handshake {𝓁} : given.tls_client-impl-TlsClient-drain_post_handshake-given {𝓁, _}
+tls_client-impl-TlsClient-drain_post_handshake = record {
+  dr_ph = λ now. (now.guard ≤ 16) × TlsClientInv now.self.old;
+  dr_ph-measure = λ now. 16 - now.guard;
+}
+
+abbrev pub tls_client-impl-TlsClient-feed {𝓁} : given.tls_client-impl-TlsClient-feed-given {𝓁, _}
+tls_client-impl-TlsClient-feed = record {
+  fd_in = λ now. (now.off ≤ length now.args.data.now) × TlsClientInv now.self.old;
+  fd_in-measure = λ now. length now.args.data - now.off;
+}
+
+abbrev pub https_fetch-impl-HttpsFetch-feed {𝓁} : given.https_fetch-impl-HttpsFetch-feed-given {𝓁, _}
+https_fetch-impl-HttpsFetch-feed = record {
+  hf_dr = λ now. (now.guard ≤ 256) × (length now.self.old.body ≤ 4194304);
+  hf_dr-measure = λ now. 256 - now.guard;
+}
+
+abbrev pub tls_server-extract_client_hello_from_record {𝓁} :
+    given.tls_server-extract_client_hello_from_record-given {𝓁, _}
+tls_server-extract_client_hello_from_record = record {
+  ech_rec = λ now. (now.off ≤ length now.args.buf.now) × (length now.hs_acc ≤ 65536);
+  ech_rec-measure = λ now. length now.args.buf - now.off;
+}
+
+abbrev pub tls_server-parse_client_hello {𝓁} : given.tls_server-parse_client_hello-given {𝓁, _}
+tls_server-parse_client_hello = record {
+  ch_cs = λ now. now.cs_pos ≤ now.cs_end;
+  ch_cs-measure = λ now. now.cs_end - now.cs_pos;
+  ch_ext = λ now. now.pos ≤ length now.exts.now;
+  ch_ext-measure = λ now. length now.exts - now.pos;
+  ch_sv = λ now. now.sv_pos ≤ now.sv_end;
+  ch_sv-measure = λ now. now.sv_end - now.sv_pos;
+  ch_sa = λ now. now.sa_pos ≤ now.sa_end;
+  ch_sa-measure = λ now. now.sa_end - now.sa_pos;
+  ch_alpn = λ now. now.ap_pos ≤ now.ap_end;
+  ch_alpn-measure = λ now. now.ap_end - now.ap_pos;
+  ch_ks = λ now. now.ks_pos ≤ now.ks_end;
+  ch_ks-measure = λ now. now.ks_end - now.ks_pos;
+}
+
+abbrev pub tls_server-build_certificate_message {𝓁} :
+    given.tls_server-build_certificate_message-given {𝓁, _}
+tls_server-build_certificate_message = record {
+  cert_sum = λ now. (now.i ≤ length now.args.certs.now) × (now.list_len ≤ 16777215);
+  cert_sum-measure = λ now. length now.args.certs - now.i;
+  cert_wr = λ now. now.j ≤ length now.args.certs.now;
+  cert_wr-measure = λ now. length now.args.certs - now.j;
+}
+
+abbrev pub tls_server-encrypt_records_chunked {𝓁} :
+    given.tls_server-encrypt_records_chunked-given {𝓁, _}
+tls_server-encrypt_records_chunked = record {
+  enc_ch = λ now. now.off ≤ length now.args.data.now;
+  enc_ch-measure = λ now. length now.args.data - now.off;
+}
+
+abbrev pub tls_server-tls_server_handshake {𝓁} : given.tls_server-tls_server_handshake-given {𝓁, _}
+tls_server-tls_server_handshake = record {
+  srv_pk = λ now. now.i ≤ 32;
+  srv_pk-measure = λ now. 32 - now.i;
+}
+
+abbrev pub tls_server-impl-TlsServerSession-encrypt_app_and_close {𝓁} :
+    given.tls_server-impl-TlsServerSession-encrypt_app_and_close-given {𝓁, _}
+tls_server-impl-TlsServerSession-encrypt_app_and_close = record {
+  eac_out = λ now. now.oi ≤ length now.self.old.out;
+  eac_out-measure = λ now. length now.self.out - now.oi;
+}
+
+abbrev pub tls_server-impl-TlsServerSession-drain_handshake {𝓁} :
+    given.tls_server-impl-TlsServerSession-drain_handshake-given {𝓁, _}
+tls_server-impl-TlsServerSession-drain_handshake = record {
+  srv_dh = λ now. (now.guard ≤ 16) × TlsServerInv now.self.old;
+  srv_dh-measure = λ now. 16 - now.guard;
+}
+
+abbrev pub tls_server-impl-TlsServerSession-drain_post_handshake {𝓁} :
+    given.tls_server-impl-TlsServerSession-drain_post_handshake-given {𝓁, _}
+tls_server-impl-TlsServerSession-drain_post_handshake = record {
+  srv_ph = λ now. (now.guard ≤ 16) × TlsServerInv now.self.old;
+  srv_ph-measure = λ now. 16 - now.guard;
+}
+
+abbrev pub tls_server-impl-TlsServerSession-feed {𝓁} :
+    given.tls_server-impl-TlsServerSession-feed-given {𝓁, _}
+tls_server-impl-TlsServerSession-feed = record {
+  srv_fd = λ now. (now.off ≤ length now.args.data.now) × TlsServerInv now.self.old;
+  srv_fd-measure = λ now. length now.args.data - now.off;
+}

@@ -1,0 +1,603 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+use Rattle.endgate_formats.crate.given as given
+from Rattle.core.specs.Text.Str use IsBoundary
+from Rattle.format.specs.Deflate use copy_back
+from RattleGenerated.Prelude use None, Some
+from native.List use get_or
+use Rattle.endgate_formats.specs as specs
+from RattleGenerated.Prelude use
+    [], drop, leb, length, take, true, ◌&&◌, ◌+◌, ◌++◌, ◌-◌, ◌∷◌, ◌<◌, ◌≡◌, ◌≤◌, ℕ, ⊤
+
+abbrev pub time-skip_hspace {𝓁} : given.time-skip_hspace-given {𝓁, _}
+time-skip_hspace = record {
+  ws = λ now.
+    (now.i ≤ length now.bytes.now)
+    × (specs.skip_hspace (drop now.i now.bytes.now) ≡ specs.skip_hspace now.bytes.now);
+  ws-measure = λ now. length now.bytes - now.i;
+}
+
+abbrev pub json-JsonValue-impl-Drop-drop-size {𝓁} : given.json-JsonValue-impl-Drop-drop-size-type {𝓁}
+json-JsonValue-impl-Drop-drop-size = specs.json_size
+
+abbrev pub json-impl-Clone-for-JsonValue-clone-size {𝓁} : given.json-impl-Clone-for-JsonValue-clone-size-type {𝓁}
+json-impl-Clone-for-JsonValue-clone-size self = specs.json_size self.now
+
+abbrev pub json-impl-Clone-for-JsonValue-clone {𝓁} : given.json-impl-Clone-for-JsonValue-clone-given {𝓁, _}
+json-impl-Clone-for-JsonValue-clone = record {
+  clone_arr = λ now.
+    (now.i ≤ length now.slice.now)
+    × (now.out ≡ take now.i now.slice.now);
+  clone_arr-measure = λ now. length now.slice - now.i;
+  clone_obj = λ now.
+    (now.i ≤ length now.slice.now)
+    × (now.out ≡ take now.i now.slice.now);
+  clone_obj-measure = λ now. length now.slice - now.i;
+}
+
+abbrev pub json-impl-PartialEq-for-JsonValue-eq-size {𝓁} : given.json-impl-PartialEq-for-JsonValue-eq-size-type {𝓁}
+json-impl-PartialEq-for-JsonValue-eq-size self _ = specs.json_size self.now
+
+abbrev pub json-impl-PartialEq-for-JsonValue-eq {𝓁} : given.json-impl-PartialEq-for-JsonValue-eq-given {𝓁, _}
+json-impl-PartialEq-for-JsonValue-eq = record {
+  eq_arr = λ now.
+    (now.i ≤ length now.sa.now)
+    × (length now.sa.now ≡ length now.sb.now)
+    × (specs.json_slice_eq now.sa.now now.sb.now
+       ≡ specs.json_slice_eq (drop now.i now.sa.now) (drop now.i now.sb.now));
+  eq_arr-measure = λ now. length now.sa - now.i;
+  eq_obj = λ now.
+    (now.i ≤ length now.sa.now)
+    × (length now.sa.now ≡ length now.sb.now)
+    × (specs.json_obj_slice_eq now.sa.now now.sb.now
+       ≡ specs.json_obj_slice_eq (drop now.i now.sa.now) (drop now.i now.sb.now));
+  eq_obj-measure = λ now. length now.sa - now.i;
+}
+
+abbrev pub json-impl-JsonValue-get {𝓁} : given.json-impl-JsonValue-get-given {𝓁, _}
+json-impl-JsonValue-get = record {
+  lookup = λ now.
+    (now.i ≤ length now.slice.now)
+    × (specs.assoc_json_get now.slice.now now.args.key.now
+       ≡ specs.assoc_json_get (drop now.i now.slice.now) now.args.key.now);
+  lookup-measure = λ now. length now.slice - now.i;
+}
+
+abbrev pub json-push_u64_fuel-size {𝓁} : given.json-push_u64_fuel-size-type {𝓁}
+json-push_u64_fuel-size fuel _ _ = fuel
+
+abbrev pub json-push_escaped_str {𝓁} : given.json-push_escaped_str-given {𝓁, _}
+json-push_escaped_str = record {
+  escape_loop = λ now.
+    now.out.old ++ specs.escape_json_bytes now.chars
+    ≡ now.args.out.old ++ specs.escape_json_bytes now.args.s.now;
+  escape_loop-measure = λ now. length now.chars;
+}
+
+abbrev pub json-write_json-size {𝓁} : given.json-write_json-size-type {𝓁}
+json-write_json-size val _ = specs.json_size val.now
+
+abbrev pub json-write_json {𝓁} : given.json-write_json-given {𝓁, _}
+json-write_json = record {
+  arr_items = λ now.
+    (now.idx ≤ length now.slice.now)
+    × (now.out.old
+       ≡ (now.args.out.old ++ [ 91 ])
+         ++ specs.join_comma (specs.encode_json_slice (take now.idx now.slice.now)));
+  arr_items-measure = λ now. length now.slice - now.idx;
+  obj_items = λ now.
+    (now.idx ≤ length now.slice.now)
+    × (now.out.old
+       ≡ (now.args.out.old ++ [ 123 ])
+         ++ specs.join_comma (specs.encode_json_obj_slice (take now.idx now.slice.now)));
+  obj_items-measure = λ now. length now.slice - now.idx;
+}
+
+abbrev pub json-skip_json_ws {𝓁} : given.json-skip_json_ws-given {𝓁, _}
+json-skip_json_ws = record {
+  ws = λ now.
+    (now.args.pos ≤ now.p)
+    × (now.p ≤ length now.bytes.now)
+    × (specs.skip_json_ws_list (drop now.p now.bytes.now)
+       ≡ specs.skip_json_ws_list (drop now.args.pos now.bytes.now));
+  ws-measure = λ now. length now.bytes - now.p;
+}
+
+abbrev pub json-parse_json_string {𝓁} : given.json-parse_json_string-given {𝓁, _}
+json-parse_json_string = record {
+  str_loop = λ now.
+    (now.args.start < now.pos)
+    × (now.pos ≤ length now.bytes.now);
+  str_loop-measure = λ now. length now.bytes - now.pos;
+}
+
+abbrev pub json-parse_json_number {𝓁} : given.json-parse_json_number-given {𝓁, _}
+json-parse_json_number = record {
+  int_digits = λ now.
+    (now.args.start < now.pos)
+    × (now.digits_start ≤ now.pos)
+    × (now.pos ≤ length now.bytes.now);
+  int_digits-measure = λ now. length now.bytes - now.pos;
+  frac_digits = λ now.
+    (now.args.start < now.pos)
+    × (now.pos ≤ length now.bytes.now);
+  frac_digits-measure = λ now. length now.bytes - now.pos;
+  exp_digits = λ now.
+    (now.args.start < now.pos)
+    × (now.pos ≤ length now.bytes.now);
+  exp_digits-measure = λ now. length now.bytes - now.pos;
+  acc_int = λ now.
+    (now.digits_start ≤ now.idx)
+    × (now.idx ≤ now.digits_end)
+    × (now.digits_end ≤ length now.bytes.now);
+  acc_int-measure = λ now. now.digits_end - now.idx;
+}
+
+abbrev pub json-parse_json_value-size {𝓁} : given.json-parse_json_value-size-type {𝓁}
+json-parse_json_value-size _ _ depth = 129 - depth
+
+abbrev pub json-parse_json_value {𝓁} : given.json-parse_json_value-given {𝓁, _}
+json-parse_json_value = record {
+  arr_loop = λ now.
+    (now.args.pos ≤ now.p)
+    × (now.p < now.cur)
+    × (now.cur ≤ length now.bytes.now)
+    × (now.args.depth < 128)
+    × (specs.json_slice_depth now.items + now.args.depth + 1 ≤ 128);
+  arr_loop-measure = λ now. length now.bytes - now.cur;
+  obj_loop = λ now.
+    (now.args.pos ≤ now.p)
+    × (now.p < now.cur)
+    × (now.cur ≤ length now.bytes.now)
+    × (now.args.depth < 128)
+    × (specs.json_obj_slice_depth now.entries + now.args.depth + 1 ≤ 128);
+  obj_loop-measure = λ now. length now.bytes - now.cur;
+}
+
+abbrev pub toml-TomlValue-impl-Drop-drop-size {𝓁} : given.toml-TomlValue-impl-Drop-drop-size-type {𝓁}
+toml-TomlValue-impl-Drop-drop-size = specs.toml_size
+
+abbrev pub toml-impl-Clone-for-TomlValue-clone-size {𝓁} : given.toml-impl-Clone-for-TomlValue-clone-size-type {𝓁}
+toml-impl-Clone-for-TomlValue-clone-size self = specs.toml_size self.now
+
+abbrev pub toml-impl-Clone-for-TomlValue-clone {𝓁} : given.toml-impl-Clone-for-TomlValue-clone-given {𝓁, _}
+toml-impl-Clone-for-TomlValue-clone = record {
+  clone_arr = λ now.
+    (now.i ≤ length now.slice.now)
+    × (now.out ≡ take now.i now.slice.now);
+  clone_arr-measure = λ now. length now.slice - now.i;
+  clone_tbl = λ now.
+    (now.i ≤ length now.slice.now)
+    × (now.out ≡ take now.i now.slice.now);
+  clone_tbl-measure = λ now. length now.slice - now.i;
+}
+
+abbrev pub toml-impl-PartialEq-for-TomlValue-eq-size {𝓁} : given.toml-impl-PartialEq-for-TomlValue-eq-size-type {𝓁}
+toml-impl-PartialEq-for-TomlValue-eq-size self _ = specs.toml_size self.now
+
+abbrev pub toml-impl-PartialEq-for-TomlValue-eq {𝓁} : given.toml-impl-PartialEq-for-TomlValue-eq-given {𝓁, _}
+toml-impl-PartialEq-for-TomlValue-eq = record {
+  eq_arr = λ now.
+    (now.i ≤ length now.sa.now)
+    × (length now.sa.now ≡ length now.sb.now)
+    × (specs.toml_slice_eq now.sa.now now.sb.now
+       ≡ specs.toml_slice_eq (drop now.i now.sa.now) (drop now.i now.sb.now));
+  eq_arr-measure = λ now. length now.sa - now.i;
+  eq_tbl = λ now.
+    (now.i ≤ length now.sa.now)
+    × (length now.sa.now ≡ length now.sb.now)
+    × (specs.toml_tbl_slice_eq now.sa.now now.sb.now
+       ≡ specs.toml_tbl_slice_eq (drop now.i now.sa.now) (drop now.i now.sb.now));
+  eq_tbl-measure = λ now. length now.sa - now.i;
+}
+
+abbrev pub toml-impl-TomlValue-get {𝓁} : given.toml-impl-TomlValue-get-given {𝓁, _}
+toml-impl-TomlValue-get = record {
+  lookup = λ now.
+    (now.i ≤ length now.slice.now)
+    × (specs.assoc_toml_get now.slice.now now.args.key.now
+       ≡ specs.assoc_toml_get (drop now.i now.slice.now) now.args.key.now);
+  lookup-measure = λ now. length now.slice - now.i;
+}
+
+abbrev pub toml-compute_line_at {𝓁} : given.toml-compute_line_at-given {𝓁, _}
+toml-compute_line_at = record {
+  lines = λ now.
+    (now.i ≤ now.args.pos)
+    × (now.args.pos ≤ length now.bytes.now)
+    × (1 ≤ now.line)
+    × (now.line ≤ now.i + 1)
+    × (now.line ≡ 1 + specs.count_newlines (take now.i now.bytes.now));
+  lines-measure = λ now. now.args.pos - now.i;
+}
+
+abbrev pub toml-skip_hspace {𝓁} : given.toml-skip_hspace-given {𝓁, _}
+toml-skip_hspace = record {
+  hs = λ now.
+    (now.args.pos ≤ now.p)
+    × (now.p ≤ length now.bytes.now);
+  hs-measure = λ now. length now.bytes - now.p;
+}
+
+abbrev pub toml-skip_comment {𝓁} : given.toml-skip_comment-given {𝓁, _}
+toml-skip_comment = record {
+  cmt = λ now.
+    (now.args.pos < now.p)
+    × (now.p ≤ length now.bytes.now);
+  cmt-measure = λ now. length now.bytes - now.p;
+}
+
+abbrev pub toml-skip_ws_and_comments {𝓁} : given.toml-skip_ws_and_comments-given {𝓁, _}
+toml-skip_ws_and_comments = record {
+  wsc = λ now.
+    (now.args.pos ≤ now.p)
+    × (now.p ≤ length now.bytes.now);
+  wsc-measure = λ now. length now.bytes - now.p;
+}
+
+abbrev pub toml-parse_unicode_escape {𝓁} : given.toml-parse_unicode_escape-given {𝓁, _}
+toml-parse_unicode_escape = record {
+  hex_digits = λ now.
+    (now.i ≤ now.args.count)
+    × (now.args.pos + now.args.count ≤ length now.bytes.now);
+  hex_digits-measure = λ now. now.args.count - now.i;
+}
+
+abbrev pub toml-parse_basic_string {𝓁} : given.toml-parse_basic_string-given {𝓁, _}
+toml-parse_basic_string = record {
+  bstr = λ now.
+    (now.args.start < now.pos)
+    × (now.pos ≤ length now.bytes.now);
+  bstr-measure = λ now. length now.bytes - now.pos;
+}
+
+abbrev pub toml-parse_literal_string {𝓁} : given.toml-parse_literal_string-given {𝓁, _}
+toml-parse_literal_string = record {
+  lstr = λ now.
+    (now.args.start < now.pos)
+    × (now.pos ≤ length now.bytes.now);
+  lstr-measure = λ now. length now.bytes - now.pos;
+}
+
+abbrev pub toml-parse_key_segment {𝓁} : given.toml-parse_key_segment-given {𝓁, _}
+toml-parse_key_segment = record {
+  bare = λ now.
+    (now.args.pos < now.p)
+    × (now.p ≤ length now.bytes.now);
+  bare-measure = λ now. length now.bytes - now.p;
+}
+
+abbrev pub toml-parse_dotted_key {𝓁} : given.toml-parse_dotted_key-given {𝓁, _}
+toml-parse_dotted_key = record {
+  segments = λ now.
+    (now.args.pos < now.cur)
+    × (now.cur ≤ length now.bytes.now)
+    × (1 ≤ length now.path)
+    × (now.args.base_depth + length now.path ≤ 65);
+  segments-measure = λ now. length now.bytes - now.cur;
+}
+
+abbrev pub toml-parse_toml_integer {𝓁} : given.toml-parse_toml_integer-given {𝓁, _}
+toml-parse_toml_integer = record {
+  num_loop = λ now.
+    (now.args.start ≤ now.first_pos)
+    × (now.first_pos ≤ now.pos)
+    × (now.pos ≤ length now.bytes.now)
+    × (now.digit_count ≤ now.pos)
+    × (now.digit_count ≡ 0 → now.pos ≡ now.first_pos)
+    × (0 < now.digit_count → now.first_pos < now.pos);
+  num_loop-measure = λ now. length now.bytes - now.pos;
+}
+
+abbrev pub toml-path_matches_prefix {𝓁} : given.toml-path_matches_prefix-given {𝓁, _}
+toml-path_matches_prefix = record {
+  cmp_base = λ now.
+    (now.i ≤ length now.base.now)
+    × (length now.base.now ≤ length now.cand.now)
+    × (length now.cand.now - length now.base.now ≡ now.args.rel_len);
+  cmp_base-measure = λ now. length now.base - now.i;
+  cmp_rel = λ now.
+    (now.j ≤ now.args.rel_len)
+    × (now.args.rel_len ≤ length now.rel.now)
+    × (length now.base.now ≤ length now.cand.now)
+    × (length now.cand.now - length now.base.now ≡ now.args.rel_len);
+  cmp_rel-measure = λ now. now.args.rel_len - now.j;
+}
+
+abbrev pub toml-make_prefix_vec {𝓁} : given.toml-make_prefix_vec-given {𝓁, _}
+toml-make_prefix_vec = record {
+  cp_base = λ now. now.i ≤ length now.base.now;
+  cp_base-measure = λ now. length now.base - now.i;
+  cp_rel = λ now.
+    (now.j ≤ now.args.rel_len)
+    × (now.args.rel_len ≤ length now.rel.now);
+  cp_rel-measure = λ now. now.args.rel_len - now.j;
+}
+
+abbrev pub toml-find_meta_index {𝓁} : given.toml-find_meta_index-given {𝓁, _}
+toml-find_meta_index = record {
+  find_meta = λ now.
+    (now.i ≤ length now.metas.now)
+    × (now.args.rel_len ≤ length now.rel.now);
+  find_meta-measure = λ now. length now.metas - now.i;
+}
+
+abbrev pub toml-check_and_record_header_metas {𝓁} : given.toml-check_and_record_header_metas-given {𝓁, _}
+toml-check_and_record_header_metas = record {
+  hdr_prefixes = λ now.
+    (1 ≤ now.plen)
+    × (now.plen ≤ length now.hdr_path.now)
+    × (now.args.err_pos ≤ length now.bytes.now);
+  hdr_prefixes-measure = λ now. length now.hdr_path - now.plen;
+}
+
+abbrev pub toml-check_and_record_assign_metas {𝓁} : given.toml-check_and_record_assign_metas-given {𝓁, _}
+toml-check_and_record_assign_metas = record {
+  base_prefixes = λ now.
+    (now.b_idx ≤ length now.base_path.now)
+    × (now.args.err_pos ≤ length now.bytes.now);
+  base_prefixes-measure = λ now. length now.base_path - now.b_idx;
+  rel_prefixes = λ now.
+    (1 ≤ now.r_plen)
+    × (now.r_plen ≤ length now.rel_path.now)
+    × (now.args.err_pos ≤ length now.bytes.now);
+  rel_prefixes-measure = λ now. length now.rel_path - now.r_plen;
+}
+
+abbrev pub toml-find_toml_entry {𝓁} : given.toml-find_toml_entry-given {𝓁, _}
+toml-find_toml_entry = record {
+  find_e = λ now. now.i ≤ length now.entries.now;
+  find_e-measure = λ now. length now.entries - now.i;
+}
+
+abbrev pub toml-ensure_table_path-size {𝓁} : given.toml-ensure_table_path-size-type {𝓁}
+toml-ensure_table_path-size _ hdr_path idx _ _ = length hdr_path.now - idx
+
+abbrev pub toml-insert_toml_at_path-size {𝓁} : given.toml-insert_toml_at_path-size-type {𝓁}
+toml-insert_toml_at_path-size _ base_path base_idx rel_path rel_idx _ _ _ =
+    (length base_path.now - base_idx) + (length rel_path.now - rel_idx)
+
+abbrev pub toml-check_no_dup_after {𝓁} : given.toml-check_no_dup_after-given {𝓁, _}
+toml-check_no_dup_after = record {
+  suffix_chk = λ now.
+    (now.args.start_idx ≤ now.i)
+    × (now.i ≤ length now.entries.now)
+    × (specs.key_absent_list (drop now.args.start_idx now.entries.now) now.args.key.now
+       ≡ specs.key_absent_list (drop now.i now.entries.now) now.args.key.now);
+  suffix_chk-measure = λ now. length now.entries - now.i;
+}
+
+abbrev pub toml-check_toml_wf-size {𝓁} : given.toml-check_toml_wf-size-type {𝓁}
+toml-check_toml_wf-size val _ = specs.toml_size val.now
+
+abbrev pub toml-check_toml_wf {𝓁} : given.toml-check_toml_wf-given {𝓁, _}
+toml-check_toml_wf = record {
+  wf_arr = λ now.
+    (now.i ≤ length now.slice.now)
+    × (now.args.depth ≤ 64)
+    × (specs.toml_slice_wf now.slice.now (now.args.depth + 1)
+       ≡ specs.toml_slice_wf (drop now.i now.slice.now) (now.args.depth + 1));
+  wf_arr-measure = λ now. length now.slice - now.i;
+  wf_tbl = λ now.
+    (now.i ≤ length now.slice.now)
+    × (now.args.depth ≤ 64)
+    × (specs.toml_pairs_slice_wf now.slice.now (now.args.depth + 1)
+       ≡ specs.toml_pairs_slice_wf (drop now.i now.slice.now) (now.args.depth + 1));
+  wf_tbl-measure = λ now. length now.slice - now.i;
+}
+
+abbrev pub toml-parse_toml_value-size {𝓁} : given.toml-parse_toml_value-size-type {𝓁}
+toml-parse_toml_value-size _ _ depth = 65 - depth
+
+abbrev pub toml-parse_toml_value {𝓁} : given.toml-parse_toml_value-given {𝓁, _}
+toml-parse_toml_value = record {
+  arr_elems = λ now.
+    (now.args.pos ≤ now.p)
+    × (now.p < now.cur)
+    × (now.cur ≤ length now.bytes.now)
+    × (now.args.depth < 64);
+  arr_elems-measure = λ now. length now.bytes - now.cur;
+  inline_entries = λ now.
+    (now.args.pos ≤ now.p)
+    × (now.p < now.cur)
+    × (now.cur ≤ length now.bytes.now)
+    × (now.args.depth < 64);
+  inline_entries-measure = λ now. length now.bytes - now.cur;
+}
+
+abbrev pub toml-parse_toml {𝓁} : given.toml-parse_toml-given {𝓁, _}
+toml-parse_toml = record {
+  doc_loop = λ now. now.pos ≤ length now.bytes.now;
+  doc_loop-measure = λ now. length now.bytes - now.pos;
+}
+
+abbrev pub crc32-crc32_with_poly {𝓁} : given.crc32-crc32_with_poly-given {𝓁, _}
+crc32-crc32_with_poly = record {
+  bytes = λ now.
+    (now.idx ≤ length now.input.now)
+    × (specs.crc32_update now.poly now.crc (drop now.idx now.input.now)
+      ≡ specs.crc32_update now.poly 0xffffffff now.input.now);
+  bytes-measure = λ now. length now.input - now.idx;
+}
+
+abbrev pub crc32-crc32c_update_raw {𝓁} : given.crc32-crc32c_update_raw-given {𝓁, _}
+crc32-crc32c_update_raw = record {
+  chunk8 = λ now.
+    (now.idx ≤ now.len)
+    × (specs.crc32_update specs.poly_castagnoli now.crc (drop now.idx now.args.input.now)
+      ≡ specs.crc32_update specs.poly_castagnoli now.args.crc now.args.input.now);
+  chunk8-measure = λ now. now.len - now.idx;
+  tail = λ now.
+    (now.idx ≤ now.len)
+    × (specs.crc32_update specs.poly_castagnoli now.crc (drop now.idx now.args.input.now)
+      ≡ specs.crc32_update specs.poly_castagnoli now.args.crc now.args.input.now);
+  tail-measure = λ now. now.len - now.idx;
+}
+
+abbrev pub deflate_raw-raw_inflate_bounded {𝓁} : given.deflate_raw-raw_inflate_bounded-given {𝓁, _}
+deflate_raw-raw_inflate_bounded = record {
+  grow = λ now. now.capacity ≤ now.max_decompressed;
+  grow-measure = λ now. now.max_decompressed - now.capacity;
+}
+
+abbrev pub snappy-snappy_copy_back {𝓁} : given.snappy-snappy_copy_back-given {𝓁, _}
+snappy-snappy_copy_back = record {
+  copy_loop = λ now.
+    (now.k ≤ now.copy_len)
+    × (length now.out.old ≡ length now.args.out.old + now.k)
+    × (copy_back (now.copy_len - now.k) now.offset now.out.old
+        ≡ copy_back now.copy_len now.offset now.args.out.old);
+  copy_loop-measure = λ now. now.copy_len - now.k;
+}
+
+abbrev pub snappy-snappy_decompress {𝓁} : given.snappy-snappy_decompress-given {𝓁, _}
+snappy-snappy_decompress = record {
+  decode_loop = λ now.
+    (length now.out ≤ now.declared_len)
+    × (specs.snappy_decode_body (length now.rem.now) now.declared_len now.rem.now now.out
+        ≡ specs.snappy_decode_body (length now.body.now) now.declared_len now.body.now []);
+  decode_loop-measure = λ now. length now.rem;
+}
+
+abbrev pub snappy-find_match_len {𝓁} : given.snappy-find_match_len-given {𝓁, _}
+snappy-find_match_len = record {
+  match_loop = λ now.
+    (now.m ≤ 64)
+    × (now.pos + now.m ≤ length now.input.now)
+    × ((k : ℕ) → now.pos ≤ k → k < now.pos + now.m →
+        get_or now.input.now k 0 ≡ get_or now.input.now (k - (now.pos - now.cand)) 0);
+  match_loop-measure = λ now. 64 - now.m;
+}
+
+abbrev pub snappy-snappy_compress_append {𝓁} : given.snappy-snappy_compress_append-given {𝓁, _}
+snappy-snappy_compress_append = record {
+  lz_loop = λ now.
+    (length now.table ≡ 4096)
+    × (now.lit_start ≤ now.pos)
+    × (now.pos ≤ now.n)
+    × (length now.args.out.old ≤ length now.out.old)
+    × (take (length now.args.out.old) now.out.old ≡ now.args.out.old)
+    × specs.SnappyDecodesTo now.n (drop (length now.args.out.old) now.out.old) (take now.lit_start now.input.now);
+  lz_loop-measure = λ now. now.n - now.pos;
+}
+
+abbrev pub batch-joined_len {𝓁} : given.batch-joined_len-given {𝓁, _}
+batch-joined_len = record {
+  jlen_loop = λ now. now.i ≤ length now.args.frames.now;
+  jlen_loop-measure = λ now. length now.args.frames - now.i;
+}
+
+abbrev pub batch-join_into {𝓁} : given.batch-join_into-given {𝓁, _}
+batch-join_into = record {
+  join_loop = λ now.
+    specs.prepend_opt now.out.old (specs.spec_join_frames now.rem.now)
+    ≡ specs.prepend_opt now.args.out.old (specs.spec_join_frames now.args.frames.now);
+  join_loop-measure = λ now. length now.rem;
+}
+
+abbrev pub batch-split {𝓁} : given.batch-split-given {𝓁, _}
+batch-split = record {
+  split_loop = λ now.
+    (length now.frames ≤ 4096)
+    × (specs.prepend_frames now.frames (specs.spec_split_rem (4096 - length now.frames) now.rem.now)
+        ≡ specs.spec_split_rem 4096 now.batch.now);
+  split_loop-measure = λ now. length now.rem;
+}
+
+abbrev pub gzip-find_zero_in {𝓁} : given.gzip-find_zero_in-given {𝓁, _}
+gzip-find_zero_in = record {
+  nul_scan = λ now.
+    (now.args.start ≤ now.i)
+    × (now.i ≤ now.args.end)
+    × (specs.find_zero_rem now.args.bytes.now now.i (now.args.end - now.i)
+       ≡ specs.find_zero_rem now.args.bytes.now now.args.start (now.args.end - now.args.start));
+  nul_scan-measure = λ now. now.args.end - now.i;
+}
+
+abbrev pub levels-trim_ascii_str {𝓁} : given.levels-trim_ascii_str-given {𝓁, _}
+levels-trim_ascii_str = record {
+  trim_l = λ now.
+    (now.start ≤ now.len)
+    × IsBoundary now.args.s.now now.start
+    × (specs.trim_left_idx now.args.s.now now.start (now.len - now.start)
+       ≡ specs.trim_left_idx now.args.s.now 0 now.len);
+  trim_l-measure = λ now. now.len - now.start;
+  trim_r = λ now.
+    (now.start ≤ now.end)
+    × (now.end ≤ now.len)
+    × IsBoundary now.args.s.now now.end
+    × (specs.trim_right_idx now.args.s.now now.start (now.end - now.start)
+       ≡ specs.trim_right_idx now.args.s.now now.start (now.len - now.start));
+  trim_r-measure = λ now. now.end - now.start;
+}
+
+abbrev pub levels-find_byte_from {𝓁} : given.levels-find_byte_from-given {𝓁, _}
+levels-find_byte_from = record {
+  find_b = λ now.
+    (now.args.start ≤ now.i)
+    × (now.i ≤ length now.args.bytes.now)
+    × (specs.find_byte_rem now.args.bytes.now now.args.target now.i (length now.args.bytes.now - now.i)
+       ≡ specs.find_byte_rem now.args.bytes.now now.args.target now.args.start (length now.args.bytes.now - now.args.start));
+  find_b-measure = λ now. length now.args.bytes - now.i;
+}
+
+abbrev pub levels-contains_double_colon {𝓁} : given.levels-contains_double_colon-given {𝓁, _}
+levels-contains_double_colon = record {
+  dc_scan = λ now.
+    (now.i ≤ now.limit)
+    × (specs.has_double_colon_from now.args.bytes.now now.i (now.limit - now.i)
+       ≡ specs.has_double_colon_from now.args.bytes.now 0 now.limit);
+  dc_scan-measure = λ now. now.limit - now.i;
+}
+
+abbrev pub levels-impl-Levels-parse {𝓁} : given.levels-impl-Levels-parse-given {𝓁, _}
+levels-impl-Levels-parse = record {
+  parse_items = λ now.
+    specs.parse_levels_fuel (length now.rest.now) now.rest.now now.levels
+    ≡ specs.parse_levels now.args.spec.now;
+  parse_items-measure = λ now. length now.rest.now;
+}
+
+abbrev pub levels-impl-Levels-allows {𝓁} : given.levels-impl-Levels-allows-given {𝓁, _}
+levels-impl-Levels-allows = record {
+  rfind_logger = λ now.
+    (now.i ≤ length now.entries.now)
+    × (now.matched ≡ None)
+    × (specs.rfind_logger_prefix now.entries.now now.args.logger.now now.i
+       ≡ specs.rfind_logger_prefix now.entries.now now.args.logger.now (length now.entries.now));
+  rfind_logger-measure = λ now. now.i;
+}
+
+abbrev pub levels-impl-Levels-most_verbose {𝓁} : given.levels-impl-Levels-most_verbose-given {𝓁, _}
+levels-impl-Levels-most_verbose = record {
+  max_loop = λ now.
+    (now.i ≤ length now.entries.now)
+    × (specs.most_verbose_acc (drop now.i now.entries.now) now.best
+       ≡ specs.most_verbose_acc now.entries.now now.args.self.now.default);
+  max_loop-measure = λ now. length now.entries - now.i;
+}
+
+abbrev pub logfmt-rfind_slash {𝓁} : given.logfmt-rfind_slash-given {𝓁, _}
+logfmt-rfind_slash = record {
+  slash_scan = λ now.
+    (now.i ≤ length now.args.bytes.now)
+    × (specs.rfind_slash_prefix now.args.bytes.now now.i
+       ≡ specs.rfind_slash_prefix now.args.bytes.now (length now.args.bytes.now));
+  slash_scan-measure = λ now. now.i;
+}
+
+abbrev pub logfmt-render_mc_formatting {𝓁} : given.logfmt-render_mc_formatting-given {𝓁, _}
+logfmt-render_mc_formatting = record {
+  mc_lp = λ now. now.i ≤ length now.b.now;
+  mc_lp-measure = λ now. length now.b - now.i;
+}
+
+abbrev pub fmt-push_u64_dec_step-size {𝓁} : given.fmt-push_u64_dec_step-size-type {𝓁}
+fmt-push_u64_dec_step-size _ _ fuel = fuel
+
+abbrev pub fmt-format_ip_port {𝓁} : given.fmt-format_ip_port-given {𝓁, _}
+fmt-format_ip_port = record {
+  v6g = λ now. now.g ≤ 8;
+  v6g-measure = λ now. 8 - now.g;
+}

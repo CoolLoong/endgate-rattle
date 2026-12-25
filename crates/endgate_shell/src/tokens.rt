@@ -1,0 +1,81 @@
+use core::marker::Model;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Token {
+    Wake,
+    Timer,
+    Listen,
+    ClientUdp,
+    SignalFd,
+    SignalConn(u32),
+    LegUdp(u32),
+    LegTcp(u32),
+    PingTcp(u32),
+    QueryUdp,
+}
+
+impl Model for Token {
+    ghost Value = { specs.TokenModel };
+    ghost Wake = { specs.TokWake };
+    ghost Timer = { specs.TokTimer };
+    ghost Listen = { specs.TokListen };
+    ghost ClientUdp = { specs.TokClientUdp };
+    ghost SignalFd = { specs.TokSignalFd };
+    ghost SignalConn = { λ s. specs.TokSignalConn s };
+    ghost LegUdp = { λ s. specs.TokLegUdp s };
+    ghost LegTcp = { λ s. specs.TokLegTcp s };
+    ghost PingTcp = { λ s. specs.TokPingTcp s };
+    ghost QueryUdp = { specs.TokQueryUdp };
+}
+
+const TWO32: u64 = 4_294_967_296;
+const TAG_WAKE: u64 = 1;
+const TAG_TIMER: u64 = 2;
+const TAG_LISTEN: u64 = 3;
+const TAG_CLIENT_UDP: u64 = 4;
+const TAG_SIGNAL_FD: u64 = 5;
+const TAG_SIGNAL_CONN: u64 = 6;
+const TAG_LEG_UDP: u64 = 7;
+const TAG_LEG_TCP: u64 = 8;
+const TAG_PING_TCP: u64 = 9;
+const TAG_QUERY_UDP: u64 = 10;
+
+#[total]
+pub const fn encode_token(t: Token) -> u64
+    ensures exact { result ≡ specs.encode_token t }
+    ensures roundtrip { specs.decode_token result ≡ Some t }
+{
+    match t {
+        Token::Wake => TAG_WAKE * TWO32,
+        Token::Timer => TAG_TIMER * TWO32,
+        Token::Listen => TAG_LISTEN * TWO32,
+        Token::ClientUdp => TAG_CLIENT_UDP * TWO32,
+        Token::SignalFd => TAG_SIGNAL_FD * TWO32,
+        Token::SignalConn(slot) => TAG_SIGNAL_CONN * TWO32 + (slot as u64),
+        Token::LegUdp(slot) => TAG_LEG_UDP * TWO32 + (slot as u64),
+        Token::LegTcp(slot) => TAG_LEG_TCP * TWO32 + (slot as u64),
+        Token::PingTcp(slot) => TAG_PING_TCP * TWO32 + (slot as u64),
+        Token::QueryUdp => TAG_QUERY_UDP * TWO32,
+    }
+}
+
+#[total]
+pub const fn decode_token(raw: u64) -> Option<Token>
+    ensures { result ≡ specs.decode_token raw }
+{
+    let tag = raw / TWO32;
+    let slot = (raw % TWO32) as u32;
+    match (tag, slot) {
+        (TAG_WAKE, 0) => Some(Token::Wake),
+        (TAG_TIMER, 0) => Some(Token::Timer),
+        (TAG_LISTEN, 0) => Some(Token::Listen),
+        (TAG_CLIENT_UDP, 0) => Some(Token::ClientUdp),
+        (TAG_SIGNAL_FD, 0) => Some(Token::SignalFd),
+        (TAG_SIGNAL_CONN, s) => Some(Token::SignalConn(s)),
+        (TAG_LEG_UDP, s) => Some(Token::LegUdp(s)),
+        (TAG_LEG_TCP, s) => Some(Token::LegTcp(s)),
+        (TAG_PING_TCP, s) => Some(Token::PingTcp(s)),
+        (TAG_QUERY_UDP, 0) => Some(Token::QueryUdp),
+        _ => None,
+    }
+}

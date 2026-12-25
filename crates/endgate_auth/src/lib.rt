@@ -1,0 +1,33 @@
+#![targets("x86_64-linux")]
+#![total]
+
+pub mod binding;
+pub mod jwks;
+pub mod jwt;
+pub mod online;
+pub mod request;
+pub mod token;
+pub mod verify;
+
+pub use binding::{
+    OfferCheck, OfferIdentity, OfferVerdict, verify_offer_binding, verify_offer_identity,
+};
+pub use jwks::{
+    DISCOVERY_URI, JwksSnapshot, parse_discovery_auth_uri, parse_jwks, parse_openid_config,
+    parse_rfc2822,
+};
+pub use jwt::{
+    DEFAULT_MAX_JWT_SIZE, ES384, JsonWebToken, decode_subject_public_key_info,
+    encode_subject_public_key_info,
+};
+pub use online::{NBF_SKEW_S, OnlineVerdict, lookup_kid, verify_online_token};
+pub use request::{
+    AUTH_FULL, AUTH_SELF_SIGNED, ConnectionRequest, MAX_CLIENT_DATA_SIZE,
+    build_server_handshake_jwt, clean_vhost, clone_client_data_object, encode_long_string,
+    read_long_string,
+};
+pub use token::{
+    AuthReject, AuthType, GameProfile, GameServerToken, MULTIPLAYER_AUDIENCE, VerifiedIdentity,
+    is_for_multiplayer,
+};
+pub use verify::verify_connection_request;

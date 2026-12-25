@@ -1,0 +1,132 @@
+use core::marker::Model;
+use core::mem;
+use std::collections::VecDeque;
+
+pub const COALESCE_MS: u64 = 50;
+
+#[derive(Drop)]
+pub struct IntervalledCounter {
+    interval_ms: u64,
+    entries: VecDeque<(u64, u64)>,
+    sum: u64,
+    ghost valid: { (0 < interval_ms) × (sum ≡ specs.sum_counts entries) },
+}
+
+impl Model for IntervalledCounter {
+    ghost Value = { specs.CounterModel };
+    ghost IntervalledCounter = {
+        λ interval_ms entries sum. record {
+            interval_ms = interval_ms;
+            entries = entries;
+            sum = sum;
+        }
+    };
+}
+
+fn evict_front(
+    mut entries: VecDeque<(u64, u64)>,
+    mut sum: u64,
+    interval_ms: u64,
+    now_ms: u64,
+) -> (VecDeque<(u64, u64)>, u64)
+    requires { sum ≡ specs.sum_counts entries }
+    ensures evicted { result.0 ≡ specs.evict_expired interval_ms now_ms entries }
+    ensures exact_sum { result.1 ≡ specs.sum_counts result.0 }
+{
+    'evict: while !entries.is_empty() {
+        let stop = match entries.front() {
+            Some(&(at_ms, _)) => !(now_ms >= at_ms && now_ms - at_ms >= interval_ms),
+            None => true,
+        };
+        if stop {
+            break;
+        }
+        if let Some((_, counted)) = entries.pop_front() {
+            sum -= counted;
+        }
+    }
+    (entries, sum)
+}
+
+fn push_or_coalesce(
+    mut entries: VecDeque<(u64, u64)>,
+    added: u64,
+    evicted_sum: u64,
+    now_ms: u64,
+) -> VecDeque<(u64, u64)>
+    requires {
+        (evicted_sum ≡ specs.sum_counts entries)
+        × (evicted_sum + added ≤ specs.U64_MAX_NAT)
+    }
+    ensures updated { result ≡ specs.coalesce_or_push now_ms added entries }
+    ensures exact_sum { specs.sum_counts result ≡ evicted_sum + added }
+{
+    let should_coalesce = match entries.back() {
+        Some(&(last_at, _)) => now_ms >= last_at && now_ms - last_at < COALESCE_MS,
+        None => false,
+    };
+    if should_coalesce {
+        if let Some((last_at, last_counted)) = entries.pop_back() {
+            entries.push_back((last_at, last_counted + added));
+        }
+    } else {
+        entries.push_back((now_ms, added));
+    }
+    entries
+}
+
+impl IntervalledCounter {
+    pub fn new(interval_ms: u64) -> IntervalledCounter
+        requires { 0 < interval_ms }
+        ensures exact { result ≡ specs.empty_counter interval_ms }
+        ensures invariant { (0 < result.interval_ms) × (result.sum ≡ specs.sum_counts result.entries) }
+    {
+        IntervalledCounter {
+            interval_ms,
+            entries: VecDeque::new(),
+            sum: 0,
+        }
+    }
+
+    pub fn update_and_add(&mut self, count: u64, now_ms: u64)
+        ensures step { self.new ≡ specs.counter_step self.old count now_ms }
+        ensures exact_sum { self.new.sum ≡ specs.sum_counts self.new.entries }
+        ensures pos_interval { 0 < self.new.interval_ms }
+    {
+        let prev_sum = self.sum;
+        self.sum = 0;
+        let taken = mem::replace(&mut self.entries, VecDeque::new());
+        let (evicted, evicted_sum) = evict_front(taken, prev_sum, self.interval_ms, now_ms);
+        let room = u64::MAX - evicted_sum;
+        let added = if count <= room { count } else { room };
+        let next_entries = push_or_coalesce(evicted, added, evicted_sum, now_ms);
+        self.entries = next_entries;
+        self.sum = evicted_sum + added;
+    }
+
+    pub fn sum(&self) -> u64
+        ensures exact { result ≡ self.now.sum }
+        ensures matches_entries { result ≡ specs.sum_counts self.now.entries }
+    {
+        self.sum
+    }
+
+    pub fn interval_ms(&self) -> u64
+        ensures exact { result ≡ self.now.interval_ms }
+        ensures positive { 0 < result }
+    {
+        self.interval_ms
+    }
+
+    pub fn entry_count(&self) -> usize
+        ensures { result ≡ length self.now.entries }
+    {
+        self.entries.len()
+    }
+
+    pub fn exceeds_rate_per_sec(&self, max_per_sec: u32) -> bool
+        ensures { result ≡ ltb (max_per_sec * self.now.interval_ms) (self.now.sum * 1000) }
+    {
+        (max_per_sec as u128) * (self.interval_ms as u128) < (self.sum as u128) * 1000
+    }
+}

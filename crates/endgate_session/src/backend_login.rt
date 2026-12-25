@@ -1,0 +1,183 @@
+use endgate_auth::{
+    AUTH_FULL, AUTH_SELF_SIGNED, DEFAULT_MAX_JWT_SIZE, ES384, GameProfile, JsonWebToken,
+    MULTIPLAYER_AUDIENCE, decode_subject_public_key_info, encode_long_string,
+    encode_subject_public_key_info,
+};
+use endgate_crypto::P384SigningKey;
+use endgate_formats::{JsonValue, to_json_string};
+use endgate_protocol::Bytes;
+
+const BACKEND_TOKEN_LIFETIME: i64 = 6 * 60 * 60;
+const MODERN_TOKEN_LIFETIME: i64 = 60 * 60;
+pub const MODERN_FORWARDING_DEFAULT: i64 = 1;
+pub const PLAYER_INFO_CLAIM: &str = "endgate:player_info";
+
+fn build_modern_forwarding_token(
+    proxy_key: &P384SigningKey,
+    cpk: &str,
+    profile: &GameProfile,
+    player_ip: &str,
+    now_unix: i64,
+) -> Option<String> {
+    let mut hdr_fields = Vec::with_capacity(2);
+    hdr_fields.push((String::from("alg"), JsonValue::Str(String::from(ES384))));
+    hdr_fields.push((String::from("kid"), JsonValue::Str(String::from(cpk))));
+    let header = JsonValue::Object(hdr_fields);
+
+    let orig_id = profile.get_identity_claims();
+    let mut claims = Vec::with_capacity(orig_id.len().saturating_add(4));
+    let mut i: usize = 0;
+    'id_cp: while i < orig_id.len() {
+        let k = orig_id[i].0.as_str();
+        if k != "cpk" && k != "exp" && k != "iat" && k != PLAYER_INFO_CLAIM {
+            claims.push(orig_id[i].clone());
+        }
+        i += 1;
+    }
+    claims.push((String::from("cpk"), JsonValue::Str(String::from(cpk))));
+    claims.push((
+        String::from("exp"),
+        JsonValue::Int(now_unix.saturating_add(MODERN_TOKEN_LIFETIME)),
+    ));
+    claims.push((String::from("iat"), JsonValue::Int(now_unix)));
+    let mut pi_fields = Vec::with_capacity(2);
+    pi_fields.push((
+        String::from("version"),
+        JsonValue::Int(MODERN_FORWARDING_DEFAULT),
+    ));
+    pi_fields.push((
+        String::from("address"),
+        JsonValue::Str(String::from(player_ip)),
+    ));
+    claims.push((
+        String::from(PLAYER_INFO_CLAIM),
+        JsonValue::Object(pi_fields),
+    ));
+    JsonWebToken::sign(proxy_key, &header, &JsonValue::Object(claims))
+}
+
+pub fn build_backend_login_request_with_forwarding(
+    proxy_key: &P384SigningKey,
+    profile: &GameProfile,
+    now_unix: i64,
+    modern_forwarding: bool,
+    player_ip: &str,
+) -> Option<Bytes> {
+    let vk = proxy_key.verifying_key()?;
+    let cpk = encode_subject_public_key_info(&vk);
+    let mut hdr_fields = Vec::with_capacity(2);
+    hdr_fields.push((String::from("alg"), JsonValue::Str(String::from(ES384))));
+    hdr_fields.push((String::from("x5u"), JsonValue::Str(cpk.clone())));
+    let header = JsonValue::Object(hdr_fields);
+
+    let (auth_type, token) = if modern_forwarding {
+        let tok = build_modern_forwarding_token(proxy_key, cpk.as_str(), profile, player_ip, now_unix)?;
+        (AUTH_FULL, tok)
+    } else {
+        let mut tok_fields = Vec::with_capacity(11);
+        tok_fields.push((
+            String::from("aud"),
+            JsonValue::Str(String::from(MULTIPLAYER_AUDIENCE)),
+        ));
+        tok_fields.push((
+            String::from("exp"),
+            JsonValue::Int(now_unix.saturating_add(BACKEND_TOKEN_LIFETIME)),
+        ));
+        tok_fields.push((String::from("iat"), JsonValue::Int(now_unix)));
+        tok_fields.push((
+            String::from("nbf"),
+            JsonValue::Int(now_unix.saturating_sub(BACKEND_TOKEN_LIFETIME)),
+        ));
+        tok_fields.push((String::from("ipt"), JsonValue::Str(String::new())));
+        tok_fields.push((String::from("mid"), JsonValue::Str(String::new())));
+        tok_fields.push((String::from("tid"), JsonValue::Str(String::new())));
+        tok_fields.push((String::from("cpk"), JsonValue::Str(cpk)));
+        tok_fields.push((String::from("xid"), JsonValue::Str(String::new())));
+        tok_fields.push((
+            String::from("xname"),
+            JsonValue::Str(String::from(profile.get_name())),
+        ));
+        tok_fields.push((
+            String::from("leguuid"),
+            JsonValue::Str(profile.get_id().to_dashed_string()),
+        ));
+        let tok = JsonWebToken::sign(proxy_key, &header, &JsonValue::Object(tok_fields))?;
+        (AUTH_SELF_SIGNED, tok)
+    };
+
+    let uuid_str = profile.get_id().to_dashed_string();
+    let orig_cd = profile.get_client_data();
+    let mut cd_fields = Vec::with_capacity(orig_cd.len().saturating_add(2));
+    let mut replaced_name = false;
+    let mut replaced_id = false;
+    let mut i: usize = 0;
+    'cd_cp: while i < orig_cd.len() {
+        let k = orig_cd[i].0.as_str();
+        if k == "ThirdPartyName" {
+            cd_fields.push((
+                String::from("ThirdPartyName"),
+                JsonValue::Str(String::from(profile.get_name())),
+            ));
+            replaced_name = true;
+        } else if k == "SelfSignedId" {
+            cd_fields.push((
+                String::from("SelfSignedId"),
+                JsonValue::Str(uuid_str.clone()),
+            ));
+            replaced_id = true;
+        } else {
+            cd_fields.push(orig_cd[i].clone());
+        }
+        i += 1;
+    }
+    if !replaced_name {
+        cd_fields.push((
+            String::from("ThirdPartyName"),
+            JsonValue::Str(String::from(profile.get_name())),
+        ));
+    }
+    if !replaced_id {
+        cd_fields.push((String::from("SelfSignedId"), JsonValue::Str(uuid_str)));
+    }
+    let client_data_jwt = JsonWebToken::sign(proxy_key, &header, &JsonValue::Object(cd_fields))?;
+
+    let mut auth_fields = Vec::with_capacity(2);
+    auth_fields.push((String::from("AuthenticationType"), JsonValue::Int(auth_type)));
+    auth_fields.push((String::from("Token"), JsonValue::Str(token)));
+    let auth_json = to_json_string(&JsonValue::Object(auth_fields));
+
+    let mut req = Vec::with_capacity(
+        auth_json
+            .as_bytes()
+            .len()
+            .saturating_add(client_data_jwt.as_bytes().len())
+            .saturating_add(8),
+    );
+    if auth_json.as_bytes().len() > 2147483647 || client_data_jwt.as_bytes().len() > 2147483647 {
+        return None;
+    }
+    encode_long_string(&mut req, auth_json.as_bytes());
+    encode_long_string(&mut req, client_data_jwt.as_bytes());
+    Some(Bytes::from_vec(req))
+}
+
+pub fn build_backend_login_request(
+    proxy_key: &P384SigningKey,
+    profile: &GameProfile,
+    now_unix: i64,
+) -> Option<Bytes> {
+    build_backend_login_request_with_forwarding(proxy_key, profile, now_unix, false, "")
+}
+
+pub fn verify_backend_handshake(token_bytes: &[u8]) -> bool {
+    let Ok(token_str) = core::str::from_utf8(token_bytes) else {
+        return false;
+    };
+    let Some(jwt) = JsonWebToken::decode(token_str, DEFAULT_MAX_JWT_SIZE) else {
+        return false;
+    };
+    let Some(server_key) = decode_subject_public_key_info(jwt.x5u()) else {
+        return false;
+    };
+    jwt.verify(&server_key) && !jwt.claim("salt").is_empty()
+}

@@ -1,0 +1,598 @@
+use crate::compute::{ComputeJob, ComputeResult};
+use endgate_auth::{GameProfile, JwksSnapshot, OfferCheck, OfferIdentity};
+use endgate_formats::{Level, format_ip_port};
+use endgate_protocol::{PluginCommandDecl, ProtocolVersion};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Clock {
+    pub mono_ms: u64,
+    pub unix_s: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlayerId {
+    pub index: u32,
+    pub generation: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct LegId(pub u64);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TransportPeer(pub u64);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RemoteAddr {
+    pub ip: [u8; 16],
+    pub is_v6: bool,
+    pub port: u16,
+}
+
+impl RemoteAddr {
+    pub fn ipv4(a: u8, b: u8, c: u8, d: u8, port: u16) -> RemoteAddr {
+        let mut ip = [0u8; 16];
+        ip[10] = 0xff;
+        ip[11] = 0xff;
+        ip[12] = a;
+        ip[13] = b;
+        ip[14] = c;
+        ip[15] = d;
+        RemoteAddr {
+            ip,
+            is_v6: false,
+            port,
+        }
+    }
+
+    pub fn ipv6(ip: [u8; 16], port: u16) -> RemoteAddr {
+        RemoteAddr {
+            ip,
+            is_v6: true,
+            port,
+        }
+    }
+
+    pub fn format(&self) -> String {
+        if self.is_v6 {
+            format_ip_port(&self.ip, true, self.port)
+        } else {
+            format_ip_port(&self.ip[12..16], false, self.port)
+        }
+    }
+
+    pub fn format_ip(&self) -> String {
+        if self.is_v6 {
+            let s = format_ip_port(&self.ip, true, 0);
+            let b = s.as_bytes();
+            if b.len() >= 4
+                && b[0] == b'['
+                && b[b.len() - 3] == b']'
+                && b[b.len() - 2] == b':'
+                && s.is_char_boundary(1)
+                && s.is_char_boundary(b.len() - 3)
+            {
+                let (head, _) = s.split_at(b.len() - 3);
+                let (_, ip) = head.split_at(1);
+                return String::from(ip);
+            }
+            s
+        } else {
+            let s = format_ip_port(&self.ip[12..16], false, 0);
+            let b = s.as_bytes();
+            if b.len() >= 2
+                && b[b.len() - 2] == b':'
+                && b[b.len() - 1] == b'0'
+                && s.is_char_boundary(b.len() - 2)
+            {
+                let (ip, _) = s.split_at(b.len() - 2);
+                return String::from(ip);
+            }
+            s
+        }
+    }
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct ServerTarget {
+    pub name: String,
+    pub host: String,
+    pub port: u16,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoggerName {
+    ConnectionManager,
+    ProxyServer,
+    ConnectedPlayer,
+    ServerConnection,
+    CommandManager,
+    TransitionSessionHandler,
+    Console,
+}
+
+impl LoggerName {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            LoggerName::ConnectionManager => "ConnectionManager",
+            LoggerName::ProxyServer => "ProxyServer",
+            LoggerName::ConnectedPlayer => "ConnectedPlayer",
+            LoggerName::ServerConnection => "ServerConnection",
+            LoggerName::CommandManager => "CommandManager",
+            LoggerName::TransitionSessionHandler => "TransitionSessionHandler",
+            LoggerName::Console => "Console",
+        }
+    }
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct LogRecord {
+    pub level: Level,
+    pub logger: LoggerName,
+    pub message: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SetupError {
+    BindUdp,
+    QueryPort,
+    IdentitySigning,
+    Entropy,
+    OfferCreation,
+    EpollRegister,
+    Resolve,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LegCause {
+    Setup(SetupError),
+    SignalingFailed,
+    AnswerInvalid,
+    TransportClosed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PluginHookId(pub u64);
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct PackPlanEntry {
+    pub uuid: [u8; 16],
+    pub version: String,
+    pub size: u64,
+    pub cdn_url: Option<String>,
+    pub subpack: String,
+    pub content_key: String,
+    pub content_identity: String,
+    pub raytracing: bool,
+    pub name: String,
+    pub sha256: Option<[u8; 32]>,
+    pub subpacks: Vec<String>,
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct PlayerHookMeta {
+    pub uuid: [u8; 16],
+    pub username: String,
+    pub xuid: String,
+    pub remote: RemoteAddr,
+    pub virtual_host: String,
+    pub protocol: ProtocolVersion,
+    pub current_server: Option<String>,
+    pub device_os: i32,
+    pub device_model: String,
+    pub client_version: String,
+    pub is_admin: bool,
+    pub online_mode: bool,
+    pub locale: String,
+    pub applied_packs: Vec<PackPlanEntry>,
+    pub experiments: Vec<String>,
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub enum PluginHookEvent {
+    PreLogin {
+        remote: RemoteAddr,
+        username: String,
+        protocol: ProtocolVersion,
+        virtual_host: String,
+    },
+    PostAuthChain {
+        player: PlayerId,
+        remote: RemoteAddr,
+        profile: GameProfile,
+        protocol: ProtocolVersion,
+        virtual_host: String,
+        default_server: Option<String>,
+        online_mode: bool,
+        is_admin: bool,
+        want_profile: bool,
+        want_permissions: bool,
+        want_login: bool,
+        want_initial_server: bool,
+        locale: String,
+        want_packs: bool,
+        base_packs: Vec<PackPlanEntry>,
+    },
+    ServerPreConnect {
+        player: PlayerId,
+        meta: PlayerHookMeta,
+        target_server: String,
+        is_initial: bool,
+        want_packs: bool,
+        base_packs: Vec<PackPlanEntry>,
+    },
+    KickedFromServer {
+        player: PlayerId,
+        uuid: [u8; 16],
+        username: String,
+        server: String,
+        reason: String,
+        during_connect: bool,
+        fallback_server: Option<String>,
+    },
+    CommandExecute {
+        player: Option<PlayerId>,
+        console_ticket: Option<u64>,
+        uuid: Option<[u8; 16]>,
+        username: String,
+        command_line: String,
+        is_proxy_command: bool,
+    },
+    PlayerTransfer {
+        player: PlayerId,
+        uuid: [u8; 16],
+        username: String,
+        host: String,
+        port: u16,
+    },
+    PlayerChat {
+        player: PlayerId,
+        uuid: [u8; 16],
+        username: String,
+        message: String,
+    },
+    SwitchIncompatible {
+        player: PlayerId,
+        meta: PlayerHookMeta,
+        target_server: String,
+        previous_server: Option<String>,
+        reasons: u8,
+        can_stay: bool,
+        default_reconnect: bool,
+    },
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub enum PluginNotifyEvent {
+    ConnectionHandshake {
+        remote: RemoteAddr,
+        virtual_host: String,
+        protocol: ProtocolVersion,
+    },
+    PostLogin {
+        player: PlayerId,
+        uuid: [u8; 16],
+        username: String,
+        xuid: String,
+        remote: RemoteAddr,
+        virtual_host: String,
+        protocol: ProtocolVersion,
+        device_os: i32,
+        device_model: String,
+        client_version: String,
+        is_admin: bool,
+        online_mode: bool,
+        locale: String,
+        applied_packs: Vec<PackPlanEntry>,
+    },
+    Disconnect {
+        player: PlayerId,
+        uuid: [u8; 16],
+        username: String,
+        status: u8,
+    },
+    ServerConnected {
+        player: PlayerId,
+        uuid: [u8; 16],
+        username: String,
+        server: String,
+        previous: Option<String>,
+    },
+    ServerPostConnect {
+        player: PlayerId,
+        uuid: [u8; 16],
+        username: String,
+        server: String,
+        previous: Option<String>,
+    },
+    PlayerSettingsChanged {
+        player: PlayerId,
+        uuid: [u8; 16],
+        username: String,
+        view_distance: i32,
+        locale: String,
+    },
+    BackendPluginMessage {
+        player: PlayerId,
+        uuid: [u8; 16],
+        server: String,
+        channel: String,
+        payload: Vec<u8>,
+    },
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub enum PluginDecision {
+    PreLoginAllowed,
+    PreLoginDenied {
+        reason: String,
+    },
+    PreLoginForceOnline,
+    PreLoginForceOffline,
+    PostAuthChain {
+        allowed: bool,
+        deny_reason: String,
+        modified_name: Option<String>,
+        permissions: Vec<(String, i8)>,
+        initial_server: Option<String>,
+        packs: Option<Vec<PackPlanEntry>>,
+    },
+    ServerPreConnect {
+        allowed: bool,
+        target_server: String,
+        packs: Option<Vec<PackPlanEntry>>,
+    },
+    KickedDisconnect {
+        message: String,
+    },
+    KickedRedirect {
+        server: String,
+        message: String,
+    },
+    KickedNotify {
+        message: String,
+    },
+    CommandAllowed,
+    CommandDenied,
+    CommandRewrite {
+        command_line: String,
+    },
+    CommandForwardToServer,
+    TransferAllowExternal,
+    TransferDeny,
+    TransferRedirectInternal {
+        server: String,
+    },
+    ChatAllowed {
+        message: String,
+    },
+    ChatDenied,
+    SwitchIncompatible {
+        reconnect: bool,
+        message: Option<String>,
+    },
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct PluginInfoSummary {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub authors: Vec<String>,
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub enum PluginAdminCommand {
+    SendMessage {
+        player: PlayerId,
+        message: String,
+    },
+    SendTitle {
+        player: PlayerId,
+        title: String,
+        subtitle: String,
+        fade_in: i32,
+        stay: i32,
+        fade_out: i32,
+    },
+    SendActionBar {
+        player: PlayerId,
+        message: String,
+    },
+    DisconnectPlayer {
+        player: PlayerId,
+        reason: String,
+    },
+    SwitchPlayer {
+        player: PlayerId,
+        server: String,
+    },
+    TransferToHost {
+        player: PlayerId,
+        host: String,
+        port: u16,
+        reload_world: bool,
+    },
+    ReconnectPlayer {
+        player: PlayerId,
+        target_server: Option<String>,
+    },
+    RegisterServer {
+        name: String,
+        address: String,
+    },
+    UnregisterServer {
+        name: String,
+    },
+    SyncPluginCommands {
+        commands: Vec<PluginCommandDecl>,
+    },
+    SyncPlugins {
+        plugins: Vec<PluginInfoSummary>,
+    },
+    PluginCommandReply {
+        player: Option<PlayerId>,
+        console_ticket: Option<u64>,
+        handled: bool,
+        lines: Vec<String>,
+    },
+    SendPluginMessage {
+        player: PlayerId,
+        channel: String,
+        data: Vec<u8>,
+    },
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub enum Event {
+    ClientOpened {
+        peer: TransportPeer,
+        remote: RemoteAddr,
+        offer: OfferCheck,
+        reconnect_exempt: bool,
+    },
+    ClientBatch {
+        player: PlayerId,
+        batch: Vec<u8>,
+    },
+    ClientClosed {
+        player: PlayerId,
+    },
+    LegUp {
+        player: PlayerId,
+        leg: LegId,
+    },
+    LegBatch {
+        player: PlayerId,
+        leg: LegId,
+        batch: Vec<u8>,
+    },
+    LegDown {
+        player: PlayerId,
+        leg: LegId,
+        cause: LegCause,
+    },
+    Offer {
+        ticket: u64,
+        identity: OfferIdentity,
+    },
+    Console {
+        ticket: u64,
+        line: String,
+    },
+    Keys(JwksSnapshot),
+    KeysFailed,
+    Pings(Vec<(String, Vec<u8>)>),
+    ConfigText(Option<String>),
+    PackCatalog(Vec<PackPlanEntry>),
+    Computed(ComputeResult),
+    Reseed([u8; 48]),
+    PluginDecision {
+        hook_id: PluginHookId,
+        decision: PluginDecision,
+    },
+    PluginCommand(PluginAdminCommand),
+    Tick,
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub enum OfferDecision {
+    Accept(OfferCheck),
+    Reject,
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct MotdTable {
+    pub default_json: String,
+    pub forced: Vec<(String, String)>,
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub enum Effect {
+    Admit {
+        peer: TransportPeer,
+        player: PlayerId,
+    },
+    Refuse {
+        peer: TransportPeer,
+    },
+    SendClient {
+        player: PlayerId,
+        batch: Vec<u8>,
+    },
+    PinPackStore {
+        player: PlayerId,
+    },
+    SendPackChunk {
+        player: PlayerId,
+        version: ProtocolVersion,
+        compression: endgate_formats::Compression,
+        uuid: [u8; 16],
+        pack_version: String,
+        resource_name: String,
+        chunk_id: i32,
+        chunk_size: u32,
+    },
+    PrepareReconnect {
+        uuid: [u8; 16],
+        ip: [u8; 16],
+        target_server: String,
+    },
+    CloseClient {
+        player: PlayerId,
+    },
+    OpenLeg {
+        player: PlayerId,
+        leg: LegId,
+        target: ServerTarget,
+        protocol: ProtocolVersion,
+        connect_timeout_ms: u64,
+    },
+    SendLeg {
+        leg: LegId,
+        batch: Vec<u8>,
+    },
+    CloseLeg {
+        leg: LegId,
+        graceful: bool,
+    },
+    OfferVerdict {
+        ticket: u64,
+        decision: OfferDecision,
+    },
+    Reply {
+        ticket: u64,
+        lines: Vec<String>,
+    },
+    Log(LogRecord),
+    Compute(ComputeJob),
+    FetchKeys,
+    RefreshPings(Vec<ServerTarget>),
+    Motd(MotdTable),
+    ReloadConfig,
+    Stats {
+        online: usize,
+    },
+    EmitPluginHook {
+        hook_id: PluginHookId,
+        deadline_ms: u64,
+        event: PluginHookEvent,
+    },
+    EmitPluginNotify {
+        event: PluginNotifyEvent,
+    },
+    ExecutePluginCommand {
+        player: Option<PlayerId>,
+        console_ticket: Option<u64>,
+        uuid: Option<[u8; 16]>,
+        username: String,
+        is_admin: bool,
+        alias: String,
+        arguments: String,
+    },
+    NotifyReload,
+    DumpBlackbox {
+        player: Option<PlayerId>,
+        console_ticket: Option<u64>,
+    },
+    Shutdown,
+}

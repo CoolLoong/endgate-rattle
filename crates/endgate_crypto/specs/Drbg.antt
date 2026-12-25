@@ -1,0 +1,42 @@
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.endgate_crypto.specs.Hmac use hmac_sha256
+from Rattle.endgate_crypto.types use drbg-Drbg as Drbg
+from native.Bool use eqb
+from native.List use length, replicate, take
+from std.Bool use cond
+from std.List use List, [], ◌++◌, ◌∷◌
+
+abbrev pub drbg_update : List ℕ → List ℕ → List ℕ → List ℕ × List ℕ
+drbg_update k v provided =
+    let k1 = hmac_sha256 k ((v ++ [ 0 ]) ++ provided) in
+    let v1 = hmac_sha256 k1 v in
+    cond (eqb (length provided) 0)
+      (k1, v1)
+      (let k2 = hmac_sha256 k1 ((v1 ++ [ 1 ]) ++ provided) in
+       let v2 = hmac_sha256 k2 v1 in
+       (k2, v2))
+
+abbrev pub drbg_instantiate : List ℕ → List ℕ → Drbg
+drbg_instantiate seed pers =
+    let kv = drbg_update (replicate 32 0) (replicate 32 1) (seed ++ pers) in
+    record { k = kv.0; v = kv.1; reseed_counter = 1 }
+
+abbrev pub drbg_reseed : Drbg → List ℕ → Drbg
+drbg_reseed st seed =
+    let kv = drbg_update st.k st.v seed in
+    record { k = kv.0; v = kv.1; reseed_counter = 1 }
+
+abbrev pub drbg_stream_blocks : List ℕ → List ℕ → ℕ → List ℕ × List ℕ
+drbg_stream_blocks _ v zero = ([], v)
+drbg_stream_blocks k v (suc n) =
+    let v1 = hmac_sha256 k v in
+    let rest = drbg_stream_blocks k v1 n in
+    (v1 ++ rest.0, rest.1)
+
+abbrev pub drbg_generate : Drbg → ℕ → List ℕ × Drbg
+drbg_generate st out_len =
+    let blocks = (out_len + 31) / 32 in
+    let sv = drbg_stream_blocks st.k st.v blocks in
+    let kv = drbg_update st.k sv.1 [] in
+    let next_c = min (st.reseed_counter + 1) (2 ^ 64 - 1) in
+    (take out_len sv.0, record { k = kv.0; v = kv.1; reseed_counter = next_c })

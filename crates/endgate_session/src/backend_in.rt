@@ -1,0 +1,1903 @@
+use crate::client_in::flush_pending_to_leg;
+use crate::compute::ComputeJob;
+use crate::frames::{
+    disconnect_reason_text, login_failure_message, proto_to_batch_algo, send_client_frames,
+    send_client_one, send_leg_frames, send_leg_one,
+};
+use crate::joined::{
+    INCOMPAT_REGISTRIES, INCOMPAT_RESOURCE_PACKS, JoinedInfo, RegistryStatus,
+};
+use crate::types::PackPlanEntry;
+use endgate_crypto::Uuid as CryptoUuid;
+use crate::leg::{Active, CloseMode, ack_leg_down, close_leg, to_active, to_transition};
+use crate::link::{
+    ConnectStage, Fade, Link, OrphanStage, close_link, link_plugin_msg_ready,
+    mark_leg_plugin_msg_ready,
+};
+use crate::player::{Online, OnlineData};
+use crate::types::{Effect, LegCause, LegId, PlayerId, RemoteAddr, SetupError};
+use crate::world::{
+    HUD_RESTORE_DELAY_MS, WorldState, build_clear_chunks_frames, build_put_world_frames,
+    build_take_back_frames, fade_back_in_frame, fade_out_frame, hud_hide_frame, hud_reset_frame,
+    keep_black_frame,
+};
+use endgate_crypto::P384SigningKey;
+use endgate_formats::{Compression, MAX_DECOMPRESSED, batch, crc32c};
+use endgate_protocol::{
+    Bytes, Clientbound, EntityMap, InjectSpec, PLUGIN_MESSAGE_PACKET_ID, PLUGIN_REGISTER_CHANNEL,
+    PacketClass, ProtocolVersion, RawPacket, ResourcePackRef, RespawnStateCode, RewriteOutcome,
+    StartGameView, clientbound, consts, decode_plugin_message_frame, encode, first_join_start_game,
+    inject_with_mask, plan_frame_slice, read_commands, rewrite_frame, splice_resource_pack_stack,
+    write_commands,
+};
+
+fn send_fade_out_with_nohud(
+    player: PlayerId,
+    comp: Option<Compression>,
+    v: ProtocolVersion,
+    fx: &mut Vec<Effect>,
+) {
+    let mut frames: Vec<Vec<u8>> = Vec::with_capacity(2);
+    frames.push(fade_out_frame(v).into_vec());
+    frames.push(hud_hide_frame(v).into_vec());
+    send_client_frames(player, comp, frames.as_slice(), fx);
+}
+
+fn send_fade_in_with_hud(
+    player: PlayerId,
+    comp: Option<Compression>,
+    v: ProtocolVersion,
+    fx: &mut Vec<Effect>,
+) {
+    let mut frames: Vec<Vec<u8>> = Vec::with_capacity(2);
+    frames.push(fade_back_in_frame(v).into_vec());
+    frames.push(hud_reset_frame(v).into_vec());
+    send_client_frames(player, comp, frames.as_slice(), fx);
+}
+
+#[derive(Clone, Drop)]
+struct CmdCacheEntry {
+    version: ProtocolVersion,
+    builtin_mask: u8,
+    hash: u32,
+    raw_body: Bytes,
+    rewritten: Bytes,
+}
+
+#[derive(Clone, Drop)]
+pub struct CommandInjectCache {
+    entries: Vec<CmdCacheEntry>,
+}
+
+impl CommandInjectCache {
+    pub fn new() -> CommandInjectCache {
+        CommandInjectCache {
+            entries: Vec::new(),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    pub fn lookup_or_inject(
+        &mut self,
+        v: ProtocolVersion,
+        builtin_mask: u8,
+        body: &Bytes,
+        spec: &InjectSpec,
+    ) -> Option<Bytes> {
+        let h = crc32c(body.as_slice());
+        let mut i: usize = 0;
+        'cc_f: while i < self.entries.len() {
+            if self.entries[i].version == v
+                && self.entries[i].builtin_mask == builtin_mask
+                && self.entries[i].hash == h
+                && self.entries[i].raw_body.same_bytes(body)
+            {
+                return Some(self.entries[i].rewritten.clone());
+            }
+            i += 1;
+        }
+        let Ok(mut cmds) = read_commands(v, body) else {
+            return None;
+        };
+        inject_with_mask(&mut cmds, spec, builtin_mask);
+        let rewritten = write_commands(v, &cmds);
+        if self.entries.len() >= 16 {
+            let _ = self.entries.remove(0);
+        }
+        self.entries.push(CmdCacheEntry {
+            version: v,
+            builtin_mask,
+            hash: h,
+            raw_body: body.clone(),
+            rewritten: rewritten.clone(),
+        });
+        Some(rewritten)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct BackendParams<'a> {
+    pub player: PlayerId,
+    pub server_key: &'a P384SigningKey,
+    pub compression_level: i32,
+    pub read_timeout_ms: u64,
+    pub announce_proxy_commands: bool,
+    pub builtin_mask: u8,
+    pub inject_spec: Option<&'a InjectSpec>,
+    pub now_ms: u64,
+    pub now_unix: i64,
+    pub max_decompressed: usize,
+    pub compute_job_id: u64,
+    pub modern_forwarding: bool,
+    pub remote: RemoteAddr,
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct BackendFail {
+    pub server: String,
+    pub reason: String,
+    pub kicked: bool,
+    pub was_current: bool,
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct SwitchIncompatibility {
+    pub target_server: String,
+    pub previous_server: Option<String>,
+    pub reasons: u8,
+    pub can_stay: bool,
+    pub default_reason: String,
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct BackendBatchOutcome {
+    pub failure: Option<BackendFail>,
+    pub incompatible: Option<SwitchIncompatibility>,
+    pub transfer: Option<(String, u16, Vec<u8>)>,
+    pub disconnect_client: Option<(i32, String)>,
+    pub malformed: Vec<(ProtocolVersion, u32)>,
+    pub connected_server: Option<String>,
+    pub disconnected_old_server: Option<String>,
+    pub spawned_server: Option<String>,
+    pub plugin_messages: Vec<(String, Vec<u8>)>,
+    pub plugin_msg_ready_changed: bool,
+}
+
+impl BackendBatchOutcome {
+    pub fn empty() -> BackendBatchOutcome {
+        BackendBatchOutcome {
+            failure: None,
+            incompatible: None,
+            transfer: None,
+            disconnect_client: None,
+            malformed: Vec::new(),
+            connected_server: None,
+            disconnected_old_server: None,
+            spawned_server: None,
+            plugin_messages: Vec::new(),
+            plugin_msg_ready_changed: false,
+        }
+    }
+}
+
+fn pack_refs_to_plan_entries(packs: &[ResourcePackRef]) -> Vec<PackPlanEntry> {
+    let mut out: Vec<PackPlanEntry> = Vec::with_capacity(packs.len());
+    let mut i: usize = 0;
+    'prtp_l: while i < packs.len() {
+        let cu = CryptoUuid::from_msb_lsb(
+            packs[i].id.most_significant_bits,
+            packs[i].id.least_significant_bits,
+        );
+        let ver = match core::str::from_utf8(packs[i].version.as_bytes()) {
+            Ok(s) => String::from(s),
+            Err(_) => String::new(),
+        };
+        let sub = match core::str::from_utf8(packs[i].subpack.as_bytes()) {
+            Ok(s) => String::from(s),
+            Err(_) => String::new(),
+        };
+        out.push(PackPlanEntry {
+            uuid: *cu.as_bytes(),
+            version: ver,
+            size: 0,
+            cdn_url: None,
+            subpack: sub,
+            content_key: String::new(),
+            content_identity: String::new(),
+            raytracing: false,
+            name: String::new(),
+            sha256: None,
+            subpacks: Vec::new(),
+        });
+        i += 1;
+    }
+    out
+}
+
+fn plan_to_stack_triples(plan: &[PackPlanEntry]) -> Vec<(String, String, String)> {
+    let mut out: Vec<(String, String, String)> = Vec::with_capacity(plan.len());
+    let mut i: usize = 0;
+    'ptst_l: while i < plan.len() {
+        let cu = CryptoUuid { bytes: plan[i].uuid };
+        out.push((
+            cu.to_dashed_string(),
+            plan[i].version.clone(),
+            plan[i].subpack.clone(),
+        ));
+        i += 1;
+    }
+    out
+}
+
+fn kick_current(cur: Active, reason: String, fx: &mut Vec<Effect>) -> BackendFail {
+    let server = String::from(cur.leg.server());
+    close_leg(cur.leg, CloseMode::Graceful, fx);
+    BackendFail {
+        server,
+        reason,
+        kicked: true,
+        was_current: true,
+    }
+}
+
+pub fn cause_text(server: &str, cause: LegCause) -> (String, bool) {
+    match cause {
+        LegCause::Setup(SetupError::BindUdp) => (String::from("unable to bind UDP socket"), false),
+        LegCause::Setup(SetupError::QueryPort) => (String::from("unable to query UDP port"), false),
+        LegCause::Setup(SetupError::IdentitySigning) => (String::from("identity signing failed"), false),
+        LegCause::Setup(SetupError::Entropy) => (String::from("entropy failed"), false),
+        LegCause::Setup(SetupError::OfferCreation) => (String::from("offer creation failed"), false),
+        LegCause::Setup(SetupError::EpollRegister) => (String::from("epoll register failed"), false),
+        LegCause::Setup(SetupError::Resolve) => (String::from("unable to resolve server address"), false),
+        LegCause::SignalingFailed => {
+            let mut s = String::from("Unable to connect you to ");
+            s.push_str(server);
+            s.push_str(". Please try again later.");
+            (s, false)
+        }
+        LegCause::AnswerInvalid => (String::from("invalid backend answer SDP"), false),
+        LegCause::TransportClosed => (String::from("unexpectedly disconnected from remote server"), true),
+    }
+}
+
+pub fn on_leg_up(p: &mut Online, leg: LegId, fx: &mut Vec<Effect>) {
+    let v = p.data.version;
+    let matched = match p.link {
+        Link::Connecting {
+            stage: ConnectStage::Pending(ref mut pend),
+            ..
+        } => {
+            if pend.leg.id() == leg {
+                pend.opened = true;
+                true
+            } else {
+                false
+            }
+        }
+        Link::Switching { ref mut next, .. } => {
+            if next.leg.id() == leg {
+                next.opened = true;
+                true
+            } else {
+                false
+            }
+        }
+        Link::Orphaned {
+            stage: OrphanStage::Pending(ref mut pend),
+            ..
+        } => {
+            if pend.leg.id() == leg {
+                pend.opened = true;
+                true
+            } else {
+                false
+            }
+        }
+        _ => false,
+    };
+    if matched {
+        let req = encode::encode_request_network_settings(v, v.get_protocol());
+        send_leg_one(leg, None, req, fx);
+    }
+}
+
+pub fn on_leg_down_link(
+    link: Link,
+    leg: LegId,
+    cause: LegCause,
+    player: PlayerId,
+    v: ProtocolVersion,
+    client_comp: Compression,
+    fx: &mut Vec<Effect>,
+) -> (Option<Link>, Option<BackendFail>) {
+    match link {
+        Link::Connecting { stage, attempt } => match stage {
+            ConnectStage::Pending(p) => {
+                if p.leg.id() == leg {
+                    let srv = attempt.server;
+                    ack_leg_down(p.leg);
+                    let (reason, kicked) = cause_text(srv.as_str(), cause);
+                    return (
+                        None,
+                        Some(BackendFail {
+                            server: srv,
+                            reason,
+                            kicked,
+                            was_current: false,
+                        }),
+                    );
+                }
+                (
+                    Some(Link::Connecting {
+                        stage: ConnectStage::Pending(p),
+                        attempt,
+                    }),
+                    None,
+                )
+            }
+            ConnectStage::Joining(t, dl) => {
+                if t.leg.id() == leg {
+                    let srv = attempt.server;
+                    ack_leg_down(t.leg);
+                    let (reason, kicked) = cause_text(srv.as_str(), cause);
+                    return (
+                        None,
+                        Some(BackendFail {
+                            server: srv,
+                            reason,
+                            kicked,
+                            was_current: false,
+                        }),
+                    );
+                }
+                (
+                    Some(Link::Connecting {
+                        stage: ConnectStage::Joining(t, dl),
+                        attempt,
+                    }),
+                    None,
+                )
+            }
+        },
+        Link::Linked { cur } => {
+            if cur.leg.id() == leg {
+                let srv = String::from(cur.leg.server());
+                ack_leg_down(cur.leg);
+                let (reason, _) = cause_text(srv.as_str(), cause);
+                return (
+                    None,
+                    Some(BackendFail {
+                        server: srv,
+                        reason,
+                        kicked: false,
+                        was_current: true,
+                    }),
+                );
+            }
+            (Some(Link::Linked { cur }), None)
+        }
+        Link::Switching { cur, next, attempt } => {
+            if next.leg.id() == leg {
+                let srv = attempt.server;
+                ack_leg_down(next.leg);
+                let (reason, kicked) = cause_text(srv.as_str(), cause);
+                return (
+                    Some(Link::Linked { cur }),
+                    Some(BackendFail {
+                        server: srv,
+                        reason,
+                        kicked,
+                        was_current: false,
+                    }),
+                );
+            }
+            if cur.leg.id() == leg {
+                let srv = String::from(cur.leg.server());
+                ack_leg_down(cur.leg);
+                let (reason, _) = cause_text(srv.as_str(), cause);
+                return (
+                    Some(Link::Orphaned {
+                        stage: OrphanStage::Pending(next),
+                        attempt,
+                    }),
+                    Some(BackendFail {
+                        server: srv,
+                        reason,
+                        kicked: false,
+                        was_current: true,
+                    }),
+                );
+            }
+            (Some(Link::Switching { cur, next, attempt }), None)
+        }
+        Link::Dark {
+            cur,
+            next,
+            fade,
+            attempt,
+        } => {
+            if next.leg.id() == leg {
+                let srv = attempt.server;
+                ack_leg_down(next.leg);
+                send_fade_in_with_hud(player, Some(client_comp), v, fx);
+                let (reason, kicked) = cause_text(srv.as_str(), cause);
+                return (
+                    Some(Link::Linked { cur }),
+                    Some(BackendFail {
+                        server: srv,
+                        reason,
+                        kicked,
+                        was_current: false,
+                    }),
+                );
+            }
+            if cur.leg.id() == leg {
+                let srv = String::from(cur.leg.server());
+                ack_leg_down(cur.leg);
+                let (reason, _) = cause_text(srv.as_str(), cause);
+                return (
+                    Some(Link::Orphaned {
+                        stage: OrphanStage::Dark(next, fade),
+                        attempt,
+                    }),
+                    Some(BackendFail {
+                        server: srv,
+                        reason,
+                        kicked: false,
+                        was_current: true,
+                    }),
+                );
+            }
+            (
+                Some(Link::Dark {
+                    cur,
+                    next,
+                    fade,
+                    attempt,
+                }),
+                None,
+            )
+        }
+        Link::AwaitingSpawn { cur, fade } => {
+            if cur.leg.id() == leg {
+                let srv = String::from(cur.leg.server());
+                ack_leg_down(cur.leg);
+                let (reason, _) = cause_text(srv.as_str(), cause);
+                return (
+                    None,
+                    Some(BackendFail {
+                        server: srv,
+                        reason,
+                        kicked: false,
+                        was_current: true,
+                    }),
+                );
+            }
+            (Some(Link::AwaitingSpawn { cur, fade }), None)
+        }
+        Link::Orphaned { stage, attempt } => match stage {
+            OrphanStage::Pending(p) => {
+                if p.leg.id() == leg {
+                    let srv = attempt.server;
+                    ack_leg_down(p.leg);
+                    let (reason, kicked) = cause_text(srv.as_str(), cause);
+                    return (
+                        None,
+                        Some(BackendFail {
+                            server: srv,
+                            reason,
+                            kicked,
+                            was_current: false,
+                        }),
+                    );
+                }
+                (
+                    Some(Link::Orphaned {
+                        stage: OrphanStage::Pending(p),
+                        attempt,
+                    }),
+                    None,
+                )
+            }
+            OrphanStage::Dark(t, fade) => {
+                if t.leg.id() == leg {
+                    let srv = attempt.server;
+                    ack_leg_down(t.leg);
+                    send_fade_in_with_hud(player, Some(client_comp), v, fx);
+                    let (reason, kicked) = cause_text(srv.as_str(), cause);
+                    return (
+                        None,
+                        Some(BackendFail {
+                            server: srv,
+                            reason,
+                            kicked,
+                            was_current: false,
+                        }),
+                    );
+                }
+                (
+                    Some(Link::Orphaned {
+                        stage: OrphanStage::Dark(t, fade),
+                        attempt,
+                    }),
+                    None,
+                )
+            }
+        },
+        Link::AwaitingPluginRoute {
+            cur,
+            hook_id,
+            deadline_ms,
+            kind,
+        } => {
+            if let Some(a) = cur {
+                if a.leg.id() == leg {
+                    let srv = String::from(a.leg.server());
+                    ack_leg_down(a.leg);
+                    let (reason, _) = cause_text(srv.as_str(), cause);
+                    return (
+                        Some(Link::AwaitingPluginRoute {
+                            cur: None,
+                            hook_id,
+                            deadline_ms,
+                            kind,
+                        }),
+                        Some(BackendFail {
+                            server: srv,
+                            reason,
+                            kicked: false,
+                            was_current: true,
+                        }),
+                    );
+                }
+                (
+                    Some(Link::AwaitingPluginRoute {
+                        cur: Some(a),
+                        hook_id,
+                        deadline_ms,
+                        kind,
+                    }),
+                    None,
+                )
+            } else {
+                (
+                    Some(Link::AwaitingPluginRoute {
+                        cur: None,
+                        hook_id,
+                        deadline_ms,
+                        kind,
+                    }),
+                    None,
+                )
+            }
+        }
+    }
+}
+
+fn leg_compression_for(link: &Link, leg: LegId) -> Option<(Option<Compression>, bool)> {
+    match link {
+        Link::Connecting { stage, .. } => match stage {
+            ConnectStage::Pending(p) => {
+                if p.leg.id() == leg {
+                    Some((p.compression, false))
+                } else {
+                    None
+                }
+            }
+            ConnectStage::Joining(t, _) => {
+                if t.leg.id() == leg {
+                    Some((t.compression, false))
+                } else {
+                    None
+                }
+            }
+        },
+        Link::Linked { cur } | Link::AwaitingSpawn { cur, .. } => {
+            if cur.leg.id() == leg {
+                Some((cur.compression, true))
+            } else {
+                None
+            }
+        }
+        Link::Switching { cur, next, .. } => {
+            if cur.leg.id() == leg {
+                Some((cur.compression, true))
+            } else if next.leg.id() == leg {
+                Some((next.compression, false))
+            } else {
+                None
+            }
+        }
+        Link::Dark { cur, next, .. } => {
+            if cur.leg.id() == leg {
+                Some((cur.compression, true))
+            } else if next.leg.id() == leg {
+                Some((next.compression, false))
+            } else {
+                None
+            }
+        }
+        Link::Orphaned { stage, .. } => match stage {
+            OrphanStage::Pending(p) => {
+                if p.leg.id() == leg {
+                    Some((p.compression, false))
+                } else {
+                    None
+                }
+            }
+            OrphanStage::Dark(t, _) => {
+                if t.leg.id() == leg {
+                    Some((t.compression, false))
+                } else {
+                    None
+                }
+            }
+        },
+        Link::AwaitingPluginRoute { cur: Some(a), .. } => {
+            if a.leg.id() == leg {
+                Some((a.compression, true))
+            } else {
+                None
+            }
+        }
+        Link::AwaitingPluginRoute { cur: None, .. } => None,
+    }
+}
+
+fn leg_role(link: &Link, leg: LegId) -> u8 {
+    match link {
+        Link::Connecting {
+            stage: ConnectStage::Pending(p),
+            ..
+        } => {
+            if p.leg.id() == leg { 1 } else { 0 }
+        }
+        Link::Connecting {
+            stage: ConnectStage::Joining(t, _),
+            ..
+        } => {
+            if t.leg.id() == leg { 2 } else { 0 }
+        }
+        Link::Linked { cur } => {
+            if cur.leg.id() == leg { 4 } else { 0 }
+        }
+        Link::AwaitingSpawn { cur, .. } => {
+            if cur.leg.id() == leg { 5 } else { 0 }
+        }
+        Link::Switching { cur, next, .. } => {
+            if cur.leg.id() == leg {
+                4
+            } else if next.leg.id() == leg {
+                1
+            } else {
+                0
+            }
+        }
+        Link::Dark { cur, next, .. } => {
+            if cur.leg.id() == leg {
+                4
+            } else if next.leg.id() == leg {
+                3
+            } else {
+                0
+            }
+        }
+        Link::Orphaned {
+            stage: OrphanStage::Pending(p),
+            ..
+        } => {
+            if p.leg.id() == leg { 1 } else { 0 }
+        }
+        Link::Orphaned {
+            stage: OrphanStage::Dark(t, _),
+            ..
+        } => {
+            if t.leg.id() == leg { 3 } else { 0 }
+        }
+        Link::AwaitingPluginRoute { cur: Some(a), .. } => {
+            if a.leg.id() == leg { 4 } else { 0 }
+        }
+        Link::AwaitingPluginRoute { cur: None, .. } => 0,
+    }
+}
+
+pub fn leg_is_pending(link: &Link, leg: LegId) -> bool {
+    leg_role(link, leg) == 1
+}
+
+fn leg_is_computing(link: &Link, leg: LegId) -> bool {
+    match link {
+        Link::Connecting {
+            stage: ConnectStage::Pending(p),
+            ..
+        } => p.leg.id() == leg && p.computing_job.is_some(),
+        Link::Switching { next, .. } => next.leg.id() == leg && next.computing_job.is_some(),
+        Link::Orphaned {
+            stage: OrphanStage::Pending(p),
+            ..
+        } => p.leg.id() == leg && p.computing_job.is_some(),
+        _ => false,
+    }
+}
+
+fn handle_pending_frame(
+    p: &mut OnlineData,
+    link: Link,
+    leg: LegId,
+    raw: &RawPacket,
+    params: &BackendParams<'_>,
+    fx: &mut Vec<Effect>,
+) -> (Option<Link>, Option<BackendFail>) {
+    if leg_is_computing(&link, leg) {
+        return (Some(link), None);
+    }
+    let v = p.version;
+    let Some(Ok(cb)) = clientbound(v, raw) else {
+        return (Some(link), None);
+    };
+    match cb {
+        Clientbound::NetworkSettings(ns) => {
+            let comp = Compression::new(
+                proto_to_batch_algo(ns.algorithm),
+                ns.threshold,
+                params.compression_level,
+            );
+            let job_id = params.compute_job_id;
+            fx.push(Effect::Compute(ComputeJob::BuildBackendLogin {
+                player: params.player,
+                leg,
+                job_id,
+                profile: p.profile.clone(),
+                server_key: *params.server_key,
+                now_unix: params.now_unix,
+                modern_forwarding: params.modern_forwarding,
+                player_ip: params.remote.format_ip(),
+            }));
+            let updated = match link {
+                Link::Connecting {
+                    stage: ConnectStage::Pending(mut pend),
+                    attempt,
+                } => {
+                    pend.compression = Some(comp);
+                    pend.computing_job = Some(job_id);
+                    Link::Connecting {
+                        stage: ConnectStage::Pending(pend),
+                        attempt,
+                    }
+                }
+                Link::Switching {
+                    cur,
+                    mut next,
+                    attempt,
+                } => {
+                    next.compression = Some(comp);
+                    next.computing_job = Some(job_id);
+                    Link::Switching { cur, next, attempt }
+                }
+                Link::Orphaned {
+                    stage: OrphanStage::Pending(mut pend),
+                    attempt,
+                } => {
+                    pend.compression = Some(comp);
+                    pend.computing_job = Some(job_id);
+                    Link::Orphaned {
+                        stage: OrphanStage::Pending(pend),
+                        attempt,
+                    }
+                }
+                other => other,
+            };
+            (Some(updated), None)
+        }
+        Clientbound::ServerHandshake(sh) => {
+            let job_id = params.compute_job_id;
+            let tb = sh.token.as_bytes();
+            let mut token = Vec::with_capacity(tb.len());
+            token.extend_from_copies(tb);
+            fx.push(Effect::Compute(ComputeJob::VerifyBackendHandshake {
+                player: params.player,
+                leg,
+                job_id,
+                token,
+            }));
+            let updated = match link {
+                Link::Connecting {
+                    stage: ConnectStage::Pending(mut pend),
+                    attempt,
+                } => {
+                    pend.computing_job = Some(job_id);
+                    Link::Connecting {
+                        stage: ConnectStage::Pending(pend),
+                        attempt,
+                    }
+                }
+                Link::Switching {
+                    cur,
+                    mut next,
+                    attempt,
+                } => {
+                    next.computing_job = Some(job_id);
+                    Link::Switching { cur, next, attempt }
+                }
+                Link::Orphaned {
+                    stage: OrphanStage::Pending(mut pend),
+                    attempt,
+                } => {
+                    pend.computing_job = Some(job_id);
+                    Link::Orphaned {
+                        stage: OrphanStage::Pending(pend),
+                        attempt,
+                    }
+                }
+                other => other,
+            };
+            (Some(updated), None)
+        }
+        Clientbound::PlayStatus(ps) => {
+            if ps.0 == consts::play_status_login_success(v) {
+                match link {
+                    Link::Connecting {
+                        stage: ConnectStage::Pending(pend),
+                        attempt,
+                    } => {
+                        let leg_id = pend.leg.id();
+                        let comp = pend.compression;
+                        let trans = to_transition(pend);
+                        flush_pending_to_leg(p, leg_id, comp, fx);
+                        let join_to = if params.read_timeout_ms > 0 {
+                            params.read_timeout_ms
+                        } else {
+                            30_000
+                        };
+                        let join_dl = params.now_ms.saturating_add(join_to);
+                        (
+                            Some(Link::Connecting {
+                                stage: ConnectStage::Joining(trans, join_dl),
+                                attempt,
+                            }),
+                            None,
+                        )
+                    }
+                    Link::Switching { cur, next, attempt } => {
+                        let trans = to_transition(next);
+                        p.hud_restore_at_ms = None;
+                        send_fade_out_with_nohud(params.player, Some(p.compression), v, fx);
+                        let fade = Fade::start(params.now_ms, params.read_timeout_ms);
+                        (
+                            Some(Link::Dark {
+                                cur,
+                                next: trans,
+                                fade,
+                                attempt,
+                            }),
+                            None,
+                        )
+                    }
+                    Link::Orphaned {
+                        stage: OrphanStage::Pending(pend),
+                        attempt,
+                    } => {
+                        let trans = to_transition(pend);
+                        p.hud_restore_at_ms = None;
+                        send_fade_out_with_nohud(params.player, Some(p.compression), v, fx);
+                        let fade = Fade::start(params.now_ms, params.read_timeout_ms);
+                        (
+                            Some(Link::Orphaned {
+                                stage: OrphanStage::Dark(trans, fade),
+                                attempt,
+                            }),
+                            None,
+                        )
+                    }
+                    other => (Some(other), None),
+                }
+            } else {
+                let msg = match login_failure_message(v, ps) {
+                    Some(s) => s,
+                    None => "An internal server connection error occurred.",
+                };
+                fail_pending_leg(link, msg, true, fx)
+            }
+        }
+        Clientbound::Disconnect(d) => {
+            let reason = disconnect_reason_text(&d);
+            fail_pending_leg(link, reason.as_str(), true, fx)
+        }
+        _ => (Some(link), None),
+    }
+}
+
+fn fail_pending_leg(
+    link: Link,
+    reason: &str,
+    kicked: bool,
+    fx: &mut Vec<Effect>,
+) -> (Option<Link>, Option<BackendFail>) {
+    match link {
+        Link::Connecting {
+            stage: ConnectStage::Pending(pend),
+            attempt,
+        } => {
+            let srv = attempt.server;
+            close_leg(pend.leg, CloseMode::Graceful, fx);
+            (
+                None,
+                Some(BackendFail {
+                    server: srv,
+                    reason: String::from(reason),
+                    kicked,
+                    was_current: false,
+                }),
+            )
+        }
+        Link::Switching { cur, next, attempt } => {
+            let srv = attempt.server;
+            close_leg(next.leg, CloseMode::Graceful, fx);
+            (
+                Some(Link::Linked { cur }),
+                Some(BackendFail {
+                    server: srv,
+                    reason: String::from(reason),
+                    kicked,
+                    was_current: false,
+                }),
+            )
+        }
+        Link::Orphaned {
+            stage: OrphanStage::Pending(pend),
+            attempt,
+        } => {
+            let srv = attempt.server;
+            close_leg(pend.leg, CloseMode::Graceful, fx);
+            (
+                None,
+                Some(BackendFail {
+                    server: srv,
+                    reason: String::from(reason),
+                    kicked,
+                    was_current: false,
+                }),
+            )
+        }
+        other => (Some(other), None),
+    }
+}
+
+fn promote_switch_start_game(
+    p: &mut OnlineData,
+    sg: &StartGameView,
+    next_leg: LegId,
+    next_comp: Option<Compression>,
+    params: &BackendParams<'_>,
+    out_to_client: &mut Vec<Vec<u8>>,
+    fx: &mut Vec<Effect>,
+) -> Result<EntityMap, (u8, &'static str)> {
+    let v = p.version;
+    let Some(ref joined) = p.joined else {
+        return Err((0, "missing joined info"));
+    };
+    if let Some(incompat) = joined.find_incompatibility(sg) {
+        return Err(incompat);
+    }
+    let client_runtime = joined.runtime_id;
+    let client_unique = joined.unique_id;
+
+    send_leg_one(next_leg, next_comp, encode::encode_loading_screen_start(v), fx);
+
+    if let Some(pl_clear) = p.player_list.clear_all_frame(v) {
+        out_to_client.push(pl_clear.into_vec());
+    }
+    let tb = build_take_back_frames(v, &p.world, client_runtime);
+    let mut i: usize = 0;
+    'sw_tb: while i < tb.len() {
+        out_to_client.push(tb[i].clone().into_vec());
+        i += 1;
+    }
+    out_to_client.push(keep_black_frame(v).into_vec());
+    let was_dead = p.world.dead;
+    let old_dim = p.world.dimension;
+    if was_dead {
+        p.proxy_respawn = true;
+        out_to_client.push(encode::encode_respawn_ready(v, sg.pos, client_runtime).into_vec());
+    }
+    if old_dim == sg.dimension {
+        let cc = build_clear_chunks_frames(v, &p.world);
+        let mut j: usize = 0;
+        'sw_cc: while j < cc.len() {
+            out_to_client.push(cc[j].clone().into_vec());
+            j += 1;
+        }
+    } else {
+        out_to_client.push(encode::encode_change_dimension(v, sg.dimension, sg.pos).into_vec());
+    }
+    p.world = WorldState::new();
+    let pw = build_put_world_frames(v, sg);
+    let mut k: usize = 0;
+    'sw_pw: while k < pw.len() {
+        out_to_client.push(pw[k].clone().into_vec());
+        k += 1;
+    }
+    if p.store_entry_raw != sg.store_entry_point_raw {
+        p.store_entry_raw = sg.store_entry_point_raw.clone();
+        let store_ref = match p.store_entry_raw {
+            Some(ref b) => Some(b),
+            None => None,
+        };
+        out_to_client.push(encode::encode_server_store_info(v, store_ref).into_vec());
+    }
+    let replay = p.settings.replay_frames(v);
+    if !replay.is_empty() {
+        let mut rvecs: Vec<Vec<u8>> = Vec::with_capacity(replay.len());
+        let mut r: usize = 0;
+        'sw_rp: while r < replay.len() {
+            rvecs.push(replay[r].clone().into_vec());
+            r += 1;
+        }
+        send_leg_frames(next_leg, next_comp, rvecs.as_slice(), fx);
+    }
+    p.world.dimension = sg.dimension;
+    p.world.set_spawn(false, sg.default_spawn.x, sg.default_spawn.z);
+    p.route.next_index = 0;
+    Ok(EntityMap {
+        client_runtime,
+        client_unique,
+        server_runtime: sg.runtime_id,
+        server_unique: sg.entity_id,
+    })
+}
+
+pub fn on_leg_batch_with_link(
+    p: &mut OnlineData,
+    mut link: Link,
+    leg: LegId,
+    batch_bytes: &[u8],
+    params: &BackendParams<'_>,
+    cmd_cache: &mut CommandInjectCache,
+    fx: &mut Vec<Effect>,
+) -> (Option<Link>, BackendBatchOutcome) {
+    let mut outcome = BackendBatchOutcome::empty();
+    let Some((leg_comp, started_as_cur)) = leg_compression_for(&link, leg) else {
+        return (Some(link), outcome);
+    };
+    let cap = if params.max_decompressed > MAX_DECOMPRESSED {
+        MAX_DECOMPRESSED
+    } else {
+        params.max_decompressed
+    };
+    let Ok(mut frames) = batch::decode_with_limit(batch_bytes, leg_comp, cap) else {
+        return (Some(link), outcome);
+    };
+    let v = p.version;
+    let mut out_to_client: Vec<Vec<u8>> = Vec::with_capacity(frames.len());
+    let mut all_unchanged = started_as_cur;
+
+    let mut fi: usize = 0;
+    'be_fr: while fi < frames.len() {
+        let role = leg_role(&link, leg);
+        if role == 0 {
+            break;
+        }
+        let frame_vec = core::mem::take(&mut frames[fi]);
+        fi += 1;
+
+        if role == 1 {
+            all_unchanged = false;
+            let frame_bytes = Bytes::from_vec(frame_vec);
+            if let Ok(raw) = RawPacket::parse(v, frame_bytes) {
+                let (next_link, fail) = handle_pending_frame(p, link, leg, &raw, params, fx);
+                if let Some(f) = fail {
+                    outcome.failure = Some(f);
+                    return (next_link, outcome);
+                }
+                match next_link {
+                    Some(l) => {
+                        link = l;
+                    }
+                    None => return (None, outcome),
+                }
+            }
+            continue;
+        }
+
+        if role == 2 {
+            all_unchanged = false;
+            let frame_bytes = Bytes::from_vec(frame_vec);
+            let Ok(raw) = RawPacket::parse(v, frame_bytes.clone()) else {
+                out_to_client.push(frame_bytes.into_vec());
+                continue;
+            };
+            if raw.id() == PLUGIN_MESSAGE_PACKET_ID {
+                continue;
+            }
+            if let Some(Ok(cb)) = clientbound(v, &raw) {
+                match cb {
+                    Clientbound::StartGame(sg) => {
+                        p.joined = Some(JoinedInfo::from_start_game(&sg));
+                        p.store_entry_raw = sg.store_entry_point_raw.clone();
+                        p.world.dimension = sg.dimension;
+                        p.world.set_spawn(false, sg.default_spawn.x, sg.default_spawn.z);
+                        p.route.next_index = 0;
+                        let emap = EntityMap {
+                            client_runtime: sg.runtime_id,
+                            client_unique: sg.entity_id,
+                            server_runtime: sg.runtime_id,
+                            server_unique: sg.entity_id,
+                        };
+                        let fwd = match first_join_start_game(
+                            &raw,
+                            sg.seed_span,
+                            sg.client_side_generation_span,
+                        ) {
+                            Some(patched) => patched.into_vec(),
+                            None => frame_bytes.into_vec(),
+                        };
+                        out_to_client.push(fwd);
+                        match link {
+                            Link::Connecting {
+                                stage: ConnectStage::Joining(t, _),
+                                attempt,
+                            } => {
+                                outcome.connected_server = Some(attempt.server);
+                                link = Link::Linked {
+                                    cur: to_active(t, emap, false),
+                                };
+                            }
+                            other => {
+                                link = other;
+                            }
+                        }
+                        continue;
+                    }
+                    Clientbound::Disconnect(d) => {
+                        let reason = disconnect_reason_text(&d);
+                        match link {
+                            Link::Connecting {
+                                stage: ConnectStage::Joining(t, _),
+                                attempt,
+                            } => {
+                                close_leg(t.leg, CloseMode::Graceful, fx);
+                                outcome.failure = Some(BackendFail {
+                                    server: attempt.server,
+                                    reason,
+                                    kicked: true,
+                                    was_current: false,
+                                });
+                                if !out_to_client.is_empty() {
+                                    send_client_frames(
+                                        params.player,
+                                        Some(p.compression),
+                                        out_to_client.as_slice(),
+                                        fx,
+                                    );
+                                }
+                                return (None, outcome);
+                            }
+                            other => {
+                                link = other;
+                            }
+                        }
+                        continue;
+                    }
+                    Clientbound::ResourcePacksInfo(packs) => {
+                        if p.proxy_packs_active {
+                            let next_comp = match leg_compression_for(&link, leg) {
+                                Some((c, _)) => c,
+                                None => None,
+                            };
+                            send_leg_one(
+                                leg,
+                                next_comp,
+                                encode::encode_rp_downloading_finished(v),
+                                fx,
+                            );
+                        } else {
+                            let _ = p.check_resource_packs(packs.as_slice());
+                            p.applied_packs = pack_refs_to_plan_entries(packs.as_slice());
+                            out_to_client.push(frame_bytes.into_vec());
+                        }
+                        continue;
+                    }
+                    Clientbound::ResourcePackStack(sv) => {
+                        if p.proxy_packs_active && p.awaiting_first_stack {
+                            p.awaiting_first_stack = false;
+                            let triples = if p.packs_declined {
+                                Vec::new()
+                            } else {
+                                plan_to_stack_triples(p.applied_packs.as_slice())
+                            };
+                            match splice_resource_pack_stack(
+                                v,
+                                raw.header(),
+                                raw.body(),
+                                sv.packs_span,
+                                p.proxy_packs_required,
+                                triples.as_slice(),
+                            ) {
+                                Some(patched) => out_to_client.push(patched.into_vec()),
+                                None => out_to_client.push(frame_bytes.into_vec()),
+                            }
+                        } else {
+                            out_to_client.push(frame_bytes.into_vec());
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            out_to_client.push(frame_bytes.into_vec());
+            continue;
+        }
+
+        if role == 3 {
+            all_unchanged = false;
+            let frame_bytes = Bytes::from_vec(frame_vec);
+            let Ok(raw) = RawPacket::parse(v, frame_bytes) else {
+                continue;
+            };
+            if let Some(Ok(cb)) = clientbound(v, &raw) {
+                match cb {
+                    Clientbound::StartGame(sg) => {
+                        let next_comp = match leg_compression_for(&link, leg) {
+                            Some((c, _)) => c,
+                            None => None,
+                        };
+                        match promote_switch_start_game(
+                            p,
+                            &sg,
+                            leg,
+                            next_comp,
+                            params,
+                            &mut out_to_client,
+                            fx,
+                        ) {
+                            Ok(emap) => match link {
+                                Link::Dark {
+                                    cur,
+                                    next,
+                                    fade,
+                                    attempt,
+                                } => {
+                                    let old_srv = String::from(cur.leg.server());
+                                    close_leg(cur.leg, CloseMode::Graceful, fx);
+                                    outcome.disconnected_old_server = Some(old_srv);
+                                    outcome.connected_server = Some(attempt.server);
+                                    link = Link::AwaitingSpawn {
+                                        cur: to_active(next, emap, true),
+                                        fade,
+                                    };
+                                }
+                                Link::Orphaned {
+                                    stage: OrphanStage::Dark(next, fade),
+                                    attempt,
+                                } => {
+                                    outcome.connected_server = Some(attempt.server);
+                                    link = Link::AwaitingSpawn {
+                                        cur: to_active(next, emap, true),
+                                        fade,
+                                    };
+                                }
+                                other => {
+                                    link = other;
+                                }
+                            },
+                            Err((reasons, reason)) => {
+                                send_client_one(
+                                    params.player,
+                                    Some(p.compression),
+                                    fade_back_in_frame(v),
+                                    fx,
+                                );
+                                p.hud_restore_at_ms =
+                                    Some(params.now_ms.saturating_add(HUD_RESTORE_DELAY_MS));
+                                match link {
+                                    Link::Dark {
+                                        cur,
+                                        next,
+                                        fade: _,
+                                        attempt,
+                                    } => {
+                                        let prev_srv = String::from(cur.leg.server());
+                                        close_leg(next.leg, CloseMode::Graceful, fx);
+                                        if reasons != 0 {
+                                            outcome.incompatible = Some(SwitchIncompatibility {
+                                                target_server: attempt.server,
+                                                previous_server: Some(prev_srv),
+                                                reasons,
+                                                can_stay: true,
+                                                default_reason: String::from(reason),
+                                            });
+                                        } else {
+                                            outcome.failure = Some(BackendFail {
+                                                server: attempt.server,
+                                                reason: String::from(reason),
+                                                kicked: false,
+                                                was_current: false,
+                                            });
+                                        }
+                                        return (Some(Link::Linked { cur }), outcome);
+                                    }
+                                    Link::Orphaned {
+                                        stage: OrphanStage::Dark(next, _),
+                                        attempt,
+                                    } => {
+                                        close_leg(next.leg, CloseMode::Graceful, fx);
+                                        if reasons != 0 {
+                                            outcome.incompatible = Some(SwitchIncompatibility {
+                                                target_server: attempt.server,
+                                                previous_server: None,
+                                                reasons,
+                                                can_stay: false,
+                                                default_reason: String::from(reason),
+                                            });
+                                        } else {
+                                            outcome.failure = Some(BackendFail {
+                                                server: attempt.server,
+                                                reason: String::from(reason),
+                                                kicked: false,
+                                                was_current: false,
+                                            });
+                                        }
+                                        return (None, outcome);
+                                    }
+                                    other => {
+                                        link = other;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Clientbound::Disconnect(d) => {
+                        let reason = disconnect_reason_text(&d);
+                        send_client_one(
+                            params.player,
+                            Some(p.compression),
+                            fade_back_in_frame(v),
+                            fx,
+                        );
+                        p.hud_restore_at_ms =
+                            Some(params.now_ms.saturating_add(HUD_RESTORE_DELAY_MS));
+                        match link {
+                            Link::Dark {
+                                cur,
+                                next,
+                                fade: _,
+                                attempt,
+                            } => {
+                                close_leg(next.leg, CloseMode::Graceful, fx);
+                                outcome.failure = Some(BackendFail {
+                                    server: attempt.server,
+                                    reason,
+                                    kicked: true,
+                                    was_current: false,
+                                });
+                                return (Some(Link::Linked { cur }), outcome);
+                            }
+                            Link::Orphaned {
+                                stage: OrphanStage::Dark(next, _),
+                                attempt,
+                            } => {
+                                close_leg(next.leg, CloseMode::Graceful, fx);
+                                outcome.failure = Some(BackendFail {
+                                    server: attempt.server,
+                                    reason,
+                                    kicked: true,
+                                    was_current: false,
+                                });
+                                return (None, outcome);
+                            }
+                            other => {
+                                link = other;
+                            }
+                        }
+                    }
+                    Clientbound::ResourcePacksInfo(packs) => {
+                        if p.proxy_packs_active || p.check_resource_packs(packs.as_slice()) {
+                            let next_comp = match leg_compression_for(&link, leg) {
+                                Some((c, _)) => c,
+                                None => None,
+                            };
+                            send_leg_one(
+                                leg,
+                                next_comp,
+                                encode::encode_rp_downloading_finished(v),
+                                fx,
+                            );
+                        } else {
+                            send_client_one(
+                                params.player,
+                                Some(p.compression),
+                                fade_back_in_frame(v),
+                                fx,
+                            );
+                            p.hud_restore_at_ms =
+                                Some(params.now_ms.saturating_add(HUD_RESTORE_DELAY_MS));
+                            match link {
+                                Link::Dark {
+                                    cur,
+                                    next,
+                                    fade: _,
+                                    attempt,
+                                } => {
+                                    let prev_srv = String::from(cur.leg.server());
+                                    close_leg(next.leg, CloseMode::Graceful, fx);
+                                    outcome.incompatible = Some(SwitchIncompatibility {
+                                        target_server: attempt.server,
+                                        previous_server: Some(prev_srv),
+                                        reasons: INCOMPAT_RESOURCE_PACKS,
+                                        can_stay: true,
+                                        default_reason: String::from(
+                                            "it needs other resource packs than the ones you joined with",
+                                        ),
+                                    });
+                                    return (Some(Link::Linked { cur }), outcome);
+                                }
+                                Link::Orphaned {
+                                    stage: OrphanStage::Dark(next, _),
+                                    attempt,
+                                } => {
+                                    close_leg(next.leg, CloseMode::Graceful, fx);
+                                    outcome.incompatible = Some(SwitchIncompatibility {
+                                        target_server: attempt.server,
+                                        previous_server: None,
+                                        reasons: INCOMPAT_RESOURCE_PACKS,
+                                        can_stay: false,
+                                        default_reason: String::from(
+                                            "it needs other resource packs than the ones you joined with",
+                                        ),
+                                    });
+                                    return (None, outcome);
+                                }
+                                other => {
+                                    link = other;
+                                }
+                            }
+                        }
+                    }
+                    Clientbound::ResourcePackStack(_) => {
+                        let next_comp = match leg_compression_for(&link, leg) {
+                            Some((c, _)) => c,
+                            None => None,
+                        };
+                        send_leg_one(leg, next_comp, encode::encode_rp_stack_finished(v), fx);
+                    }
+                    _ => {}
+                }
+            }
+            continue;
+        }
+
+        let (cur_emap, cur_joined_by_switch, cur_comp) = match link {
+            Link::Linked { ref cur }
+            | Link::Switching { ref cur, .. }
+            | Link::Dark { ref cur, .. }
+            | Link::AwaitingSpawn { ref cur, .. } => {
+                (cur.emap, cur.joined_by_switch, cur.compression)
+            }
+            Link::AwaitingPluginRoute { cur: Some(ref cur), .. } => {
+                (cur.emap, cur.joined_by_switch, cur.compression)
+            }
+            _ => continue,
+        };
+
+        let Ok(plan) = plan_frame_slice(v, frame_vec.as_slice()) else {
+            out_to_client.push(frame_vec);
+            continue;
+        };
+        if plan.id == PLUGIN_MESSAGE_PACKET_ID {
+            all_unchanged = false;
+            if let Some((channel, data)) = decode_plugin_message_frame(frame_vec.as_slice()) {
+                if !link_plugin_msg_ready(&link) {
+                    mark_leg_plugin_msg_ready(&mut link, leg);
+                    outcome.plugin_msg_ready_changed = true;
+                }
+                if channel.as_str() != PLUGIN_REGISTER_CHANNEL {
+                    outcome.plugin_messages.push((channel, data));
+                }
+            }
+            continue;
+        }
+        let need_view = plan.class == PacketClass::Control || plan.class == PacketClass::ControlId;
+        let need_scan = plan.class == PacketClass::Id || plan.class == PacketClass::ControlId;
+        let do_scan = need_scan && !cur_emap.is_identity();
+
+        if !need_view && !do_scan {
+            out_to_client.push(frame_vec);
+            continue;
+        }
+
+        let mut work_bytes = Bytes::from_vec(frame_vec);
+        let mut reused_raw: Option<RawPacket> = None;
+        if do_scan {
+            if let Ok(raw_pre) = RawPacket::parse(v, work_bytes.clone()) {
+                match rewrite_frame(&raw_pre, &cur_emap) {
+                    RewriteOutcome::Unchanged => {
+                        if need_view {
+                            reused_raw = Some(raw_pre);
+                        }
+                    }
+                    RewriteOutcome::Patched(patched) => {
+                        work_bytes = patched;
+                        all_unchanged = false;
+                    }
+                    RewriteOutcome::Malformed(_) => {
+                        outcome.malformed.push((v, plan.id));
+                        if need_view {
+                            reused_raw = Some(raw_pre);
+                        }
+                    }
+                }
+            }
+        }
+
+        if !need_view {
+            out_to_client.push(work_bytes.into_vec());
+            continue;
+        }
+
+        let raw = match reused_raw {
+            Some(r) => r,
+            None => match RawPacket::parse(v, work_bytes.clone()) {
+                Ok(r) => r,
+                Err(_) => {
+                    out_to_client.push(work_bytes.into_vec());
+                    continue;
+                }
+            },
+        };
+        let Some(Ok(cb)) = clientbound(v, &raw) else {
+            drop(raw);
+            out_to_client.push(work_bytes.into_vec());
+            continue;
+        };
+
+        let own_runtime = match p.joined {
+            Some(ref j) => j.runtime_id,
+            None => cur_emap.client_runtime,
+        };
+
+        match cb {
+            Clientbound::Disconnect(d) => {
+                all_unchanged = false;
+                if !out_to_client.is_empty() {
+                    send_client_frames(
+                        params.player,
+                        Some(p.compression),
+                        out_to_client.as_slice(),
+                        fx,
+                    );
+                    out_to_client.clear();
+                }
+                let reason = disconnect_reason_text(&d);
+                match link {
+                    Link::Linked { cur } | Link::AwaitingSpawn { cur, fade: _ } => {
+                        outcome.failure = Some(kick_current(cur, reason, fx));
+                        return (None, outcome);
+                    }
+                    Link::Switching { cur, next, attempt } => {
+                        outcome.failure = Some(kick_current(cur, reason, fx));
+                        return (
+                            Some(Link::Orphaned {
+                                stage: OrphanStage::Pending(next),
+                                attempt,
+                            }),
+                            outcome,
+                        );
+                    }
+                    Link::Dark {
+                        cur,
+                        next,
+                        fade,
+                        attempt,
+                    } => {
+                        outcome.failure = Some(kick_current(cur, reason, fx));
+                        return (
+                            Some(Link::Orphaned {
+                                stage: OrphanStage::Dark(next, fade),
+                                attempt,
+                            }),
+                            outcome,
+                        );
+                    }
+                    Link::AwaitingPluginRoute {
+                        cur: Some(cur),
+                        hook_id,
+                        deadline_ms,
+                        kind,
+                    } => {
+                        outcome.failure = Some(kick_current(cur, reason, fx));
+                        return (
+                            Some(Link::AwaitingPluginRoute {
+                                cur: None,
+                                hook_id,
+                                deadline_ms,
+                                kind,
+                            }),
+                            outcome,
+                        );
+                    }
+                    other => {
+                        link = other;
+                    }
+                }
+            }
+            Clientbound::PlayStatus(ps) => {
+                drop(raw);
+                if role == 5 && ps.0 == consts::play_status_player_spawn(v) {
+                    all_unchanged = false;
+                    let mut back_frames: Vec<Vec<u8>> = Vec::with_capacity(2);
+                    back_frames.push(encode::encode_loading_screen_end(v).into_vec());
+                    back_frames.push(
+                        encode::encode_set_local_player_as_initialized(v, cur_emap.server_runtime)
+                            .into_vec(),
+                    );
+                    send_leg_frames(leg, cur_comp, back_frames.as_slice(), fx);
+                    out_to_client.push(work_bytes.into_vec());
+                    out_to_client.push(fade_back_in_frame(v).into_vec());
+                    p.hud_restore_at_ms =
+                        Some(params.now_ms.saturating_add(HUD_RESTORE_DELAY_MS));
+                    match link {
+                        Link::AwaitingSpawn { cur, fade: _ } => {
+                            outcome.spawned_server = Some(String::from(cur.leg.server()));
+                            link = Link::Linked { cur };
+                        }
+                        other => {
+                            link = other;
+                        }
+                    }
+                } else {
+                    if ps.0 == consts::play_status_player_spawn(v) {
+                        if let Link::Linked { ref cur } = link {
+                            outcome.spawned_server = Some(String::from(cur.leg.server()));
+                        }
+                    }
+                    out_to_client.push(work_bytes.into_vec());
+                }
+            }
+            Clientbound::Registry { id } => {
+                let status = p.check_registry(id, raw.body());
+                drop(raw);
+                match status {
+                    RegistryStatus::First => {
+                        out_to_client.push(work_bytes.into_vec());
+                    }
+                    RegistryStatus::Same => {
+                        all_unchanged = false;
+                    }
+                    RegistryStatus::Different => {
+                        all_unchanged = false;
+                        let target_srv = match crate::link::link_current_server(&link) {
+                            Some(s) => String::from(s),
+                            None => String::new(),
+                        };
+                        close_link(link, CloseMode::Graceful, fx);
+                        outcome.incompatible = Some(SwitchIncompatibility {
+                            target_server: target_srv,
+                            previous_server: None,
+                            reasons: INCOMPAT_REGISTRIES,
+                            can_stay: false,
+                            default_reason: String::from("The backend has incompatible registries."),
+                        });
+                        return (None, outcome);
+                    }
+                }
+            }
+            Clientbound::BiomeOrActorIds => {
+                drop(raw);
+                if cur_joined_by_switch {
+                    all_unchanged = false;
+                } else {
+                    out_to_client.push(work_bytes.into_vec());
+                }
+            }
+            Clientbound::Transfer(tr) => {
+                drop(raw);
+                if let Ok(dest) = core::str::from_utf8(tr.host.as_bytes()) {
+                    all_unchanged = false;
+                    outcome.transfer = Some((String::from(dest), tr.port, work_bytes.into_vec()));
+                } else {
+                    out_to_client.push(work_bytes.into_vec());
+                }
+            }
+            Clientbound::AvailableCommands => {
+                if params.announce_proxy_commands {
+                    if let Some(spec) = params.inject_spec {
+                        if let Some(rewritten) =
+                            cmd_cache.lookup_or_inject(v, params.builtin_mask, raw.body(), spec)
+                        {
+                            drop(raw);
+                            all_unchanged = false;
+                            out_to_client.push(rewritten.into_vec());
+                            continue;
+                        }
+                    }
+                }
+                drop(raw);
+                out_to_client.push(work_bytes.into_vec());
+            }
+            Clientbound::PlayerList(delta) => {
+                drop(raw);
+                p.player_list.process(&delta);
+                out_to_client.push(work_bytes.into_vec());
+            }
+            Clientbound::ServerStoreInfo(raw_store) => {
+                drop(raw);
+                p.store_entry_raw = raw_store;
+                out_to_client.push(work_bytes.into_vec());
+            }
+            Clientbound::Respawn(rs) => {
+                drop(raw);
+                if role != 5 && rs.state == RespawnStateCode::Searching {
+                    p.proxy_respawn = false;
+                }
+                p.world
+                    .track(&Clientbound::Respawn(rs), own_runtime, p.settings.view_distance());
+                out_to_client.push(work_bytes.into_vec());
+            }
+            other => {
+                drop(raw);
+                p.world.track(&other, own_runtime, p.settings.view_distance());
+                out_to_client.push(work_bytes.into_vec());
+            }
+        }
+    }
+
+    if !out_to_client.is_empty() {
+        if all_unchanged
+            && batch::can_pass_through(batch_bytes, leg_comp, Some(p.compression))
+        {
+            let mut copy = Vec::with_capacity(batch_bytes.len());
+            copy.extend_from_copies(batch_bytes);
+            fx.push(Effect::SendClient {
+                player: params.player,
+                batch: copy,
+            });
+        } else {
+            send_client_frames(
+                params.player,
+                Some(p.compression),
+                out_to_client.as_slice(),
+                fx,
+            );
+        }
+    }
+
+    (Some(link), outcome)
+}
+
+pub fn on_backend_login_built(
+    link: Link,
+    leg: LegId,
+    job_id: u64,
+    v: ProtocolVersion,
+    request: Option<Vec<u8>>,
+    fx: &mut Vec<Effect>,
+) -> (Option<Link>, Option<BackendFail>) {
+    let matches = match &link {
+        Link::Connecting {
+            stage: ConnectStage::Pending(p),
+            ..
+        } => p.leg.id() == leg && p.computing_job == Some(job_id),
+        Link::Switching { next, .. } => next.leg.id() == leg && next.computing_job == Some(job_id),
+        Link::Orphaned {
+            stage: OrphanStage::Pending(p),
+            ..
+        } => p.leg.id() == leg && p.computing_job == Some(job_id),
+        _ => false,
+    };
+    if !matches {
+        return (Some(link), None);
+    }
+    let Some(req_vec) = request else {
+        return fail_pending_leg(link, "invalid packet from backend", true, fx);
+    };
+    let req_bytes = Bytes::from_vec(req_vec);
+    let comp = match leg_compression_for(&link, leg) {
+        Some((c, _)) => c,
+        None => None,
+    };
+    let login_frame = encode::encode_login(v, v.get_protocol(), &req_bytes);
+    send_leg_one(leg, comp, login_frame, fx);
+    let updated = match link {
+        Link::Connecting {
+            stage: ConnectStage::Pending(mut pend),
+            attempt,
+        } => {
+            pend.computing_job = None;
+            pend.login_sent = true;
+            Link::Connecting {
+                stage: ConnectStage::Pending(pend),
+                attempt,
+            }
+        }
+        Link::Switching {
+            cur,
+            mut next,
+            attempt,
+        } => {
+            next.computing_job = None;
+            next.login_sent = true;
+            Link::Switching { cur, next, attempt }
+        }
+        Link::Orphaned {
+            stage: OrphanStage::Pending(mut pend),
+            attempt,
+        } => {
+            pend.computing_job = None;
+            pend.login_sent = true;
+            Link::Orphaned {
+                stage: OrphanStage::Pending(pend),
+                attempt,
+            }
+        }
+        other => other,
+    };
+    (Some(updated), None)
+}
+
+pub fn on_backend_handshake_verified(
+    link: Link,
+    leg: LegId,
+    job_id: u64,
+    v: ProtocolVersion,
+    ok: bool,
+    fx: &mut Vec<Effect>,
+) -> (Option<Link>, Option<BackendFail>) {
+    let matches = match &link {
+        Link::Connecting {
+            stage: ConnectStage::Pending(p),
+            ..
+        } => p.leg.id() == leg && p.computing_job == Some(job_id),
+        Link::Switching { next, .. } => next.leg.id() == leg && next.computing_job == Some(job_id),
+        Link::Orphaned {
+            stage: OrphanStage::Pending(p),
+            ..
+        } => p.leg.id() == leg && p.computing_job == Some(job_id),
+        _ => false,
+    };
+    if !matches {
+        return (Some(link), None);
+    }
+    if !ok {
+        return fail_pending_leg(link, "invalid packet from backend", true, fx);
+    }
+    let comp = match leg_compression_for(&link, leg) {
+        Some((c, _)) => c,
+        None => None,
+    };
+    send_leg_one(leg, comp, encode::encode_client_to_server_handshake(v), fx);
+    let updated = match link {
+        Link::Connecting {
+            stage: ConnectStage::Pending(mut pend),
+            attempt,
+        } => {
+            pend.computing_job = None;
+            Link::Connecting {
+                stage: ConnectStage::Pending(pend),
+                attempt,
+            }
+        }
+        Link::Switching {
+            cur,
+            mut next,
+            attempt,
+        } => {
+            next.computing_job = None;
+            Link::Switching { cur, next, attempt }
+        }
+        Link::Orphaned {
+            stage: OrphanStage::Pending(mut pend),
+            attempt,
+        } => {
+            pend.computing_job = None;
+            Link::Orphaned {
+                stage: OrphanStage::Pending(pend),
+                attempt,
+            }
+        }
+        other => other,
+    };
+    (Some(updated), None)
+}

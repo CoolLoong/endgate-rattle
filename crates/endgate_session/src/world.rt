@@ -1,0 +1,678 @@
+use endgate_protocol::{
+    ActorRuntimeID, ActorUniqueID, BStr, BossBarOp, Bytes, CameraFade, Clientbound, ContainerRef,
+    ProtocolVersion, RespawnStateCode, StartGameView, consts, encode,
+};
+
+const SPAWN_RADIUS: i32 = 112;
+const MARGIN: i32 = 2;
+const NETHER: i32 = 1;
+const THE_END: i32 = 2;
+const START_RAINING: i32 = 3001;
+const START_THUNDERSTORM: i32 = 3002;
+const STOP_RAINING: i32 = 3003;
+const STOP_THUNDERSTORM: i32 = 3004;
+const FADE_IN_SECONDS: f32 = 0.12;
+const FADE_OUT_SECONDS: f32 = 0.20;
+const BLACK_SECONDS: f32 = 1.0;
+pub const HUD_RESTORE_DELAY_MS: u64 = 220;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ChunkView {
+    x: i32,
+    z: i32,
+    radius: i32,
+}
+
+impl ChunkView {
+    fn holds(&self, cx: i32, cz: i32) -> bool {
+        let dx = (cx as i64) - (self.x as i64);
+        let dz = (cz as i64) - (self.z as i64);
+        let adx = if dx < 0 { -dx } else { dx };
+        let adz = if dz < 0 { -dz } else { dz };
+        let lim = (self.radius as i64) + (MARGIN as i64);
+        adx <= lim && adz <= lim
+    }
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct WorldState {
+    pub actors: Vec<i64>,
+    pub boss_bars: Vec<i64>,
+    pub objectives: Vec<BStr>,
+    pub scores: Vec<(i64, BStr)>,
+    pub effects: Vec<i32>,
+    pub container: Option<ContainerRef>,
+    pub shapes: Vec<u64>,
+    pub links: Vec<(i64, i64)>,
+    pub input_locks: u32,
+    pub dead: bool,
+    pub chunks: Vec<(i32, i32)>,
+    pub dimension: i32,
+    chunk_radius: Option<i32>,
+    publisher: Option<ChunkView>,
+    world_spawn: Option<ChunkView>,
+    respawn: Option<ChunkView>,
+    player_chunk: Option<(i32, i32)>,
+}
+
+fn push_unique_i64(v: &mut Vec<i64>, x: i64) {
+    let mut i: usize = 0;
+    'w_pu64: while i < v.len() {
+        if v[i] == x {
+            return;
+        }
+        i += 1;
+    }
+    if v.len() < 8192 {
+        v.push(x);
+    }
+}
+
+fn remove_i64(v: &mut Vec<i64>, x: i64) {
+    let mut i: usize = 0;
+    'w_rm64: while i < v.len() {
+        if v[i] == x {
+            let _ = v.remove(i);
+            return;
+        }
+        i += 1;
+    }
+}
+
+fn push_unique_u64(v: &mut Vec<u64>, x: u64) {
+    let mut i: usize = 0;
+    'w_pu64u: while i < v.len() {
+        if v[i] == x {
+            return;
+        }
+        i += 1;
+    }
+    if v.len() < 4096 {
+        v.push(x);
+    }
+}
+
+fn remove_u64(v: &mut Vec<u64>, x: u64) {
+    let mut i: usize = 0;
+    'w_rm64u: while i < v.len() {
+        if v[i] == x {
+            let _ = v.remove(i);
+            return;
+        }
+        i += 1;
+    }
+}
+
+fn push_unique_i32(v: &mut Vec<i32>, x: i32) {
+    let mut i: usize = 0;
+    'w_pu32: while i < v.len() {
+        if v[i] == x {
+            return;
+        }
+        i += 1;
+    }
+    if v.len() < 1024 {
+        v.push(x);
+    }
+}
+
+fn remove_i32(v: &mut Vec<i32>, x: i32) {
+    let mut i: usize = 0;
+    'w_rm32: while i < v.len() {
+        if v[i] == x {
+            let _ = v.remove(i);
+            return;
+        }
+        i += 1;
+    }
+}
+
+fn push_unique_pair_i64(v: &mut Vec<(i64, i64)>, p: (i64, i64)) {
+    let mut i: usize = 0;
+    'w_pup64: while i < v.len() {
+        if v[i] == p {
+            return;
+        }
+        i += 1;
+    }
+    if v.len() < 4096 {
+        v.push(p);
+    }
+}
+
+fn push_unique_pair_i32(v: &mut Vec<(i32, i32)>, p: (i32, i32)) {
+    let mut i: usize = 0;
+    'w_pup32: while i < v.len() {
+        if v[i] == p {
+            return;
+        }
+        i += 1;
+    }
+    if v.len() < 16384 {
+        v.push(p);
+    }
+}
+
+fn push_unique_bstr(v: &mut Vec<BStr>, x: BStr) {
+    let mut i: usize = 0;
+    'w_pubs: while i < v.len() {
+        if v[i].as_bytes() == x.as_bytes() {
+            return;
+        }
+        i += 1;
+    }
+    if v.len() < 1024 {
+        v.push(x);
+    }
+}
+
+pub fn floor_block(coord: f32) -> i32 {
+    let bits = coord.to_bits();
+    let sign = (bits >> 31) != 0;
+    let exp_raw = ((bits >> 23) & 0xff) as i32;
+    let frac = bits & 0x7f_ffff;
+    if exp_raw == 0xff {
+        return 0;
+    }
+    let exp = exp_raw - 127;
+    if exp < 0 {
+        if sign && (bits & 0x7fff_ffff) != 0 {
+            return -1;
+        }
+        return 0;
+    }
+    if exp >= 31 {
+        if sign {
+            return -2147483648;
+        }
+        return 2147483647;
+    }
+    let mant: u64 = 0x80_0000u64 | (frac as u64);
+    if exp >= 23 {
+        let shift = (exp - 23) as u32;
+        let mag = mant << shift;
+        if sign {
+            if mag >= 2147483648 {
+                -2147483648
+            } else {
+                -(mag as i32)
+            }
+        } else if mag >= 2147483647 {
+            2147483647
+        } else {
+            mag as i32
+        }
+    } else {
+        let shift = (23 - exp) as u32;
+        let int_part = mant >> shift;
+        let mask = (1u64 << shift).wrapping_sub(1);
+        let has_frac = (mant & mask) != 0;
+        if sign {
+            let adj = if has_frac { int_part + 1 } else { int_part };
+            if adj >= 2147483648 {
+                -2147483648
+            } else {
+                -(adj as i32)
+            }
+        } else {
+            int_part as i32
+        }
+    }
+}
+
+pub fn intensity_i32(level: f32) -> i32 {
+    let bits = level.to_bits();
+    if (bits >> 31) != 0 {
+        return 0;
+    }
+    let exp_raw = (bits >> 23) & 0xff;
+    if exp_raw == 0xff || exp_raw < 111 {
+        return 0;
+    }
+    if exp_raw >= 142 {
+        return 2147483647;
+    }
+    let frac = bits & 0x7f_ffff;
+    let mant: u64 = (0x80_0000u64 | (frac as u64)) * 65535u64;
+    let shift = (150 - exp_raw) as u32;
+    let v = mant >> shift;
+    if v >= 2147483647 {
+        2147483647
+    } else {
+        v as i32
+    }
+}
+
+impl WorldState {
+    pub fn new() -> WorldState {
+        WorldState {
+            actors: Vec::new(),
+            boss_bars: Vec::new(),
+            objectives: Vec::new(),
+            scores: Vec::new(),
+            effects: Vec::new(),
+            container: None,
+            shapes: Vec::new(),
+            links: Vec::new(),
+            input_locks: 0,
+            dead: false,
+            chunks: Vec::new(),
+            dimension: 0,
+            chunk_radius: None,
+            publisher: None,
+            world_spawn: None,
+            respawn: None,
+            player_chunk: None,
+        }
+    }
+
+    pub fn set_spawn(&mut self, respawn: bool, x: i32, z: i32) {
+        let view = Some(ChunkView {
+            x: x >> 4,
+            z: z >> 4,
+            radius: (SPAWN_RADIUS >> 4) + 1,
+        });
+        if respawn {
+            self.respawn = view;
+        } else {
+            self.world_spawn = view;
+        }
+    }
+
+    pub fn set_player_position(&mut self, x: f32, z: f32, view_distance: Option<i32>) {
+        let cx = floor_block(x) >> 4;
+        let cz = floor_block(z) >> 4;
+        if self.player_chunk != Some((cx, cz)) {
+            self.player_chunk = Some((cx, cz));
+            self.prune(view_distance);
+        }
+    }
+
+    fn prune(&mut self, view_distance: Option<i32>) {
+        let Some((px, pz)) = self.player_chunk else {
+            return;
+        };
+        if self.chunk_radius.is_none() && view_distance.is_none() {
+            return;
+        }
+        let cr = match self.chunk_radius {
+            Some(r) => r.saturating_add(1),
+            None => 1,
+        };
+        let vd = match view_distance {
+            Some(v) => v,
+            None => 0,
+        };
+        let rad = if cr > vd { cr } else { vd };
+        let pv = ChunkView {
+            x: px,
+            z: pz,
+            radius: rad,
+        };
+        let mut kept: Vec<(i32, i32)> = Vec::with_capacity(self.chunks.len());
+        let mut i: usize = 0;
+        'w_pr_ch: while i < self.chunks.len() {
+            let (cx, cz) = self.chunks[i];
+            let keep = pv.holds(cx, cz)
+                || match self.publisher {
+                    Some(v) => v.holds(cx, cz),
+                    None => false,
+                }
+                || match self.world_spawn {
+                    Some(v) => v.holds(cx, cz),
+                    None => false,
+                }
+                || match self.respawn {
+                    Some(v) => v.holds(cx, cz),
+                    None => false,
+                };
+            if keep {
+                kept.push((cx, cz));
+            }
+            i += 1;
+        }
+        self.chunks = kept;
+    }
+
+    pub fn track(
+        &mut self,
+        ev: &Clientbound,
+        own_runtime: ActorRuntimeID,
+        view_distance: Option<i32>,
+    ) {
+        match ev {
+            Clientbound::AddActor(uid) => {
+                push_unique_i64(&mut self.actors, uid.0);
+            }
+            Clientbound::RemoveActor(uid) => {
+                let actor = uid.0;
+                remove_i64(&mut self.actors, actor);
+                let mut kept = Vec::with_capacity(self.links.len());
+                let mut i: usize = 0;
+                'w_rm_lk: while i < self.links.len() {
+                    let (v, ri) = self.links[i];
+                    if v != actor && ri != actor {
+                        kept.push((v, ri));
+                    }
+                    i += 1;
+                }
+                self.links = kept;
+            }
+            Clientbound::ActorLink(l) => {
+                let pair = (l.a.0, l.b.0);
+                if l.removes {
+                    let mut i: usize = 0;
+                    'w_rm_sl: while i < self.links.len() {
+                        if self.links[i] == pair {
+                            let _ = self.links.remove(i);
+                            break;
+                        }
+                        i += 1;
+                    }
+                } else {
+                    push_unique_pair_i64(&mut self.links, pair);
+                }
+            }
+            Clientbound::InputLocks(locks) => {
+                self.input_locks = *locks;
+            }
+            Clientbound::Respawn(rs) => {
+                if rs.state == RespawnStateCode::Searching {
+                    self.dead = true;
+                } else if rs.state == RespawnStateCode::ReadyServer {
+                    self.dead = false;
+                }
+            }
+            Clientbound::BossBar(bb) => {
+                if bb.op == BossBarOp::Add {
+                    push_unique_i64(&mut self.boss_bars, bb.boss_id.0);
+                } else if bb.op == BossBarOp::Remove {
+                    remove_i64(&mut self.boss_bars, bb.boss_id.0);
+                }
+            }
+            Clientbound::DisplayObjective(name) => {
+                push_unique_bstr(&mut self.objectives, name.clone());
+            }
+            Clientbound::RemoveObjective(name) => {
+                let mut kept_s = Vec::with_capacity(self.scores.len());
+                let mut i: usize = 0;
+                'w_rs_o: while i < self.scores.len() {
+                    if self.scores[i].1.as_bytes() != name.as_bytes() {
+                        kept_s.push(self.scores[i].clone());
+                    }
+                    i += 1;
+                }
+                self.scores = kept_s;
+                let mut j: usize = 0;
+                'w_ro_o: while j < self.objectives.len() {
+                    if self.objectives[j].as_bytes() == name.as_bytes() {
+                        let _ = self.objectives.remove(j);
+                        break;
+                    }
+                    j += 1;
+                }
+            }
+            Clientbound::Scores(entries) => {
+                let mut i: usize = 0;
+                'w_ss_l: while i < entries.len() {
+                    let entry = &entries[i];
+                    if entry.remove {
+                        let mut j: usize = 0;
+                        'w_ss_r: while j < self.scores.len() {
+                            if self.scores[j].0 == entry.scoreboard_id {
+                                let _ = self.scores.remove(j);
+                                break;
+                            }
+                            j += 1;
+                        }
+                    } else if let Some(ref obj) = entry.objective {
+                        let rid = entry.scoreboard_id;
+                        let mut found = false;
+                        let mut j: usize = 0;
+                        'w_ss_p: while j < self.scores.len() {
+                            if self.scores[j].0 == rid {
+                                self.scores[j].1 = obj.clone();
+                                found = true;
+                                break;
+                            }
+                            j += 1;
+                        }
+                        if !found && self.scores.len() < 4096 {
+                            self.scores.push((rid, obj.clone()));
+                        }
+                    }
+                    i += 1;
+                }
+            }
+            Clientbound::MobEffect(me) => {
+                if me.runtime_id == own_runtime {
+                    if me.remove {
+                        remove_i32(&mut self.effects, me.effect_id);
+                    } else {
+                        push_unique_i32(&mut self.effects, me.effect_id);
+                    }
+                }
+            }
+            Clientbound::ContainerOpen(c) => {
+                self.container = Some(*c);
+            }
+            Clientbound::ContainerClose => {
+                self.container = None;
+            }
+            Clientbound::Shapes(changes) => {
+                let mut i: usize = 0;
+                'w_ps_l: while i < changes.len() {
+                    if changes[i].present {
+                        push_unique_u64(&mut self.shapes, changes[i].network_id);
+                    } else {
+                        remove_u64(&mut self.shapes, changes[i].network_id);
+                    }
+                    i += 1;
+                }
+            }
+            Clientbound::LevelChunk(ch) => {
+                push_unique_pair_i32(&mut self.chunks, (ch.x, ch.z));
+            }
+            Clientbound::ChunkRadiusUpdated(rad) => {
+                self.chunk_radius = Some(*rad);
+                self.prune(view_distance);
+            }
+            Clientbound::Publisher(pub_u) => {
+                let rad_u32 = pub_u.radius >> 4;
+                let rad_i32 = if rad_u32 > 2147483640 {
+                    2147483640i32
+                } else {
+                    (rad_u32 as i32) + 1
+                };
+                self.publisher = Some(ChunkView {
+                    x: pub_u.x >> 4,
+                    z: pub_u.z >> 4,
+                    radius: rad_i32,
+                });
+                self.prune(view_distance);
+            }
+            Clientbound::Spawn(sp) => {
+                self.set_spawn(sp.player_respawn, sp.x, sp.z);
+                self.prune(view_distance);
+            }
+            Clientbound::ChangeDimension(dim) => {
+                self.chunks.clear();
+                self.dimension = *dim;
+            }
+            _ => {}
+        }
+    }
+}
+
+pub fn fade_frame(v: ProtocolVersion, fade_in: f32, hold: f32, fade_out: f32) -> Bytes {
+    encode::encode_fade(
+        v,
+        CameraFade {
+            fade_in,
+            hold,
+            fade_out,
+        },
+    )
+}
+
+pub fn fade_out_frame(v: ProtocolVersion) -> Bytes {
+    fade_frame(v, FADE_IN_SECONDS, BLACK_SECONDS, FADE_OUT_SECONDS)
+}
+
+pub fn keep_black_frame(v: ProtocolVersion) -> Bytes {
+    fade_frame(v, 0.0, BLACK_SECONDS, FADE_OUT_SECONDS)
+}
+
+pub fn fade_back_in_frame(v: ProtocolVersion) -> Bytes {
+    fade_frame(v, 0.0, 0.0, FADE_OUT_SECONDS)
+}
+
+pub fn hud_hide_frame(v: ProtocolVersion) -> Bytes {
+    let hud_elems: [i32; 13] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+    encode::encode_set_hud_hide(v, &hud_elems)
+}
+
+pub fn hud_reset_frame(v: ProtocolVersion) -> Bytes {
+    let hud_elems: [i32; 13] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+    encode::encode_set_hud_reset(v, &hud_elems)
+}
+
+pub fn build_take_back_frames(
+    v: ProtocolVersion,
+    state: &WorldState,
+    runtime_id: ActorRuntimeID,
+) -> Vec<Bytes> {
+    let mut out = Vec::new();
+    let mut i: usize = 0;
+    'tb_lk: while i < state.links.len() {
+        let (a, b) = state.links[i];
+        out.push(encode::encode_actor_link_remove(
+            v,
+            ActorUniqueID(a),
+            ActorUniqueID(b),
+        ));
+        i += 1;
+    }
+    i = 0;
+    'tb_ac: while i < state.actors.len() {
+        out.push(encode::encode_remove_actor(v, ActorUniqueID(state.actors[i])));
+        i += 1;
+    }
+    i = 0;
+    'tb_bb: while i < state.boss_bars.len() {
+        out.push(encode::encode_boss_event_remove(
+            v,
+            ActorUniqueID(state.boss_bars[i]),
+        ));
+        i += 1;
+    }
+    if !state.scores.is_empty() {
+        out.push(encode::encode_set_score_remove(v, state.scores.as_slice()));
+    }
+    i = 0;
+    'tb_ob: while i < state.objectives.len() {
+        out.push(encode::encode_remove_objective(v, &state.objectives[i]));
+        i += 1;
+    }
+    i = 0;
+    'tb_ef: while i < state.effects.len() {
+        out.push(encode::encode_mob_effect_remove(v, runtime_id, state.effects[i]));
+        i += 1;
+    }
+    if state.input_locks != 0 {
+        out.push(encode::encode_update_client_input_locks(v, 0));
+    }
+    if let Some(c) = state.container {
+        out.push(encode::encode_container_close(v, c));
+        if c.container_type == consts::container_type_inventory(v).cast_unsigned() {
+            let entries: [(u32, i64); 1] = [(consts::actor_data_reserved_092(v), 4096i64)];
+            out.push(encode::encode_set_actor_data_i64(v, runtime_id, &entries));
+        }
+    }
+    if !state.shapes.is_empty() {
+        out.push(encode::encode_primitive_shapes_remove(v, state.shapes.as_slice()));
+    }
+    out.push(encode::encode_close_form(v));
+    out.push(encode::encode_stop_all_sounds(v));
+    out.push(hud_hide_frame(v));
+    out.push(encode::encode_player_fog_clear(v));
+    out.push(encode::encode_camera_clear(v));
+    out.push(encode::encode_title_clear(v));
+    out.push(encode::encode_title_reset(v));
+    out
+}
+
+pub fn build_clear_chunks_frames(v: ProtocolVersion, state: &WorldState) -> Vec<Bytes> {
+    let sections: usize = if state.dimension == NETHER {
+        8
+    } else if state.dimension == THE_END {
+        16
+    } else {
+        24
+    };
+    let mut biomes_vec = Vec::with_capacity(sections * 2 + 1);
+    let mut s: usize = 0;
+    'cc_bm: while s < sections {
+        biomes_vec.push(1u8);
+        biomes_vec.push(2u8);
+        s += 1;
+    }
+    biomes_vec.push(0u8);
+    let biomes = Bytes::from_vec(biomes_vec);
+
+    let mut out = Vec::with_capacity(state.chunks.len());
+    let mut i: usize = 0;
+    'cc_ch: while i < state.chunks.len() {
+        let (x, z) = state.chunks[i];
+        out.push(encode::encode_level_chunk_empty(
+            v,
+            x,
+            z,
+            state.dimension,
+            &biomes,
+        ));
+        i += 1;
+    }
+    out
+}
+
+pub fn build_put_world_frames(v: ProtocolVersion, sg: &StartGameView) -> Vec<Bytes> {
+    let mut out = Vec::with_capacity(9);
+    out.push(encode::encode_set_default_game_type(v, sg.game_type));
+    let player_gt = if sg.entity_game_type == consts::game_type_default(v) {
+        sg.game_type
+    } else {
+        sg.entity_game_type
+    };
+    out.push(encode::encode_set_player_game_type(v, player_gt));
+    out.push(encode::encode_set_difficulty(v, sg.difficulty));
+    out.push(encode::encode_game_rules_changed(v, &sg.game_rules_raw));
+    out.push(encode::encode_set_commands_enabled(v, sg.commands_enabled));
+    out.push(encode::encode_set_time(v, sg.time));
+    out.push(encode::encode_set_spawn_world(
+        v,
+        sg.default_spawn,
+        sg.dimension,
+    ));
+    let rain_ev = if sg.rain_level > 0.0 {
+        START_RAINING
+    } else {
+        STOP_RAINING
+    };
+    out.push(encode::encode_level_event(
+        v,
+        rain_ev,
+        intensity_i32(sg.rain_level),
+    ));
+    let thunder_ev = if sg.lightning_level > 0.0 {
+        START_THUNDERSTORM
+    } else {
+        STOP_THUNDERSTORM
+    };
+    out.push(encode::encode_level_event(
+        v,
+        thunder_ev,
+        intensity_i32(sg.lightning_level),
+    ));
+    out
+}

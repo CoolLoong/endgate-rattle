@@ -1,0 +1,75 @@
+#![targets("x86_64-linux")]
+#![total]
+
+pub mod backend_in;
+pub mod backend_login;
+pub mod client_in;
+pub mod compute;
+pub mod frames;
+pub mod joined;
+pub mod leg;
+pub mod link;
+pub mod login;
+pub mod player;
+pub mod playerlist;
+pub mod types;
+pub mod world;
+
+pub use backend_in::{
+    BackendBatchOutcome, BackendFail, BackendParams, CommandInjectCache, SwitchIncompatibility,
+    cause_text, leg_is_pending, on_backend_handshake_verified, on_backend_login_built,
+    on_leg_batch_with_link, on_leg_down_link, on_leg_up,
+};
+pub use backend_login::{
+    MODERN_FORWARDING_DEFAULT, PLAYER_INFO_CLAIM, build_backend_login_request,
+    build_backend_login_request_with_forwarding, verify_backend_handshake,
+};
+pub use client_in::{
+    ClientFrameAction, buffer_for_backend, deliver_client_frames, flush_pending_to_leg,
+    process_client_frame, process_client_frame_with_hooks,
+};
+pub use compute::{ClientLoginOutcome, ComputeJob, ComputeResult, execute_compute_job};
+pub use frames::{
+    batch_to_proto_algo, disconnect_reason_text, login_failure_message, play_status_for,
+    proto_to_batch_algo, reason_of, send_client_frames, send_client_one, send_leg_frames,
+    send_leg_one,
+};
+pub use joined::{
+    ClientSettings, INCOMPAT_BLOCKS, INCOMPAT_BLOCK_BREAKING, INCOMPAT_EXPERIMENTS,
+    INCOMPAT_REGISTRIES, INCOMPAT_RESOURCE_PACKS, JoinedInfo, RegistryStatus, Route,
+};
+pub use leg::{
+    Active, CloseMode, LegRef, Pending, Transition, ack_leg_down, close_leg, open_leg, to_active,
+    to_transition,
+};
+pub use link::{
+    Attempt, ConnectStage, Fade, KEEP_BLACK_EVERY_MS, KEEP_BLACK_FIRST_MS, Link, LinkFailure,
+    LinkTickResult, OrphanStage, RouteHookKind, close_link, leg_ids, link_current_server,
+    link_earliest_deadline, link_has_leg, link_has_next, link_in_flight_server,
+    link_plugin_msg_ready, mark_leg_plugin_msg_ready, tick_link,
+};
+pub use login::{
+    LoginCfg, LoginStep, ProxyPackStep, close_with_disconnect, close_with_play_status,
+    encode_plan_packs_info, login_deadline, on_client_handshake_batch, on_client_login_computed,
+    on_handshake_batch, on_login_batch, on_login_batch_with_hook, on_proxy_packs_batch,
+    peek_prelogin_info, resume_awaiting_keys, start_login_compute,
+};
+pub use player::{
+    AWAIT_KEYS_DEADLINE_MS, AwaitingKeys, AwaitingPluginLogin, AwaitingPluginPreLogin,
+    CLOSING_FLUSH_MS, ClientHandshake, Closing, ComputingLogin, DEFAULT_LOGIN_DEADLINE_MS,
+    Handshake, Login, MAX_PENDING_ACTION_HOOKS, MAX_PENDING_BYTES, Online, OnlineData,
+    PendingActionHook, PendingActionKind, Player, ProxyPackPhase, close_player_links, min_opt_u64,
+    pack_plans_equal, pending_hooks_earliest_deadline, player_earliest_deadline,
+};
+pub use playerlist::PlayerList;
+pub use types::{
+    Clock, Effect, Event, LegCause, LegId, LogRecord, LoggerName, MotdTable, OfferDecision,
+    PackPlanEntry, PlayerHookMeta, PlayerId, PluginAdminCommand, PluginDecision, PluginHookEvent,
+    PluginHookId, PluginInfoSummary, PluginNotifyEvent, RemoteAddr, ServerTarget, SetupError,
+    TransportPeer,
+};
+pub use world::{
+    HUD_RESTORE_DELAY_MS, WorldState, build_clear_chunks_frames, build_put_world_frames,
+    build_take_back_frames, fade_back_in_frame, fade_frame, fade_out_frame, floor_block,
+    hud_hide_frame, hud_reset_frame, intensity_i32, keep_black_frame,
+};

@@ -1,0 +1,779 @@
+use crate::arena::{Entry, GenerationalArena};
+use crate::command::{CommandContext, CommandPlayerView, CommandServerView, CommandSourceRole};
+use crate::config::{ProxyConfig, ServerInfo, Transport};
+use crate::jwks::JwksCache;
+use crate::limits::{PacketLimits, ProxyVersion, RatelimiterCore};
+use crate::messages::{
+    MSG_ALREADY_CONNECTED_PROXY, MSG_DUPLICATE_LOGIN, MSG_RELOAD_FAILED, push_i64_dec,
+};
+use crate::motd::build_motd;
+use crate::ping::{PingState, ServerPing};
+use crate::registry::Registry;
+use crate::util::{current_year_from_unix, eq_ci, sorted_names};
+use endgate_auth::OfferIdentity;
+use endgate_crypto::{Drbg, P384SigningKey, Uuid};
+use endgate_formats::Level;
+use endgate_protocol::{InjectSpec, PluginCommandDecl, ProtocolVersion, consts};
+use endgate_session::{
+    Clock, CloseMode, Closing, CommandInjectCache, Effect, Event, LegId, LogRecord, LoggerName,
+    OfferDecision, PackPlanEntry, Player, PlayerId, PluginHookId, PluginInfoSummary, RemoteAddr,
+    ServerTarget, TransportPeer, close_player_links, close_with_disconnect, link_current_server,
+    link_plugin_msg_ready, min_opt_u64, player_earliest_deadline,
+};
+
+pub const PROXY_VERSION_STR: &str = "0.0.1";
+pub const MAX_PARKED_OFFERS: usize = 256;
+pub const PARKED_OFFER_TIMEOUT_MS: u64 = 5000;
+
+pub struct PlayerEntry {
+    pub peer: TransportPeer,
+    pub remote: RemoteAddr,
+    pub limits: Option<PacketLimits>,
+    pub last_read_ms: u64,
+    pub player: Player,
+}
+
+impl PlayerEntry {
+    pub(crate) fn replace_player(&mut self, next: Player, fx: &mut Vec<Effect>) {
+        let old = core::mem::replace(&mut self.player, next);
+        let _ = close_player_links(old, CloseMode::Abort, fx);
+    }
+
+    pub(crate) fn discard(self, fx: &mut Vec<Effect>) {
+        let PlayerEntry {
+            peer: _,
+            remote: _,
+            limits: _,
+            last_read_ms: _,
+            player,
+        } = self;
+        let _ = close_player_links(player, CloseMode::Abort, fx);
+    }
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct ParkedOffer {
+    pub ticket: u64,
+    pub identity: OfferIdentity,
+    pub deadline_ms: u64,
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct PendingConsoleHook {
+    pub hook_id: PluginHookId,
+    pub ticket: u64,
+    pub command_line: String,
+    pub deadline_ms: u64,
+}
+
+pub fn pending_console_earliest_deadline(hooks: &[PendingConsoleHook]) -> Option<u64>
+    ensures { result ≡ specs.pending_console_deadline hooks.now }
+{
+    let mut acc: Option<u64> = None;
+    let mut i: usize = 0;
+    'pc_dl: while i < hooks.len() {
+        acc = min_opt_u64(acc, Some(hooks[i].deadline_ms));
+        i += 1;
+    }
+    acc
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct OnlinePlayerFull {
+    pub player: PlayerId,
+    pub uuid: Uuid,
+    pub name: String,
+    pub xuid: String,
+    pub remote: RemoteAddr,
+    pub virtual_host: String,
+    pub protocol: i32,
+    pub server: Option<String>,
+    pub device_os: i32,
+    pub device_model: String,
+    pub client_version: String,
+    pub is_admin: bool,
+    pub online_mode: bool,
+    pub plugin_msg_ready: bool,
+    pub locale: String,
+    pub applied_packs: Vec<PackPlanEntry>,
+    pub experiments: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplyTarget {
+    Console(u64),
+    Player(PlayerId),
+}
+
+pub struct Kernel {
+    pub(crate) config: ProxyConfig,
+    pub(crate) server_key: P384SigningKey,
+    pub(crate) online: bool,
+    pub(crate) players: GenerationalArena<PlayerEntry>,
+    pub(crate) registry: Registry,
+    pub(crate) next_leg: u64,
+    pub(crate) next_compute_job: u64,
+    pub(crate) next_hook_id: u64,
+    pub(crate) drbg: Drbg,
+    pub(crate) ip_limiter: RatelimiterCore<[u8; 16]>,
+    pub(crate) cmd_limiter: RatelimiterCore<Uuid>,
+    pub(crate) jwks: JwksCache,
+    pub(crate) pings: PingState,
+    pub(crate) parked_offers: Vec<ParkedOffer>,
+    pub(crate) pending_console_hooks: Vec<PendingConsoleHook>,
+    pub(crate) reload_waiters: Vec<ReplyTarget>,
+    pub(crate) malformed: Vec<((ProtocolVersion, u32), u64)>,
+    pub(crate) motd_dirty: bool,
+    pub(crate) last_stats: usize,
+    pub(crate) last_hook_mask: u64,
+    pub(crate) dynamic_servers: Vec<(String, String)>,
+    pub(crate) plugin_commands: Vec<PluginCommandDecl>,
+    pub(crate) plugins: Vec<PluginInfoSummary>,
+    pub(crate) pack_catalog: Vec<PackPlanEntry>,
+    pub(crate) inject_spec_player: InjectSpec,
+    pub(crate) cmd_cache: CommandInjectCache,
+    ghost no_taken: { players.taken ≡ 0 },
+}
+
+fn build_cached_inject_specs(
+    config: &ProxyConfig,
+    dynamic_servers: &[(String, String)],
+    plugin_commands: &[PluginCommandDecl],
+) -> InjectSpec {
+    let servers = config.get_servers();
+    let mut names: Vec<String> = Vec::with_capacity(servers.len().saturating_add(dynamic_servers.len()));
+    let mut i: usize = 0;
+    'cs_n: while i < servers.len() {
+        names.push(servers[i].0.clone());
+        i += 1;
+    }
+    let mut di: usize = 0;
+    'cs_dn: while di < dynamic_servers.len() {
+        names.push(dynamic_servers[di].0.clone());
+        di += 1;
+    }
+    let player_role = CommandSourceRole::Player {
+        name: String::new(),
+        current_server: None,
+        permissions: Vec::new(),
+    };
+    crate::command::CommandManager::build_inject_spec_with_plugins(
+        &player_role,
+        names.as_slice(),
+        plugin_commands,
+    )
+}
+
+impl Kernel {
+    pub fn new(
+        config: ProxyConfig,
+        server_key: P384SigningKey,
+        online: bool,
+        seed: &[u8; 48],
+        clock: Clock,
+        fx: &mut Vec<Effect>,
+    ) -> Kernel {
+        let ip_limiter = RatelimiterCore::create_with_milliseconds(config.get_login_ratelimit());
+        let cmd_limiter = RatelimiterCore::create_with_milliseconds(config.get_command_rate_limit());
+        let mut jwks = JwksCache::new();
+        if online {
+            let _ = jwks.request(clock.mono_ms, true, fx);
+        }
+        let pings = PingState::new(clock.mono_ms);
+        let motd = build_motd(&config, 0, pings.cached.as_slice());
+        fx.push(Effect::Motd(motd));
+        let inject_spec_player = build_cached_inject_specs(&config, &[], &[]);
+        Kernel {
+            config,
+            server_key,
+            online,
+            players: GenerationalArena::new(),
+            registry: Registry::new(),
+            next_leg: 1,
+            next_compute_job: 1,
+            next_hook_id: 1,
+            drbg: Drbg::instantiate(seed, b"endgate-kernel"),
+            ip_limiter,
+            cmd_limiter,
+            jwks,
+            pings,
+            parked_offers: Vec::new(),
+            pending_console_hooks: Vec::new(),
+            reload_waiters: Vec::new(),
+            malformed: Vec::new(),
+            motd_dirty: false,
+            last_stats: 0,
+            last_hook_mask: 0,
+            dynamic_servers: Vec::new(),
+            plugin_commands: Vec::new(),
+            plugins: Vec::new(),
+            pack_catalog: Vec::new(),
+            inject_spec_player,
+            cmd_cache: CommandInjectCache::new(),
+        }
+    }
+
+    pub fn step(&mut self, clock: Clock, ev: Event, fx: &mut Vec<Effect>) {
+        self.step_with_hooks(clock, 0, ev, fx);
+    }
+
+    pub fn step_with_hooks(
+        &mut self,
+        clock: Clock,
+        hook_mask: u64,
+        ev: Event,
+        fx: &mut Vec<Effect>,
+    ) {
+        self.last_hook_mask = hook_mask;
+        match ev {
+            Event::ClientOpened {
+                peer,
+                remote,
+                offer,
+                reconnect_exempt,
+            } => {
+                self.on_client_opened(clock, peer, remote, offer, reconnect_exempt, fx);
+                return;
+            }
+            Event::ClientBatch { player, batch } => {
+                self.on_client_batch(clock, player, batch, fx);
+                return;
+            }
+            Event::ClientClosed { player } => {
+                self.on_client_closed(clock, player, fx);
+                return;
+            }
+            Event::LegUp { player, leg } => {
+                self.on_leg_up(clock, player, leg, fx);
+                return;
+            }
+            Event::LegBatch { player, leg, batch } => {
+                self.on_leg_batch(clock, player, leg, batch, fx);
+                return;
+            }
+            Event::LegDown { player, leg, cause } => {
+                self.on_leg_down(clock, player, leg, cause, fx);
+                return;
+            }
+            Event::Offer { ticket, identity } => {
+                self.on_offer(clock, ticket, identity, fx);
+                return;
+            }
+            Event::Console { ticket, line } => {
+                self.on_console(clock, ticket, line, fx);
+                return;
+            }
+            Event::Keys(snap) => {
+                self.on_keys(clock, snap, fx);
+                return;
+            }
+            Event::KeysFailed => {
+                self.on_keys_failed(clock, fx);
+                return;
+            }
+            Event::Pings(results) => {
+                self.on_pings(clock, results, fx);
+                return;
+            }
+            Event::ConfigText(text) => {
+                self.on_config_text(clock, text, fx);
+                return;
+            }
+            Event::PackCatalog(packs) => {
+                self.pack_catalog = packs;
+                return;
+            }
+            Event::Computed(res) => {
+                self.on_computed(clock, res, fx);
+                return;
+            }
+            Event::Reseed(seed) => {
+                self.drbg.reseed(&seed);
+                return;
+            }
+            Event::PluginDecision { hook_id, decision } => {
+                self.on_plugin_decision(clock, hook_id, decision, fx);
+                return;
+            }
+            Event::PluginCommand(cmd) => {
+                self.on_plugin_command(clock, cmd, fx);
+                return;
+            }
+            Event::Tick => {
+                self.on_tick(clock, fx);
+                return;
+            }
+        }
+    }
+
+    pub fn auth_timeout_ms(&self) -> u64 {
+        let v = self.config.get_plugins().auth_timeout_ms;
+        if v > 0 { v as u64 } else { 2000 }
+    }
+
+    pub fn route_timeout_ms(&self) -> u64 {
+        let v = self.config.get_plugins().route_timeout_ms;
+        if v > 0 { v as u64 } else { 1500 }
+    }
+
+    pub fn command_timeout_ms(&self) -> u64 {
+        let v = self.config.get_plugins().command_timeout_ms;
+        if v > 0 { v as u64 } else { 1000 }
+    }
+
+    pub(crate) fn alloc_hook_id(&mut self) -> PluginHookId {
+        let id = self.next_hook_id;
+        self.next_hook_id = self.next_hook_id.saturating_add(1);
+        PluginHookId(id)
+    }
+
+    pub const fn read_timeout_ms(&self) -> u64
+        ensures { result ≡ specs.pos_i32_to_u64 self.now.config.read_timeout }
+    {
+        let rt = self.config.get_read_timeout();
+        if rt > 0 {
+            rt as u64
+        } else {
+            0
+        }
+    }
+
+    pub const fn connect_timeout_ms(&self) -> u64 {
+        let ct = self.config.get_connect_timeout();
+        if ct > 0 {
+            ct as u64
+        } else {
+            5000
+        }
+    }
+
+    pub fn next_deadline(&self) -> Option<u64>
+        ensures { result ≡ specs.min_opt_list (specs.kernel_deadlines self.now) }
+    {
+        let rt_ms = self.read_timeout_ms();
+        let entries = self.players.entries();
+        let mut acc: Option<u64> = None;
+        let mut i: usize = 0;
+        'nd_p: while i < entries.len() {
+            if let Entry::Live { value, .. } = &entries[i] {
+                let d = player_earliest_deadline(&value.player, value.last_read_ms, rt_ms);
+                acc = min_opt_u64(acc, d);
+            }
+            i += 1;
+        }
+        let mut j: usize = 0;
+        'nd_o: while j < self.parked_offers.len() {
+            acc = min_opt_u64(acc, Some(self.parked_offers[j].deadline_ms));
+            j += 1;
+        }
+        acc = min_opt_u64(acc, self.jwks.next_refresh_ms(self.online));
+        acc = min_opt_u64(acc, self.pings.deadline(self.config.get_ping_passthrough().enabled()));
+        acc = min_opt_u64(
+            acc,
+            pending_console_earliest_deadline(self.pending_console_hooks.as_slice()),
+        );
+        if self.motd_dirty {
+            acc = min_opt_u64(acc, Some(0));
+        }
+        acc
+    }
+
+    pub fn shutdown(self, _clock: Clock, fx: &mut Vec<Effect>) {
+        let Kernel {
+            config: _,
+            server_key: _,
+            online: _,
+            mut players,
+            registry: _,
+            next_leg: _,
+            next_compute_job: _,
+            next_hook_id: _,
+            drbg: _,
+            ip_limiter: _,
+            cmd_limiter: _,
+            jwks: _,
+            pings: _,
+            parked_offers,
+            pending_console_hooks: _,
+            reload_waiters,
+            malformed: _,
+            motd_dirty: _,
+            last_stats: _,
+            last_hook_mask: _,
+            dynamic_servers: _,
+            plugin_commands: _,
+            plugins: _,
+            pack_catalog: _,
+            inject_spec_player: _,
+            cmd_cache: _,
+        } = self;
+        'sd_p: while let Some((id, entry)) = players.pop_any() {
+            let _ = close_player_links(entry.player, CloseMode::Graceful, fx);
+            fx.push(Effect::CloseClient { player: id });
+        }
+        let mut i: usize = 0;
+        'sd_o: while i < parked_offers.len() {
+            fx.push(Effect::OfferVerdict {
+                ticket: parked_offers[i].ticket,
+                decision: OfferDecision::Reject,
+            });
+            i += 1;
+        }
+        let mut j: usize = 0;
+        'sd_r: while j < reload_waiters.len() {
+            if let ReplyTarget::Console(ticket) = reload_waiters[j] {
+                let mut lines = Vec::with_capacity(1);
+                lines.push(String::from(MSG_RELOAD_FAILED));
+                fx.push(Effect::Reply { ticket, lines });
+            }
+            j += 1;
+        }
+        players.destroy();
+    }
+
+    pub fn config(&self) -> &ProxyConfig {
+        &self.config
+    }
+
+    pub fn online_count(&self) -> usize {
+        self.registry.len()
+    }
+
+    pub fn live_player_count(&self) -> u32 {
+        self.players.len()
+    }
+
+    pub fn cached_pings(&self) -> &[(String, ServerPing)] {
+        self.pings.cached.as_slice()
+    }
+
+    pub fn online_players_snapshot(&self) -> Vec<(PlayerId, Uuid, String, Option<String>)> {
+        let mut out: Vec<(PlayerId, Uuid, String, Option<String>)> = Vec::new();
+        let entries = self.players.entries();
+        let reg = self.registry.entries();
+        let mut ri: usize = 0;
+        'ops_r: while ri < reg.len() {
+            let pid = reg[ri].id;
+            let idx = pid.index as usize;
+            if idx < entries.len() {
+                if let Entry::Live { generation, value } = &entries[idx] {
+                    if *generation == pid.generation {
+                        if let Player::Online(ref on) = value.player {
+                            let pname = String::from(on.data.profile.get_name());
+                            let cur = link_current_server(&on.link).map(String::from);
+                            out.push((pid, on.data.profile.get_id(), pname, cur));
+                        }
+                    }
+                }
+            }
+            ri += 1;
+        }
+        out
+    }
+
+    pub fn online_players_full_snapshot(&self) -> Vec<OnlinePlayerFull> {
+        let mut out: Vec<OnlinePlayerFull> = Vec::new();
+        let entries = self.players.entries();
+        let reg = self.registry.entries();
+        let mut ri: usize = 0;
+        'opsf_r: while ri < reg.len() {
+            let pid = reg[ri].id;
+            let idx = pid.index as usize;
+            if idx < entries.len() {
+                if let Entry::Live { generation, value } = &entries[idx] {
+                    if *generation == pid.generation {
+                        if let Player::Online(ref on) = value.player {
+                            let pname = String::from(on.data.profile.get_name());
+                            let xuid = String::from(on.data.profile.get_xuid());
+                            let cur = link_current_server(&on.link).map(String::from);
+                            let (vhost, device_os, device_model, client_version, locale) =
+                                crate::handlers::plugin::extract_client_meta(&on.data.profile);
+                            let exps = match &on.data.joined {
+                                Some(j) => j.experiments.clone(),
+                                None => Vec::new(),
+                            };
+                            out.push(OnlinePlayerFull {
+                                player: pid,
+                                uuid: on.data.profile.get_id(),
+                                name: pname,
+                                xuid,
+                                remote: value.remote,
+                                virtual_host: vhost,
+                                protocol: on.data.version.get_protocol(),
+                                server: cur,
+                                device_os,
+                                device_model,
+                                client_version,
+                                is_admin: false,
+                                online_mode: self.online,
+                                plugin_msg_ready: link_plugin_msg_ready(&on.link),
+                                locale,
+                                applied_packs: on.data.applied_packs.clone(),
+                                experiments: exps,
+                            });
+                        }
+                    }
+                }
+            }
+            ri += 1;
+        }
+        out
+    }
+
+    pub fn execute_player_command(
+        &mut self,
+        player: PlayerId,
+        line: &str,
+        clock: Clock,
+        fx: &mut Vec<Effect>,
+    ) {
+        self.execute_command_line(Some(player), None, line, None, clock, fx);
+    }
+
+    pub fn kick_external_duplicate(
+        &mut self,
+        player: PlayerId,
+        already_connected: bool,
+        clock: Clock,
+        fx: &mut Vec<Effect>,
+    ) {
+        self.registry.remove(player);
+        if let Some(mut entry) = self.players.take(player) {
+            let vc = match &entry.player {
+                Player::Online(on) => Some((on.data.version, on.data.compression)),
+                _ => None,
+            };
+            let old_p = core::mem::replace(
+                &mut entry.player,
+                Player::Closing(Closing {
+                    deadline_ms: u64::MAX,
+                    was_online: None,
+                }),
+            );
+            let was_online = close_player_links(old_p, CloseMode::Graceful, fx);
+            if let Some((v, comp)) = vc {
+                let msg = if already_connected {
+                    MSG_ALREADY_CONNECTED_PROXY
+                } else {
+                    MSG_DUPLICATE_LOGIN
+                };
+                let next_p = close_with_disconnect(
+                    player,
+                    v,
+                    Some(comp),
+                    consts::disconnect_reason_logged_in_other(v),
+                    msg,
+                    clock.mono_ms,
+                    was_online,
+                    fx,
+                );
+                entry.replace_player(next_p, fx);
+            }
+            self.players.put(player, entry);
+        }
+        self.sync_stats_and_motd(fx);
+    }
+
+    pub fn switch_player(
+        &mut self,
+        player: PlayerId,
+        server: &str,
+        clock: Clock,
+        fx: &mut Vec<Effect>,
+    ) {
+        self.start_switch_by_name(player, server, clock, fx);
+    }
+
+    pub(crate) fn alloc_leg(&mut self) -> LegId {
+        let id = self.next_leg;
+        self.next_leg = self.next_leg.saturating_add(1);
+        LegId(id)
+    }
+
+    pub(crate) fn alloc_compute_job(&mut self) -> u64 {
+        let id = self.next_compute_job;
+        self.next_compute_job = self.next_compute_job.saturating_add(1);
+        id
+    }
+
+    pub(crate) fn log_msg(fx: &mut Vec<Effect>, level: Level, logger: LoggerName, message: String) {
+        fx.push(Effect::Log(LogRecord {
+            level,
+            logger,
+            message,
+        }));
+    }
+
+    pub(crate) fn all_server_names(&self) -> Vec<String> {
+        let srvs = self.config.get_servers();
+        let mut names = Vec::with_capacity(srvs.len().saturating_add(self.dynamic_servers.len()));
+        let mut i: usize = 0;
+        'asn_l: while i < srvs.len() {
+            names.push(srvs[i].0.clone());
+            i += 1;
+        }
+        let mut di: usize = 0;
+        'asn_d: while di < self.dynamic_servers.len() {
+            names.push(self.dynamic_servers[di].0.clone());
+            di += 1;
+        }
+        names
+    }
+
+    pub(crate) fn ping_targets(&self) -> Vec<ServerTarget> {
+        let srvs = self.config.get_servers();
+        let mut out = Vec::new();
+        let mut i: usize = 0;
+        'pt_l: while i < srvs.len() {
+            if let Some(info) = ServerInfo::parse(srvs[i].0.as_str(), srvs[i].1.as_str()) {
+                if info.get_transport() != Some(Transport::RakNet) {
+                    out.push(ServerTarget {
+                        name: String::from(info.get_name()),
+                        host: String::from(info.get_host()),
+                        port: info.get_port(),
+                    });
+                }
+            }
+            i += 1;
+        }
+        out
+    }
+
+    pub(crate) fn player_label(name: &str, remote: &RemoteAddr, log_addr: bool) -> String {
+        let mut s = String::from("[connected player] ");
+        s.push_str(name);
+        s.push_str(" (");
+        if log_addr {
+            s.push_str("/");
+            s.push_str(remote.format().as_str());
+        } else {
+            s.push_str("<ip address withheld>");
+        }
+        s.push_str(")");
+        s
+    }
+
+    pub(crate) fn server_conn_label(name: &str, server: &str) -> String {
+        endgate_formats::server_conn_label(Some(name), server)
+    }
+
+    pub(crate) fn record_malformed(
+        malformed: &mut Vec<((ProtocolVersion, u32), u64)>,
+        v: ProtocolVersion,
+        pkt_id: u32,
+        side: &str,
+        fx: &mut Vec<Effect>,
+    ) {
+        let mut i: usize = 0;
+        'mf_l: while i < malformed.len() {
+            if malformed[i].0.0 == v && malformed[i].0.1 == pkt_id {
+                malformed[i].1 = malformed[i].1.saturating_add(1);
+                return;
+            }
+            i += 1;
+        }
+        malformed.push(((v, pkt_id), 1));
+        let mut msg = String::from("malformed packet id ");
+        push_i64_dec(&mut msg, pkt_id as i64);
+        msg.push_str(" from ");
+        msg.push_str(side);
+        msg.push_str(" for ");
+        msg.push_str(v.get_most_recent_supported_version());
+        Kernel::log_msg(fx, Level::Warn, LoggerName::ProxyServer, msg);
+    }
+
+    pub(crate) fn build_command_context(&self, clock: Clock) -> CommandContext {
+        let raw_names = self.all_server_names();
+        let names = sorted_names(raw_names.as_slice());
+        let mut servers: Vec<CommandServerView> = Vec::with_capacity(names.len());
+        let mut si: usize = 0;
+        'cc_s: while si < names.len() {
+            servers.push(CommandServerView {
+                name: names[si].clone(),
+                players: Vec::new(),
+            });
+            si += 1;
+        }
+        let mut players: Vec<CommandPlayerView> = Vec::new();
+        let entries = self.players.entries();
+        let reg = self.registry.entries();
+        let mut ri: usize = 0;
+        'cc_r: while ri < reg.len() {
+            let pid = reg[ri].id;
+            let idx = pid.index as usize;
+            if idx < entries.len() {
+                if let Entry::Live { generation, value } = &entries[idx] {
+                    if *generation == pid.generation {
+                        if let Player::Online(ref on) = value.player {
+                            let pname = String::from(on.data.profile.get_name());
+                            let cur = link_current_server(&on.link).map(String::from);
+                            if let Some(ref cur_srv) = cur {
+                                let mut k: usize = 0;
+                                'cc_m: while k < servers.len() {
+                                    if eq_ci(servers[k].name.as_bytes(), cur_srv.as_bytes()) {
+                                        servers[k].players.push(pname.clone());
+                                        break;
+                                    }
+                                    k += 1;
+                                }
+                            }
+                            players.push(CommandPlayerView {
+                                name: pname,
+                                server: cur,
+                            });
+                        }
+                    }
+                }
+            }
+            ri += 1;
+        }
+        CommandContext {
+            version: ProxyVersion::new("Endgate", "EndstoneMC", PROXY_VERSION_STR),
+            current_year: current_year_from_unix(clock.unix_s),
+            servers,
+            players,
+            plugins: self.plugins.clone(),
+        }
+    }
+
+    pub(crate) fn player_role_for(&self, id: PlayerId) -> Option<CommandSourceRole> {
+        let entries = self.players.entries();
+        let idx = id.index as usize;
+        if idx >= entries.len() {
+            return None;
+        }
+        match &entries[idx] {
+            Entry::Live { generation, value } if *generation == id.generation => match &value.player {
+                Player::Online(on) => {
+                    let pname = on.data.profile.get_name();
+                    let cur = link_current_server(&on.link).map(String::from);
+                    Some(CommandSourceRole::Player {
+                        name: String::from(pname),
+                        current_server: cur,
+                        permissions: on.data.custom_permissions.clone(),
+                    })
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    pub(crate) fn refresh_command_inject_cache(&mut self) {
+        self.inject_spec_player = build_cached_inject_specs(
+            &self.config,
+            self.dynamic_servers.as_slice(),
+            self.plugin_commands.as_slice(),
+        );
+        self.cmd_cache.clear();
+    }
+
+    pub(crate) fn sync_stats_and_motd(&mut self, fx: &mut Vec<Effect>) {
+        let online = self.registry.len();
+        if online != self.last_stats {
+            self.last_stats = online;
+            fx.push(Effect::Stats { online });
+            self.motd_dirty = true;
+        }
+    }
+}

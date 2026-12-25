@@ -1,0 +1,33 @@
+load("//bazel:defs.bzl", "rattle_binary")
+load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
+
+rattle_binary(
+    name = "plugin_stress_bin",
+    fallback = False,
+    o3 = True,
+    processor = "x86-64-v3",
+    proved = True,
+    tags = ["manual"],
+    testonly = True,
+    whole_program = True,
+    deps = [
+        "//crates/endgate_formats",
+        "//crates/endgate_protocol",
+        "//crates/endgate_shell",
+        "//test/kit:endgate_testkit",
+        "@rattle//library/std",
+    ],
+)
+
+sh_binary(
+    name = "plugin_stress",
+    srcs = ["run.sh"],
+    data = [
+        ":plugin_stress_bin",
+        "run.py",
+        "//python:sdk",
+        "//test/kit:fixtures/capture_2259.pkf.gz",
+    ],
+    tags = ["manual"],
+    testonly = True,
+)

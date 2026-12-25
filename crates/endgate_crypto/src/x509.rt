@@ -1,0 +1,744 @@
+use crate::rsa::{RsaHashAlg, RsaPssAlg, rsa_verify_pkcs1_v15, rsa_verify_pss};
+use core::str;
+use crate::{P256VerifyingKey, P384VerifyingKey, verify_es256_der, verify_es384_der};
+use crate::{
+    DerElem, TAG_INTEGER, parse_der_sequence_exact, read_der_bit_string_zero_unused,
+    read_der_octet_string, read_der_oid, read_der_positive_integer, read_der_sequence,
+    read_der_tagged, read_der_tlv,
+};
+
+ghost { from RattleIntegers.Integer use negsuc, pos, ◌≤ℤ◌ };
+
+const OID_RSA_ENCRYPTION: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
+const OID_EC_PUBLIC_KEY: [u8; 7] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
+const OID_PRIME256V1: [u8; 8] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
+const OID_SECP384R1: [u8; 5] = [0x2b, 0x81, 0x04, 0x00, 0x22];
+
+const OID_SHA256_RSA: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b];
+const OID_SHA384_RSA: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0c];
+const OID_SHA512_RSA: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0d];
+const OID_RSASSA_PSS: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0a];
+const OID_ECDSA_SHA256: [u8; 8] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
+const OID_ECDSA_SHA384: [u8; 8] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x03];
+
+const OID_HASH_SHA256: [u8; 9] = [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01];
+const OID_HASH_SHA384: [u8; 9] = [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02];
+
+const OID_EXT_BASIC_CONSTRAINTS: [u8; 3] = [0x55, 0x1d, 0x13];
+const OID_EXT_SAN: [u8; 3] = [0x55, 0x1d, 0x11];
+const OID_COMMON_NAME: [u8; 3] = [0x55, 0x04, 0x03];
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub enum CertPublicKey {
+    Rsa { n: Vec<u8>, e: Vec<u8> },
+    EcP256(P256VerifyingKey),
+    EcP384(P384VerifyingKey),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CertSigAlg {
+    RsaPkcs1Sha256,
+    RsaPkcs1Sha384,
+    RsaPkcs1Sha512,
+    RsaPssSha256,
+    RsaPssSha384,
+    EcdsaSha256,
+    EcdsaSha384,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum X509Error {
+    EmptyChain,
+    InvalidDer,
+    Expired,
+    NotYetValid,
+    HostnameMismatch,
+    NotCa,
+    BadSignature,
+    UntrustedRoot,
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct X509Certificate {
+    pub tbs_der: Vec<u8>,
+    pub issuer_der: Vec<u8>,
+    pub subject_der: Vec<u8>,
+    pub not_before: i64,
+    pub not_after: i64,
+    pub public_key: CertPublicKey,
+    pub sig_alg: CertSigAlg,
+    pub signature: Vec<u8>,
+    pub is_ca: bool,
+    pub dns_names: Vec<String>,
+    pub common_names: Vec<String>,
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct TrustAnchor {
+    pub subject_der: Vec<u8>,
+    pub public_key: CertPublicKey,
+}
+
+fn copy_vec(s: &[u8]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(s.len());
+    v.extend_from_copies(s);
+    v
+}
+
+fn parse_two_digits(b: &[u8], off: usize) -> Option<i64>
+    requires { off ≤ length b.now }
+    ensures {
+        elim result [
+          | Some v ↦ (pos 0 ≤ℤ v) × (v ≤ℤ pos 99)
+          | None ↦ ⊤
+        ]
+    }
+{
+    if b.len() - off < 2 {
+        return None;
+    }
+    let d0 = b[off];
+    let d1 = b[off + 1];
+    if d0 < 48 || d0 > 57 || d1 < 48 || d1 > 57 {
+        return None;
+    }
+    Some(((d0 - 48) as i64) * 10 + ((d1 - 48) as i64))
+}
+
+fn parse_four_digits(b: &[u8], off: usize) -> Option<i64>
+    requires { off ≤ length b.now }
+    ensures {
+        elim result [
+          | Some v ↦ (pos 0 ≤ℤ v) × (v ≤ℤ pos 9999)
+          | None ↦ ⊤
+        ]
+    }
+{
+    if b.len() - off < 4 {
+        return None;
+    }
+    let hi = parse_two_digits(b, off)?;
+    let lo = parse_two_digits(b, off + 2)?;
+    Some(hi * 100 + lo)
+}
+
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64
+    requires { (pos 1900 ≤ℤ year) × (year ≤ℤ pos 9999) × (pos 1 ≤ℤ month) × (month ≤ℤ pos 12) × (pos 1 ≤ℤ day) × (day ≤ℤ pos 31) }
+    ensures { (negsuc 1000000 ≤ℤ result) × (result ≤ℤ pos 4000000) }
+{
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y / 400;
+    let yoe = y - era * 400;
+    let m_adj = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * m_adj + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+fn days_in_month(year: i64, month: i64) -> i64
+    ensures { result ≤ℤ pos 31 }
+{
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+fn parse_x509_time_elem(elem: &DerElem) -> Option<i64> {
+    let body = elem.value.as_slice();
+    let (year, off): (i64, usize) = if elem.tag == 0x17 {
+        if body.len() != 13 || body[12] != b'Z' {
+            return None;
+        }
+        let yy = parse_two_digits(body, 0)?;
+        let y = if yy >= 50 { 1900 + yy } else { 2000 + yy };
+        (y, 2)
+    } else if elem.tag == 0x18 {
+        if body.len() != 15 || body[14] != b'Z' {
+            return None;
+        }
+        let y = parse_four_digits(body, 0)?;
+        (y, 4)
+    } else {
+        return None;
+    };
+    let month = parse_two_digits(body, off)?;
+    let day = parse_two_digits(body, off + 2)?;
+    let hour = parse_two_digits(body, off + 4)?;
+    let min = parse_two_digits(body, off + 6)?;
+    let sec = parse_two_digits(body, off + 8)?;
+    if month < 1 || month > 12 {
+        return None;
+    }
+    let dim = days_in_month(year, month);
+    if day < 1 || day > dim || hour < 0 || hour > 23 || min < 0 || min > 59 || sec < 0 || sec > 59 {
+        return None;
+    }
+    if year < 1900 || year > 9999 {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    Some(days * 86400 + hour * 3600 + min * 60 + sec)
+}
+
+fn parse_pss_hash_alg(params: &[u8]) -> CertSigAlg {
+    let Some(body) = parse_der_sequence_exact(params) else {
+        return CertSigAlg::RsaPssSha256;
+    };
+    let Some((inner, _)) = read_der_tagged(body.as_slice(), 0xa0) else {
+        return CertSigAlg::RsaPssSha256;
+    };
+    let Some(alg_body) = parse_der_sequence_exact(inner.as_slice()) else {
+        return CertSigAlg::RsaPssSha256;
+    };
+    let Some((oid_bytes, _)) = read_der_oid(alg_body.as_slice()) else {
+        return CertSigAlg::RsaPssSha256;
+    };
+    if oid_bytes.as_slice() == &OID_HASH_SHA384 {
+        CertSigAlg::RsaPssSha384
+    } else if oid_bytes.as_slice() == &OID_HASH_SHA256 {
+        CertSigAlg::RsaPssSha256
+    } else {
+        CertSigAlg::Unknown
+    }
+}
+
+fn parse_sig_alg(seq_body: &[u8]) -> Option<CertSigAlg> {
+    let (oid_bytes, used) = read_der_oid(seq_body)?;
+    if used > seq_body.len() {
+        return None;
+    }
+    match oid_bytes.as_slice() {
+        ob if ob == &OID_SHA256_RSA => Some(CertSigAlg::RsaPkcs1Sha256),
+        ob if ob == &OID_SHA384_RSA => Some(CertSigAlg::RsaPkcs1Sha384),
+        ob if ob == &OID_SHA512_RSA => Some(CertSigAlg::RsaPkcs1Sha512),
+        ob if ob == &OID_ECDSA_SHA256 => Some(CertSigAlg::EcdsaSha256),
+        ob if ob == &OID_ECDSA_SHA384 => Some(CertSigAlg::EcdsaSha384),
+        ob if ob == &OID_RSASSA_PSS => Some(parse_pss_hash_alg(&seq_body[used..seq_body.len()])),
+        _ => Some(CertSigAlg::Unknown),
+    }
+}
+
+pub fn parse_spki(spki_der: &[u8]) -> Option<CertPublicKey> {
+    let body_vec = parse_der_sequence_exact(spki_der)?;
+    let body = body_vec.as_slice();
+    let (alg_body_vec, alg_used) = read_der_sequence(body)?;
+    if alg_used > body.len() {
+        return None;
+    }
+    let alg_body = alg_body_vec.as_slice();
+    let (oid_vec, oid_used) = read_der_oid(alg_body)?;
+    if oid_used > alg_body.len() {
+        return None;
+    }
+    let (key_bytes, bs_used) = read_der_bit_string_zero_unused(&body[alg_used..body.len()])?;
+    if bs_used != body.len() - alg_used {
+        return None;
+    }
+
+    if oid_vec.as_slice() == &OID_RSA_ENCRYPTION {
+        let rsa_body_vec = parse_der_sequence_exact(key_bytes.as_slice())?;
+        let rsa_body = rsa_body_vec.as_slice();
+        let (n_vec, n_used) = read_der_positive_integer(rsa_body)?;
+        if n_used > rsa_body.len() {
+            return None;
+        }
+        let (e_vec, e_used) = read_der_positive_integer(&rsa_body[n_used..rsa_body.len()])?;
+        if e_used != rsa_body.len() - n_used {
+            return None;
+        }
+        Some(CertPublicKey::Rsa { n: n_vec, e: e_vec })
+    } else if oid_vec.as_slice() == &OID_EC_PUBLIC_KEY {
+        let (curve_vec, _) = read_der_oid(&alg_body[oid_used..alg_body.len()])?;
+        if curve_vec.as_slice() == &OID_PRIME256V1 {
+            let vk = P256VerifyingKey::from_uncompressed_sec1(key_bytes.as_slice())?;
+            Some(CertPublicKey::EcP256(vk))
+        } else if curve_vec.as_slice() == &OID_SECP384R1 {
+            let vk = P384VerifyingKey::from_uncompressed_sec1(key_bytes.as_slice())?;
+            Some(CertPublicKey::EcP384(vk))
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+fn parse_common_names(name_der: &[u8]) -> Vec<String> {
+    let mut out = Vec::new();
+    let Some(body_vec) = parse_der_sequence_exact(name_der) else {
+        return out;
+    };
+    let body = body_vec.as_slice();
+    let mut pos: usize = 0;
+    'rdn_loop: while pos < body.len() {
+        let Some((set_el, used)) = read_der_tlv(&body[pos..body.len()]) else {
+            break;
+        };
+        if used == 0 || used > body.len() - pos {
+            break;
+        }
+        pos += used;
+        if set_el.tag != 0x31 {
+            continue;
+        }
+        let set_body = set_el.value.as_slice();
+        let mut apos: usize = 0;
+        'ava_loop: while apos < set_body.len() {
+            let Some((ava_vec, aused)) = read_der_sequence(&set_body[apos..set_body.len()]) else {
+                break;
+            };
+            if aused == 0 || aused > set_body.len() - apos {
+                break;
+            }
+            apos += aused;
+            let ava_body = ava_vec.as_slice();
+            let Some((oid_vec, oused)) = read_der_oid(ava_body) else {
+                continue;
+            };
+            if oused <= ava_body.len() && oid_vec.as_slice() == &OID_COMMON_NAME {
+                if let Some((val_el, _)) = read_der_tlv(&ava_body[oused..ava_body.len()]) {
+                    if let Ok(s) = str::from_utf8(val_el.value.as_slice()) {
+                        out.push(String::from(s));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn parse_extensions(ext_wrap: &[u8]) -> (bool, Vec<String>) {
+    let mut is_ca = false;
+    let mut dns_names = Vec::new();
+    let Some(body_vec) = parse_der_sequence_exact(ext_wrap) else {
+        return (is_ca, dns_names);
+    };
+    let body = body_vec.as_slice();
+    let mut pos: usize = 0;
+    'ext_loop: while pos < body.len() {
+        let Some((eb_vec, used)) = read_der_sequence(&body[pos..body.len()]) else {
+            break;
+        };
+        if used == 0 || used > body.len() - pos {
+            break;
+        }
+        pos += used;
+        let eb = eb_vec.as_slice();
+        let Some((oid_vec, oused)) = read_der_oid(eb) else {
+            continue;
+        };
+        if oused > eb.len() {
+            continue;
+        }
+        let mut vpos = oused;
+        if let Some((maybe_crit, cused)) = read_der_tlv(&eb[vpos..eb.len()]) {
+            if maybe_crit.tag == 0x01 && cused <= eb.len() - vpos {
+                vpos += cused;
+            }
+        }
+        let Some((val_vec, _)) = read_der_octet_string(&eb[vpos..eb.len()]) else {
+            continue;
+        };
+        let val_bytes = val_vec.as_slice();
+        if oid_vec.as_slice() == &OID_EXT_BASIC_CONSTRAINTS {
+            if let Some(bc_vec) = parse_der_sequence_exact(val_bytes) {
+                if let Some((b_el, _)) = read_der_tlv(bc_vec.as_slice()) {
+                    if b_el.tag == 0x01 && b_el.value.len() == 1 && b_el.value[0] != 0 {
+                        is_ca = true;
+                    }
+                }
+            }
+        } else if oid_vec.as_slice() == &OID_EXT_SAN {
+            if let Some(san_vec) = parse_der_sequence_exact(val_bytes) {
+                let san_body = san_vec.as_slice();
+                let mut spos: usize = 0;
+                'san_loop: while spos < san_body.len() {
+                    let Some((gn, gused)) = read_der_tlv(&san_body[spos..san_body.len()]) else {
+                        break;
+                    };
+                    if gused == 0 || gused > san_body.len() - spos {
+                        break;
+                    }
+                    spos += gused;
+                    if gn.tag == 0x82 {
+                        if let Ok(s) = str::from_utf8(gn.value.as_slice()) {
+                            dns_names.push(String::from(s));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (is_ca, dns_names)
+}
+
+pub fn parse_x509_der(der: &[u8]) -> Result<X509Certificate, X509Error> {
+    let Some(cert_body_vec) = parse_der_sequence_exact(der) else {
+        return Err(X509Error::InvalidDer);
+    };
+    let cert_body = cert_body_vec.as_slice();
+    let Some((tbs_vec, tbs_used)) = read_der_sequence(cert_body) else {
+        return Err(X509Error::InvalidDer);
+    };
+    if tbs_used > cert_body.len() {
+        return Err(X509Error::InvalidDer);
+    }
+    let tbs_der = copy_vec(&cert_body[0..tbs_used]);
+    let rest1 = &cert_body[tbs_used..cert_body.len()];
+    let Some((sig_alg_vec, sa_used)) = read_der_sequence(rest1) else {
+        return Err(X509Error::InvalidDer);
+    };
+    if sa_used > rest1.len() {
+        return Err(X509Error::InvalidDer);
+    }
+    let Some(sig_alg) = parse_sig_alg(sig_alg_vec.as_slice()) else {
+        return Err(X509Error::InvalidDer);
+    };
+    let rest2 = &rest1[sa_used..rest1.len()];
+    let Some((signature, sig_used)) = read_der_bit_string_zero_unused(rest2) else {
+        return Err(X509Error::InvalidDer);
+    };
+    if sig_used != rest2.len() {
+        return Err(X509Error::InvalidDer);
+    }
+
+    let tbs = tbs_vec.as_slice();
+    let mut pos: usize = 0;
+    if let Some((_, vused)) = read_der_tagged(tbs, 0xa0) {
+        if vused <= tbs.len() {
+            pos = vused;
+        }
+    }
+    let Some((serial_el, ser_used)) = read_der_tlv(&tbs[pos..tbs.len()]) else {
+        return Err(X509Error::InvalidDer);
+    };
+    if serial_el.tag != TAG_INTEGER || ser_used > tbs.len() - pos {
+        return Err(X509Error::InvalidDer);
+    }
+    pos += ser_used;
+
+    let Some((_, tsa_used)) = read_der_sequence(&tbs[pos..tbs.len()]) else {
+        return Err(X509Error::InvalidDer);
+    };
+    if tsa_used > tbs.len() - pos {
+        return Err(X509Error::InvalidDer);
+    }
+    pos += tsa_used;
+
+    let Some((_, iss_used)) = read_der_sequence(&tbs[pos..tbs.len()]) else {
+        return Err(X509Error::InvalidDer);
+    };
+    if iss_used > tbs.len() - pos {
+        return Err(X509Error::InvalidDer);
+    }
+    let issuer_der = copy_vec(&tbs[pos..pos + iss_used]);
+    pos += iss_used;
+
+    let Some((val_vec, val_used)) = read_der_sequence(&tbs[pos..tbs.len()]) else {
+        return Err(X509Error::InvalidDer);
+    };
+    if val_used > tbs.len() - pos {
+        return Err(X509Error::InvalidDer);
+    }
+    let val_body = val_vec.as_slice();
+    let Some((nb_el, nb_used)) = read_der_tlv(val_body) else {
+        return Err(X509Error::InvalidDer);
+    };
+    if nb_used > val_body.len() {
+        return Err(X509Error::InvalidDer);
+    }
+    let Some((na_el, na_used)) = read_der_tlv(&val_body[nb_used..val_body.len()]) else {
+        return Err(X509Error::InvalidDer);
+    };
+    if na_used != val_body.len() - nb_used {
+        return Err(X509Error::InvalidDer);
+    }
+    let Some(not_before) = parse_x509_time_elem(&nb_el) else {
+        return Err(X509Error::InvalidDer);
+    };
+    let Some(not_after) = parse_x509_time_elem(&na_el) else {
+        return Err(X509Error::InvalidDer);
+    };
+    pos += val_used;
+
+    let Some((_, sub_used)) = read_der_sequence(&tbs[pos..tbs.len()]) else {
+        return Err(X509Error::InvalidDer);
+    };
+    if sub_used > tbs.len() - pos {
+        return Err(X509Error::InvalidDer);
+    }
+    let subject_der = copy_vec(&tbs[pos..pos + sub_used]);
+    let common_names = parse_common_names(subject_der.as_slice());
+    pos += sub_used;
+
+    let Some((_, spki_used)) = read_der_sequence(&tbs[pos..tbs.len()]) else {
+        return Err(X509Error::InvalidDer);
+    };
+    if spki_used > tbs.len() - pos {
+        return Err(X509Error::InvalidDer);
+    }
+    let Some(public_key) = parse_spki(&tbs[pos..pos + spki_used]) else {
+        return Err(X509Error::InvalidDer);
+    };
+    pos += spki_used;
+
+    let mut is_ca = false;
+    let mut dns_names = Vec::new();
+    'opt_tbs: while pos < tbs.len() {
+        let Some((el, eused)) = read_der_tlv(&tbs[pos..tbs.len()]) else {
+            return Err(X509Error::InvalidDer);
+        };
+        if eused == 0 || eused > tbs.len() - pos {
+            return Err(X509Error::InvalidDer);
+        }
+        if el.tag == 0xa3 {
+            let (ca, names) = parse_extensions(el.value.as_slice());
+            is_ca = ca;
+            dns_names = names;
+        }
+        pos += eused;
+    }
+
+    Ok(X509Certificate {
+        tbs_der,
+        issuer_der,
+        subject_der,
+        not_before,
+        not_after,
+        public_key,
+        sig_alg,
+        signature,
+        is_ca,
+        dns_names,
+        common_names,
+    })
+}
+
+pub fn trust_anchor_from_cert_der(der: &[u8]) -> Result<TrustAnchor, X509Error> {
+    let cert = parse_x509_der(der)?;
+    Ok(TrustAnchor {
+        subject_der: cert.subject_der,
+        public_key: cert.public_key,
+    })
+}
+
+const fn ascii_lower(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+fn eq_ascii_ci_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    'ci_b: while i < a.len() {
+        if ascii_lower(a[i]) != ascii_lower(b[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn find_dot_bytes(s: &[u8]) -> Option<usize>
+    ensures {
+        elim result [
+          | Some idx ↦ idx < length s.now
+          | None ↦ ⊤
+        ]
+    }
+{
+    let mut i: usize = 0;
+    'fd: while i < s.len() {
+        if s[i] == 46 {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+pub fn hostname_matches_pattern(hostname: &str, pattern: &str) -> bool {
+    let h_raw = hostname.as_bytes();
+    let p_raw = pattern.as_bytes();
+    let h = if !h_raw.is_empty() && h_raw[h_raw.len() - 1] == 46 {
+        &h_raw[0..h_raw.len() - 1]
+    } else {
+        h_raw
+    };
+    let p = if !p_raw.is_empty() && p_raw[p_raw.len() - 1] == 46 {
+        &p_raw[0..p_raw.len() - 1]
+    } else {
+        p_raw
+    };
+    if h.is_empty() || p.is_empty() {
+        return false;
+    }
+    if p.len() >= 3 && p[0] == 42 && p[1] == 46 {
+        let suffix = &p[2..p.len()];
+        if find_dot_bytes(suffix).is_none() {
+            return false;
+        }
+        let Some(h_dot) = find_dot_bytes(h) else {
+            return false;
+        };
+        if h_dot == 0 || h_dot + 1 >= h.len() {
+            return false;
+        }
+        eq_ascii_ci_bytes(&h[h_dot + 1..h.len()], suffix)
+    } else {
+        eq_ascii_ci_bytes(h, p)
+    }
+}
+
+pub fn cert_matches_hostname(cert: &X509Certificate, hostname: &str) -> bool {
+    if !cert.dns_names.is_empty() {
+        let mut i: usize = 0;
+        'san_m: while i < cert.dns_names.len() {
+            if hostname_matches_pattern(hostname, cert.dns_names[i].as_str()) {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    } else {
+        let mut i: usize = 0;
+        'cn_m: while i < cert.common_names.len() {
+            if hostname_matches_pattern(hostname, cert.common_names[i].as_str()) {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+}
+
+pub fn verify_cert_signature(cert: &X509Certificate, issuer_key: &CertPublicKey) -> bool {
+    match (cert.sig_alg, issuer_key) {
+        (CertSigAlg::RsaPkcs1Sha256, CertPublicKey::Rsa { n, e }) => rsa_verify_pkcs1_v15(
+            RsaHashAlg::Sha256,
+            n.as_slice(),
+            e.as_slice(),
+            cert.tbs_der.as_slice(),
+            cert.signature.as_slice(),
+            128,
+        ),
+        (CertSigAlg::RsaPkcs1Sha384, CertPublicKey::Rsa { n, e }) => rsa_verify_pkcs1_v15(
+            RsaHashAlg::Sha384,
+            n.as_slice(),
+            e.as_slice(),
+            cert.tbs_der.as_slice(),
+            cert.signature.as_slice(),
+            128,
+        ),
+        (CertSigAlg::RsaPkcs1Sha512, CertPublicKey::Rsa { n, e }) => rsa_verify_pkcs1_v15(
+            RsaHashAlg::Sha512,
+            n.as_slice(),
+            e.as_slice(),
+            cert.tbs_der.as_slice(),
+            cert.signature.as_slice(),
+            128,
+        ),
+        (CertSigAlg::RsaPssSha256, CertPublicKey::Rsa { n, e }) => rsa_verify_pss(
+            RsaPssAlg::Sha256,
+            n.as_slice(),
+            e.as_slice(),
+            cert.tbs_der.as_slice(),
+            cert.signature.as_slice(),
+        ),
+        (CertSigAlg::RsaPssSha384, CertPublicKey::Rsa { n, e }) => rsa_verify_pss(
+            RsaPssAlg::Sha384,
+            n.as_slice(),
+            e.as_slice(),
+            cert.tbs_der.as_slice(),
+            cert.signature.as_slice(),
+        ),
+        (CertSigAlg::EcdsaSha256, CertPublicKey::EcP256(vk)) => {
+            verify_es256_der(vk, cert.tbs_der.as_slice(), cert.signature.as_slice())
+        }
+        (CertSigAlg::EcdsaSha384, CertPublicKey::EcP384(vk)) => {
+            verify_es384_der(vk, cert.tbs_der.as_slice(), cert.signature.as_slice())
+        }
+        _ => false,
+    }
+}
+
+fn check_validity(cert: &X509Certificate, now_unix_secs: i64) -> Result<(), X509Error> {
+    if now_unix_secs < cert.not_before {
+        Err(X509Error::NotYetValid)
+    } else if now_unix_secs > cert.not_after {
+        Err(X509Error::Expired)
+    } else {
+        Ok(())
+    }
+}
+
+fn verify_against_roots(cert: &X509Certificate, roots: &[TrustAnchor]) -> bool {
+    let mut i: usize = 0;
+    'root_scan: while i < roots.len() {
+        if roots[i].subject_der.as_slice() == cert.issuer_der.as_slice()
+            && verify_cert_signature(cert, &roots[i].public_key)
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+pub fn verify_cert_chain(
+    chain_ders: &[&[u8]],
+    roots: &[TrustAnchor],
+    hostname: &str,
+    now_unix_secs: i64,
+) -> Result<X509Certificate, X509Error> {
+    if chain_ders.is_empty() {
+        return Err(X509Error::EmptyChain);
+    }
+    let mut certs: Vec<X509Certificate> = Vec::with_capacity(chain_ders.len());
+    let mut i: usize = 0;
+    'parse_c: while i < chain_ders.len() {
+        let cert = parse_x509_der(chain_ders[i])?;
+        check_validity(&cert, now_unix_secs)?;
+        certs.push(cert);
+        i += 1;
+    }
+    if !cert_matches_hostname(&certs[0], hostname) {
+        return Err(X509Error::HostnameMismatch);
+    }
+    let mut idx: usize = 0;
+    'chain_v: while idx < certs.len() {
+        if verify_against_roots(&certs[idx], roots) {
+            return Ok(certs[0].clone());
+        }
+        if idx + 1 >= certs.len() {
+            return Err(X509Error::UntrustedRoot);
+        }
+        let parent = &certs[idx + 1];
+        if !parent.is_ca {
+            return Err(X509Error::NotCa);
+        }
+        if certs[idx].issuer_der.as_slice() != parent.subject_der.as_slice() {
+            return Err(X509Error::UntrustedRoot);
+        }
+        if !verify_cert_signature(&certs[idx], &parent.public_key) {
+            return Err(X509Error::BadSignature);
+        }
+        idx += 1;
+    }
+    Err(X509Error::UntrustedRoot)
+}

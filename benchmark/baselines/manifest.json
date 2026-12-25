@@ -1,0 +1,42 @@
+{
+  "platform": "linux/amd64",
+  "protocol": 2259,
+  "game_version": "1.26.70",
+  "targets": {
+    "endgate-rattle": {
+      "bazel_target": "//crates/endgate_bin:endgate.o3",
+      "binary": "target/bazel-bin/crates/endgate_bin/endgate.o3"
+    },
+    "endgate-cpp": {
+      "repo": "https://github.com/EndstoneMC/endgate",
+      "commit": "0960600cc58fca8ac5a21deb6a2e629067ed14d9",
+      "archive_url": "https://github.com/EndstoneMC/endgate/archive/0960600cc58fca8ac5a21deb6a2e629067ed14d9.tar.gz",
+      "patch": "benchmark/baselines/patches/endgate-cpp-proto-2259.patch",
+      "patch_sha256": "128a3dc63790845fc0312f5686e1f3cbca45ed14c5b53ef99a781bb2b82406ab",
+      "build_cmd": "uvx --from conan conan profile detect --force && uvx --from conan conan install . -s '&:build_type=Release' -s compiler.cppstd=23 -c tools.cmake.cmaketoolchain:generator=Ninja --build=missing && cmake --preset conan-release && cmake --build --preset conan-release --target endgate",
+      "workdir": ".tools/endgate-cpp",
+      "binary": ".tools/endgate-cpp/build/Release/endgate",
+      "binary_sha256": "9e4342c9caa13d5a7cc20f8a4535cf7dd47122fc93f7c55f287dea6d7fa4f481"
+    },
+    "waterdogpe": {
+      "repo": "https://github.com/WaterdogPE/WaterdogPE",
+      "commit": "8f1f54dcffd6fc02f056e4697656c64850018b86",
+      "archive_url": "https://github.com/WaterdogPE/WaterdogPE/archive/8f1f54dcffd6fc02f056e4697656c64850018b86.tar.gz",
+      "build_cmd": "./gradlew shadowJar -x test",
+      "workdir": ".tools/waterdogpe",
+      "binary": ".tools/waterdogpe/build/libs/Waterdog.jar",
+      "binary_sha256": "cc33d44e8280e5876253c8dd24907d30c7d0991b13fe543764818804fa04b100"
+    },
+    "beacon-proxy": {
+      "repo": "https://github.com/ezchr/beacon-proxy",
+      "commit": "65172cbce339ecde1cce51707c4cc901c07683dd",
+      "archive_url": "https://github.com/ezchr/beacon-proxy/archive/65172cbce339ecde1cce51707c4cc901c07683dd.tar.gz",
+      "patch": "benchmark/baselines/patches/beacon-proxy-offline.patch",
+      "patch_sha256": "eae91cfb97927117e34d7c37d136d668b6afff07d10d16744f0f0a5b90af34c5",
+      "build_cmd": "go build -buildvcs=false -o beacon ./cmd/beacon",
+      "workdir": ".tools/beacon-proxy",
+      "binary": ".tools/beacon-proxy/beacon",
+      "binary_sha256": "9282b11d218c8f9dc1cc08f15e9cf77db34d5251ca392fde72ae959854c23183"
+    }
+  }
+}

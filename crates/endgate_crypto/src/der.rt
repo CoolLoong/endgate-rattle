@@ -1,0 +1,507 @@
+use crate::{decode_standard, encode_standard};
+
+pub const TAG_INTEGER: u8 = 0x02;
+pub const TAG_BIT_STRING: u8 = 0x03;
+pub const TAG_OCTET_STRING: u8 = 0x04;
+pub const TAG_OID: u8 = 0x06;
+pub const TAG_SEQUENCE: u8 = 0x30;
+
+pub const P384_SPKI_HEADER: [u8; 24] = [
+    0x30, 0x76, 0x30, 0x10, 0x06, 0x07, 0x2a, 0x86,
+    0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x05, 0x2b,
+    0x81, 0x04, 0x00, 0x22, 0x03, 0x62, 0x00, 0x04,
+];
+
+pub const P256_SPKI_HEADER: [u8; 27] = [
+    0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86,
+    0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a,
+    0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03,
+    0x42, 0x00, 0x04,
+];
+
+#[derive(Clone, Drop, Debug, PartialEq, Eq)]
+pub struct DerElem {
+    pub tag: u8,
+    pub value: Vec<u8>,
+}
+
+fn copy_array<const N: usize>(src: &[u8], start: usize) -> [u8; N]
+    requires { start + N ≤ length src.now }
+    ensures { result ≡ take N (drop start src.now) }
+{
+    let mut out: [u8; N] = [0u8; N];
+    let mut i: usize = 0;
+    'copy: while i < N {
+        out[i] = src[start + i];
+        i += 1;
+    }
+    out
+}
+
+pub fn parse_der_length(input: &[u8]) -> Option<(usize, usize)>
+    ensures exact { result ≡ specs.parse_der_length input.now }
+    ensures bounds {
+        (vlen hdr : ℕ) → result ≡ Some (vlen, hdr)
+        → (1 ≤ hdr) × (hdr ≤ 5) × (hdr ≤ length input.now) × (vlen ≤ 0xffff_ffff)
+    }
+{
+    if input.is_empty() {
+        return None;
+    }
+    let b0 = input[0];
+    if b0 < 0x80 {
+        Some((b0 as usize, 1))
+    } else if b0 == 0x81 {
+        if input.len() >= 2 && input[1] >= 0x80 {
+            Some((input[1] as usize, 2))
+        } else {
+            None
+        }
+    } else if b0 == 0x82 {
+        if input.len() >= 3 && input[1] != 0 {
+            Some(((input[1] as usize) * 256 + (input[2] as usize), 3))
+        } else {
+            None
+        }
+    } else if b0 == 0x83 {
+        if input.len() >= 4 && input[1] != 0 {
+            Some((
+                (input[1] as usize) * 65536 + (input[2] as usize) * 256 + (input[3] as usize),
+                4,
+            ))
+        } else {
+            None
+        }
+    } else if b0 == 0x84 {
+        if input.len() >= 5 && input[1] != 0 {
+            Some((
+                (input[1] as usize) * 16777216
+                    + (input[2] as usize) * 65536
+                    + (input[3] as usize) * 256
+                    + (input[4] as usize),
+                5,
+            ))
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+fn read_der_tlv_pair(input: &[u8]) -> Option<((u8, Vec<u8>), usize)>
+    ensures { result ≡ specs.read_der_tlv_raw input.now }
+{
+    if input.len() < 2 {
+        return None;
+    }
+    let tag = input[0];
+    let Some((vlen, lhdr)) = parse_der_length(&input[1..input.len()]) else {
+        return None;
+    };
+    let hdr = 1 + lhdr;
+    if vlen <= input.len() - hdr {
+        let mut val: Vec<u8> = Vec::new();
+        val.extend_from_copies(&input[hdr..hdr + vlen]);
+        Some(((tag, val), hdr + vlen))
+    } else {
+        None
+    }
+}
+
+pub fn read_der_tlv(input: &[u8]) -> Option<(DerElem, usize)>
+    ensures {
+        elim (specs.read_der_tlv_raw input.now) [
+          | None ↦ result ≡ None
+          | Some tvn ↦ result ≡ Some (record { tag = tvn.0.0; value = tvn.0.1 }, tvn.1)
+        ]
+    }
+{
+    match read_der_tlv_pair(input) {
+        None => None,
+        Some(((tag, value), next)) => Some((DerElem { tag, value }, next)),
+    }
+}
+
+pub fn read_der_tagged(input: &[u8], expected_tag: u8) -> Option<(Vec<u8>, usize)>
+    ensures { result ≡ specs.read_der_tagged input.now expected_tag }
+{
+    match read_der_tlv_pair(input) {
+        None => None,
+        Some(((tag, value), next)) => {
+            if tag == expected_tag {
+                Some((value, next))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+pub fn parse_der_exact(input: &[u8], expected_tag: u8) -> Option<Vec<u8>>
+    ensures { result ≡ specs.parse_der_exact input.now expected_tag }
+{
+    match read_der_tlv_pair(input) {
+        None => None,
+        Some(((tag, value), next)) => {
+            if tag == expected_tag && next == input.len() {
+                Some(value)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+pub fn read_der_sequence(input: &[u8]) -> Option<(Vec<u8>, usize)>
+    ensures { result ≡ specs.read_der_tagged input.now specs.tag_sequence }
+{
+    read_der_tagged(input, TAG_SEQUENCE)
+}
+
+pub fn parse_der_sequence_exact(input: &[u8]) -> Option<Vec<u8>>
+    ensures { result ≡ specs.parse_der_exact input.now specs.tag_sequence }
+{
+    parse_der_exact(input, TAG_SEQUENCE)
+}
+
+pub fn read_der_oid(input: &[u8]) -> Option<(Vec<u8>, usize)>
+    ensures { result ≡ specs.read_der_tagged input.now specs.tag_oid }
+{
+    read_der_tagged(input, TAG_OID)
+}
+
+pub fn read_der_octet_string(input: &[u8]) -> Option<(Vec<u8>, usize)>
+    ensures { result ≡ specs.read_der_tagged input.now specs.tag_octet_string }
+{
+    read_der_tagged(input, TAG_OCTET_STRING)
+}
+
+pub fn read_der_bit_string_zero_unused(input: &[u8]) -> Option<(Vec<u8>, usize)>
+    ensures { result ≡ specs.read_der_bit_string_zero_unused input.now }
+{
+    match read_der_tagged(input, TAG_BIT_STRING) {
+        None => None,
+        Some((val, next)) => {
+            if val.len() >= 1 && val[0] == 0 {
+                let mut payload: Vec<u8> = Vec::new();
+                payload.extend_from_copies(&val.as_slice()[1..val.len()]);
+                Some((payload, next))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn check_canonical_uint_body(body: &[u8]) -> bool
+    ensures { result ≡ specs.is_canonical_uint_body body.now }
+{
+    if body.is_empty() {
+        false
+    } else if body.len() == 1 {
+        body[0] < 0x80
+    } else {
+        body[0] < 0x80 && (body[0] != 0 || body[1] >= 0x80)
+    }
+}
+
+fn check_positive_uint_body(body: &[u8]) -> bool
+    ensures { result ≡ specs.is_positive_uint_body body.now }
+{
+    if body.is_empty() {
+        false
+    } else if body.len() == 1 {
+        body[0] > 0 && body[0] < 0x80
+    } else {
+        body[0] < 0x80 && (body[0] != 0 || body[1] >= 0x80)
+    }
+}
+
+fn strip_sign_pad_slice(body: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.strip_sign_pad body.now }
+{
+    let mut out: Vec<u8> = Vec::new();
+    if body.len() >= 2 && body[0] == 0 {
+        out.extend_from_copies(&body[1..body.len()]);
+    } else {
+        out.extend_from_copies(body);
+    }
+    out
+}
+
+pub fn read_der_positive_integer(input: &[u8]) -> Option<(Vec<u8>, usize)>
+    ensures { result ≡ specs.read_der_positive_integer input.now }
+{
+    match read_der_tagged(input, TAG_INTEGER) {
+        None => None,
+        Some((val, next)) => {
+            if check_positive_uint_body(val.as_slice()) {
+                Some((strip_sign_pad_slice(val.as_slice()), next))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn strip_leading_zeros_slice(raw: &[u8]) -> Vec<u8>
+    ensures exact { result ≡ specs.strip_leading_zeros raw.now }
+    ensures bounds {
+        (1 ≤ length result)
+        × (1 ≤ length raw.now → length result ≤ length raw.now)
+    }
+{
+    if raw.is_empty() {
+        let mut v: Vec<u8> = Vec::new();
+        v.push(0);
+        return v;
+    }
+    let mut idx: usize = 0;
+    'strip: while idx + 1 < raw.len() && raw[idx] == 0 {
+        idx += 1;
+    }
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_copies(&raw[idx..raw.len()]);
+    out
+}
+
+fn encode_der_integer_fixed(raw: &[u8]) -> Vec<u8>
+    requires { (1 ≤ length raw.now) × (length raw.now ≤ 48) }
+    ensures exact { result ≡ specs.der_encode_integer raw.now }
+    ensures bound { length result ≤ 51 }
+{
+    let mag = strip_leading_zeros_slice(raw);
+    let mut body: Vec<u8> = Vec::new();
+    if mag[0] >= 0x80 {
+        body.push(0);
+    }
+    body.extend_from_copies(mag.as_slice());
+    let mut tlv: Vec<u8> = Vec::new();
+    tlv.push(TAG_INTEGER);
+    tlv.push(body.len() as u8);
+    tlv.extend_from_copies(body.as_slice());
+    tlv
+}
+
+fn decode_uint_fixed<const N: usize>(body: &[u8]) -> Option<[u8; N]>
+    ensures { result ≡ specs.der_decode_uint_fixed N body.now }
+{
+    if !check_canonical_uint_body(body) {
+        return None;
+    }
+    let mag = strip_sign_pad_slice(body);
+    if mag.len() <= N {
+        let mut padded: Vec<u8> = Vec::new();
+        padded.extend_with_copies(0u8, N - mag.len());
+        padded.extend_from_copies(mag.as_slice());
+        Some(copy_array::<N>(padded.as_slice(), 0))
+    } else {
+        None
+    }
+}
+
+fn ecdsa_raw_to_der_impl(r: &[u8], s: &[u8]) -> Vec<u8>
+    requires {
+        (1 ≤ length r.now) × (length r.now ≤ 48)
+        × (1 ≤ length s.now) × (length s.now ≤ 48)
+    }
+    ensures { result ≡ specs.ecdsa_raw_to_der r.now s.now }
+{
+    let r_tlv = encode_der_integer_fixed(r);
+    let s_tlv = encode_der_integer_fixed(s);
+    let mut seq_body: Vec<u8> = Vec::new();
+    seq_body.extend_from_copies(r_tlv.as_slice());
+    seq_body.extend_from_copies(s_tlv.as_slice());
+    let mut out: Vec<u8> = Vec::new();
+    out.push(TAG_SEQUENCE);
+    out.push(seq_body.len() as u8);
+    out.extend_from_copies(seq_body.as_slice());
+    out
+}
+
+fn ecdsa_der_to_raw_impl<const N: usize>(der: &[u8]) -> Option<([u8; N], [u8; N])>
+    ensures { result ≡ specs.ecdsa_der_to_raw N der.now }
+{
+    let Some(seq_body) = parse_der_exact(der, TAG_SEQUENCE) else {
+        return None;
+    };
+    let seq_slice = seq_body.as_slice();
+    let Some((r_body, r_next)) = read_der_tagged(seq_slice, TAG_INTEGER) else {
+        return None;
+    };
+    let Some(s_body) = parse_der_exact(&seq_slice[r_next..seq_slice.len()], TAG_INTEGER) else {
+        return None;
+    };
+    let Some(r_fixed) = decode_uint_fixed::<N>(r_body.as_slice()) else {
+        return None;
+    };
+    let Some(s_fixed) = decode_uint_fixed::<N>(s_body.as_slice()) else {
+        return None;
+    };
+    Some((r_fixed, s_fixed))
+}
+
+pub fn ecdsa_p384_raw_to_der(r: &[u8; 48], s: &[u8; 48]) -> Vec<u8>
+    ensures exact { result ≡ specs.ecdsa_raw_to_der r.now s.now }
+    ensures roundtrip { specs.ecdsa_der_to_raw 48 result ≡ Some (r.now, s.now) }
+{
+    ecdsa_raw_to_der_impl(r, s)
+}
+
+pub fn ecdsa_p384_der_to_raw(der: &[u8]) -> Option<([u8; 48], [u8; 48])>
+    ensures exact { result ≡ specs.ecdsa_der_to_raw 48 der.now }
+    ensures roundtrip {
+        (r s : List ℕ) → (length r ≡ 48) → (length s ≡ 48)
+        → specs.EachByte r → specs.EachByte s
+        → der.now ≡ specs.ecdsa_raw_to_der r s
+        → result ≡ Some (r, s)
+    }
+{
+    ecdsa_der_to_raw_impl::<48>(der)
+}
+
+pub fn ecdsa_p256_raw_to_der(r: &[u8; 32], s: &[u8; 32]) -> Vec<u8>
+    ensures exact { result ≡ specs.ecdsa_raw_to_der r.now s.now }
+    ensures roundtrip { specs.ecdsa_der_to_raw 32 result ≡ Some (r.now, s.now) }
+{
+    ecdsa_raw_to_der_impl(r, s)
+}
+
+pub fn ecdsa_p256_der_to_raw(der: &[u8]) -> Option<([u8; 32], [u8; 32])>
+    ensures exact { result ≡ specs.ecdsa_der_to_raw 32 der.now }
+    ensures roundtrip {
+        (r s : List ℕ) → (length r ≡ 32) → (length s ≡ 32)
+        → specs.EachByte r → specs.EachByte s
+        → der.now ≡ specs.ecdsa_raw_to_der r s
+        → result ≡ Some (r, s)
+    }
+{
+    ecdsa_der_to_raw_impl::<32>(der)
+}
+
+fn encode_p384_spki_der_raw(x: &[u8; 48], y: &[u8; 48]) -> [u8; 120]
+    ensures { result ≡ specs.encode_p384_spki_der x.now y.now }
+{
+    let mut buf: Vec<u8> = Vec::new();
+    buf.extend_from_copies(&P384_SPKI_HEADER);
+    buf.extend_from_copies(x);
+    buf.extend_from_copies(y);
+    copy_array::<120>(buf.as_slice(), 0)
+}
+
+pub fn encode_p384_spki_der(x: &[u8; 48], y: &[u8; 48]) -> [u8; 120]
+    ensures exact { result ≡ specs.encode_p384_spki_der x.now y.now }
+    ensures roundtrip { specs.decode_p384_spki_der result ≡ Some (x.now, y.now) }
+{
+    encode_p384_spki_der_raw(x, y)
+}
+
+fn decode_p384_spki_der_raw(der: &[u8]) -> Option<([u8; 48], [u8; 48])>
+    ensures { result ≡ specs.decode_p384_spki_der der.now }
+{
+    if der.len() == 120 && &der[0..24] == &P384_SPKI_HEADER {
+        let x = copy_array::<48>(der, 24);
+        let y = copy_array::<48>(der, 72);
+        Some((x, y))
+    } else {
+        None
+    }
+}
+
+pub fn decode_p384_spki_der(der: &[u8]) -> Option<([u8; 48], [u8; 48])>
+    ensures exact { result ≡ specs.decode_p384_spki_der der.now }
+    ensures roundtrip {
+        (x y : List ℕ) → (length x ≡ 48) → (length y ≡ 48)
+        → der.now ≡ specs.encode_p384_spki_der x y
+        → result ≡ Some (x, y)
+    }
+{
+    decode_p384_spki_der_raw(der)
+}
+
+pub fn encode_p384_spki_base64(x: &[u8; 48], y: &[u8; 48]) -> String
+    ensures exact { result ≡ specs.encode_p384_spki_base64 x.now y.now }
+    ensures roundtrip { specs.decode_p384_spki_base64 result ≡ Some (x.now, y.now) }
+{
+    let der = encode_p384_spki_der_raw(x, y);
+    encode_standard(&der)
+}
+
+pub fn decode_p384_spki_base64(b64: &str) -> Option<([u8; 48], [u8; 48])>
+    ensures exact { result ≡ specs.decode_p384_spki_base64 b64.now }
+    ensures roundtrip {
+        (x y : List ℕ) → (length x ≡ 48) → (length y ≡ 48)
+        → specs.EachByte x → specs.EachByte y
+        → b64.now ≡ specs.encode_p384_spki_base64 x y
+        → result ≡ Some (x, y)
+    }
+{
+    match decode_standard(b64) {
+        None => None,
+        Some(der) => decode_p384_spki_der_raw(der.as_slice()),
+    }
+}
+
+fn encode_p256_spki_der_raw(x: &[u8; 32], y: &[u8; 32]) -> [u8; 91]
+    ensures { result ≡ specs.encode_p256_spki_der x.now y.now }
+{
+    let mut buf: Vec<u8> = Vec::new();
+    buf.extend_from_copies(&P256_SPKI_HEADER);
+    buf.extend_from_copies(x);
+    buf.extend_from_copies(y);
+    copy_array::<91>(buf.as_slice(), 0)
+}
+
+pub fn encode_p256_spki_der(x: &[u8; 32], y: &[u8; 32]) -> [u8; 91]
+    ensures exact { result ≡ specs.encode_p256_spki_der x.now y.now }
+    ensures roundtrip { specs.decode_p256_spki_der result ≡ Some (x.now, y.now) }
+{
+    encode_p256_spki_der_raw(x, y)
+}
+
+fn decode_p256_spki_der_raw(der: &[u8]) -> Option<([u8; 32], [u8; 32])>
+    ensures { result ≡ specs.decode_p256_spki_der der.now }
+{
+    if der.len() == 91 && &der[0..27] == &P256_SPKI_HEADER {
+        let x = copy_array::<32>(der, 27);
+        let y = copy_array::<32>(der, 59);
+        Some((x, y))
+    } else {
+        None
+    }
+}
+
+pub fn decode_p256_spki_der(der: &[u8]) -> Option<([u8; 32], [u8; 32])>
+    ensures exact { result ≡ specs.decode_p256_spki_der der.now }
+    ensures roundtrip {
+        (x y : List ℕ) → (length x ≡ 32) → (length y ≡ 32)
+        → der.now ≡ specs.encode_p256_spki_der x y
+        → result ≡ Some (x, y)
+    }
+{
+    decode_p256_spki_der_raw(der)
+}
+
+pub fn encode_p256_spki_base64(x: &[u8; 32], y: &[u8; 32]) -> String
+    ensures exact { result ≡ specs.encode_p256_spki_base64 x.now y.now }
+    ensures roundtrip { specs.decode_p256_spki_base64 result ≡ Some (x.now, y.now) }
+{
+    let der = encode_p256_spki_der_raw(x, y);
+    encode_standard(&der)
+}
+
+pub fn decode_p256_spki_base64(b64: &str) -> Option<([u8; 32], [u8; 32])>
+    ensures exact { result ≡ specs.decode_p256_spki_base64 b64.now }
+    ensures roundtrip {
+        (x y : List ℕ) → (length x ≡ 32) → (length y ≡ 32)
+        → specs.EachByte x → specs.EachByte y
+        → b64.now ≡ specs.encode_p256_spki_base64 x y
+        → result ≡ Some (x, y)
+    }
+{
+    match decode_standard(b64) {
+        None => None,
+        Some(der) => decode_p256_spki_der_raw(der.as_slice()),
+    }
+}

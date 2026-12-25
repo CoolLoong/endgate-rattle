@@ -1,0 +1,287 @@
+use crate::frames::{send_client_one, send_leg_frames};
+use crate::link::{ConnectStage, Link};
+use crate::player::{MAX_PENDING_BYTES, Online, OnlineData};
+use crate::types::{Effect, LegId, PlayerId};
+use endgate_formats::{Compression, batch};
+use endgate_protocol::{
+    Bytes, PLUGIN_MESSAGE_PACKET_ID, PacketClass, PlayerActionKind, RawPacket, RewriteOutcome,
+    Serverbound, encode, ids, plan_frame_slice, rewrite_frame, serverbound,
+};
+
+pub fn buffer_for_backend(p: &mut OnlineData, frame: Vec<u8>) -> bool {
+    let n = frame.len();
+    if n > MAX_PENDING_BYTES || p.pending_len > MAX_PENDING_BYTES - n {
+        return false;
+    }
+    p.pending_len = p.pending_len + n;
+    p.pending_bytes.push(frame);
+    true
+}
+
+pub fn flush_pending_to_leg(
+    p: &mut OnlineData,
+    leg: LegId,
+    comp: Option<Compression>,
+    fx: &mut Vec<Effect>,
+) {
+    if !p.pending_bytes.is_empty() {
+        send_leg_frames(leg, comp, p.pending_bytes.as_slice(), fx);
+        p.pending_bytes.clear();
+        p.pending_len = 0;
+    }
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub enum ClientFrameAction {
+    ForwardUnchanged(Vec<u8>),
+    ForwardRewritten(Vec<u8>),
+    MalformedForward { frame: Vec<u8>, id: u32 },
+    Drop,
+    Command { raw_frame: Vec<u8>, line: String },
+    Chat { raw_frame: Vec<u8>, sender: String, message: String },
+    UnexpectedLogin,
+}
+
+fn strip_leading_slash(s: &str) -> &str {
+    let b = s.as_bytes();
+    if !b.is_empty() && b[0] == 47 {
+        let _ = s.is_char_boundary(0);
+        if s.is_char_boundary(1) {
+            let (_, rest) = s.split_at(1);
+            return rest;
+        }
+    }
+    s
+}
+
+pub fn process_client_frame(
+    on: &mut Online,
+    player: PlayerId,
+    frame: Vec<u8>,
+    fx: &mut Vec<Effect>,
+) -> ClientFrameAction {
+    process_client_frame_with_hooks(on, player, frame, false, fx)
+}
+
+pub fn process_client_frame_with_hooks(
+    on: &mut Online,
+    player: PlayerId,
+    frame: Vec<u8>,
+    inspect_chat: bool,
+    fx: &mut Vec<Effect>,
+) -> ClientFrameAction {
+    let v = on.data.version;
+    let Ok(plan) = plan_frame_slice(v, frame.as_slice()) else {
+        return ClientFrameAction::ForwardUnchanged(frame);
+    };
+    if plan.id == ids::LOGIN_PACKET || plan.id == ids::CLIENT_TO_SERVER_HANDSHAKE_PACKET {
+        return ClientFrameAction::UnexpectedLogin;
+    }
+    if plan.id == PLUGIN_MESSAGE_PACKET_ID {
+        return ClientFrameAction::Drop;
+    }
+    if inspect_chat && plan.id == ids::TEXT_PACKET {
+        let b = Bytes::from_vec(frame);
+        if let Ok(raw) = RawPacket::parse(v, b.clone()) {
+            if let Some((sender, message)) = encode::parse_client_chat_text(v, raw.body()) {
+                drop(raw);
+                return ClientFrameAction::Chat {
+                    raw_frame: b.into_vec(),
+                    sender,
+                    message,
+                };
+            }
+            drop(raw);
+        }
+        return ClientFrameAction::ForwardUnchanged(b.into_vec());
+    }
+    let need_view = plan.class == PacketClass::Control || plan.class == PacketClass::ControlId;
+    let need_scan = plan.class == PacketClass::Id || plan.class == PacketClass::ControlId;
+    let cur_emap = match on.link {
+        Link::Linked { ref cur }
+        | Link::Switching { ref cur, .. }
+        | Link::Dark { ref cur, .. }
+        | Link::AwaitingSpawn { ref cur, .. } => Some(cur.emap),
+        Link::AwaitingPluginRoute { cur: Some(ref cur), .. } => Some(cur.emap),
+        Link::Connecting { .. }
+        | Link::Orphaned { .. }
+        | Link::AwaitingPluginRoute { cur: None, .. } => None,
+    };
+    let do_scan = match cur_emap {
+        Some(em) => need_scan && !em.is_identity(),
+        None => false,
+    };
+    if !need_view && !do_scan {
+        return ClientFrameAction::ForwardUnchanged(frame);
+    }
+
+    let b = Bytes::from_vec(frame);
+    let mut parsed_opt: Option<RawPacket> = None;
+    if need_view {
+        if let Ok(raw) = RawPacket::parse(v, b.clone()) {
+            if let Some(Ok(sb)) = serverbound(v, &raw) {
+                match sb {
+                    Serverbound::RequestChunkRadius(cr) => {
+                        on.data.settings.chunk_radius = Some((cr.radius, cr.max_radius));
+                    }
+                    Serverbound::CacheStatus(en) => {
+                        on.data.settings.cache_enabled = Some(en);
+                    }
+                    Serverbound::Respawn => {
+                        if on.data.proxy_respawn {
+                            return ClientFrameAction::Drop;
+                        }
+                    }
+                    Serverbound::PlayerAction(kind) => {
+                        if kind == PlayerActionKind::Respawn && on.data.proxy_respawn {
+                            on.data.proxy_respawn = false;
+                            if let Some(ref joined) = on.data.joined {
+                                let ev = encode::encode_actor_event_spawn_alive(v, joined.runtime_id);
+                                send_client_one(player, Some(on.data.compression), ev, fx);
+                            }
+                            return ClientFrameAction::Drop;
+                        }
+                    }
+                    Serverbound::CommandRequest(cmd) => {
+                        if let Ok(s) = core::str::from_utf8(cmd.as_bytes()) {
+                            let line = String::from(strip_leading_slash(s));
+                            let final_frame = if do_scan {
+                                if let Some(emap) = cur_emap {
+                                    match rewrite_frame(&raw, &emap) {
+                                        RewriteOutcome::Patched(patched) => patched.into_vec(),
+                                        _ => b.into_vec(),
+                                    }
+                                } else {
+                                    b.into_vec()
+                                }
+                            } else {
+                                b.into_vec()
+                            };
+                            drop(raw);
+                            return ClientFrameAction::Command {
+                                raw_frame: final_frame,
+                                line,
+                            };
+                        }
+                    }
+                    Serverbound::AuthInputPos { x, z } => {
+                        on.data
+                            .world
+                            .set_player_position(x, z, on.data.settings.view_distance());
+                    }
+                    Serverbound::Login(_) | Serverbound::ClientHandshake => {
+                        return ClientFrameAction::UnexpectedLogin;
+                    }
+                    Serverbound::ResourcePackClientResponse(_)
+                    | Serverbound::ResourcePackChunkRequest(_)
+                    | Serverbound::ResourcePacksReadyForValidation => {}
+                }
+            }
+            parsed_opt = Some(raw);
+        }
+    }
+
+    if do_scan {
+        if let Some(emap) = cur_emap {
+            let raw_res = match parsed_opt {
+                Some(r) => Ok(r),
+                None => RawPacket::parse(v, b.clone()),
+            };
+            if let Ok(raw) = raw_res {
+                let outcome = rewrite_frame(&raw, &emap);
+                drop(raw);
+                match outcome {
+                    RewriteOutcome::Unchanged => {
+                        return ClientFrameAction::ForwardUnchanged(b.into_vec());
+                    }
+                    RewriteOutcome::Patched(patched) => {
+                        return ClientFrameAction::ForwardRewritten(patched.into_vec());
+                    }
+                    RewriteOutcome::Malformed(_) => {
+                        return ClientFrameAction::MalformedForward {
+                            frame: b.into_vec(),
+                            id: plan.id,
+                        };
+                    }
+                }
+            }
+            return ClientFrameAction::ForwardUnchanged(b.into_vec());
+        }
+    }
+    drop(parsed_opt);
+    ClientFrameAction::ForwardUnchanged(b.into_vec())
+}
+
+pub fn deliver_client_frames(
+    on: &mut Online,
+    orig_batch: &[u8],
+    frames: Vec<Vec<u8>>,
+    all_unchanged: bool,
+    fx: &mut Vec<Effect>,
+) {
+    if frames.is_empty() {
+        return;
+    }
+    let route_kind: u8 = match on.link {
+        Link::Connecting {
+            stage: ConnectStage::Pending(_),
+            ..
+        }
+        | Link::AwaitingPluginRoute { cur: None, .. } => 0,
+        Link::Connecting {
+            stage: ConnectStage::Joining(_, _),
+            ..
+        } => 1,
+        Link::Linked { .. }
+        | Link::Switching { .. }
+        | Link::Dark { .. }
+        | Link::AwaitingSpawn { .. }
+        | Link::AwaitingPluginRoute { cur: Some(_), .. } => 2,
+        Link::Orphaned { .. } => 3,
+    };
+    if route_kind == 0 {
+        let mut i: usize = 0;
+        'buf_f: while i < frames.len() {
+            let _ = buffer_for_backend(&mut on.data, frames[i].clone());
+            i += 1;
+        }
+        return;
+    }
+    if route_kind == 3 {
+        return;
+    }
+    if route_kind == 1 {
+        if let Link::Connecting {
+            stage: ConnectStage::Joining(ref t, _),
+            ..
+        } = on.link
+        {
+            send_leg_frames(t.leg.id(), t.compression, frames.as_slice(), fx);
+        }
+        return;
+    }
+    let target = match on.link {
+        Link::Linked { ref cur }
+        | Link::Switching { ref cur, .. }
+        | Link::Dark { ref cur, .. }
+        | Link::AwaitingSpawn { ref cur, .. } => Some((cur.leg.id(), cur.compression)),
+        Link::AwaitingPluginRoute { cur: Some(ref cur), .. } => {
+            Some((cur.leg.id(), cur.compression))
+        }
+        _ => None,
+    };
+    if let Some((leg_id, leg_comp)) = target {
+        if all_unchanged
+            && batch::can_pass_through(orig_batch, Some(on.data.compression), leg_comp)
+        {
+            let mut raw = Vec::with_capacity(orig_batch.len());
+            raw.extend_from_copies(orig_batch);
+            fx.push(Effect::SendLeg {
+                leg: leg_id,
+                batch: raw,
+            });
+        } else {
+            send_leg_frames(leg_id, leg_comp, frames.as_slice(), fx);
+        }
+    }
+}

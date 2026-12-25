@@ -1,0 +1,1646 @@
+use crate::cert::{DtlsCert, ecdsa_p256_raw64_to_der};
+use std::collections::VecDeque;
+use endgate_crypto::{
+    Aes128GcmKey, Affine256, CertPublicKey, P256VerifyingKey, U256, hmac_sha256, is_on_p256,
+    p256_base_mul, p256_n, p256_p, p256_scalar_mul, parse_x509_der, sha256, sign_es256,
+    verify_es256_der,
+};
+
+ghost { from Rattle.endgate_net.types use dtls-DtlsState as DtlsState, dtls-InPlaceOpen as InPlaceOpenV };
+ghost { from native.List use length };
+ghost { from std.Logic use ◌≢◌ };
+
+pub const DTLS_RECORD_HDR_LEN: usize = 13;
+pub const DTLS_HS_HDR_LEN: usize = 12;
+pub const DTLS_CONTENT_CCS: u8 = 20;
+pub const DTLS_CONTENT_ALERT: u8 = 21;
+pub const DTLS_CONTENT_HANDSHAKE: u8 = 22;
+pub const DTLS_CONTENT_APP_DATA: u8 = 23;
+
+const DTLS_VER_MAJOR: u8 = 0xfe;
+const DTLS_VER_MINOR: u8 = 0xfd;
+const CIPHER_ECDHE_ECDSA_AES_128_GCM_SHA256: u16 = 0xc02b;
+const MAX_FRAG_BODY: usize = 1080;
+
+const HS_CLIENT_HELLO: u8 = 1;
+const HS_SERVER_HELLO: u8 = 2;
+const HS_HELLO_VERIFY_REQUEST: u8 = 3;
+const HS_CERTIFICATE: u8 = 11;
+const HS_SERVER_KEY_EXCHANGE: u8 = 12;
+const HS_CERTIFICATE_REQUEST: u8 = 13;
+const HS_SERVER_HELLO_DONE: u8 = 14;
+const HS_CERTIFICATE_VERIFY: u8 = 15;
+const HS_CLIENT_KEY_EXCHANGE: u8 = 16;
+const HS_FINISHED: u8 = 20;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DtlsRole {
+    Client,
+    Server,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DtlsState {
+    Init,
+    Handshaking,
+    Established,
+    Closed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DtlsError {
+    InvalidRecord,
+    SequenceOverflow,
+    DecryptFailed,
+    UnsupportedCipher,
+    InvalidHandshake,
+    FingerprintMismatch,
+    BadPeerKey,
+    BadSignature,
+    BadFinished,
+    AlertFatal(u8),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InPlaceOpen {
+    NotFastPath,
+    BadTag,
+    Plaintext(usize, usize),
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct DtlsCipherState {
+    pub key: [u8; 16],
+    pub implicit_iv: [u8; 4],
+    pub epoch: u16,
+    pub seq: u64,
+    cipher: Aes128GcmKey,
+}
+
+pub fn is_dtls(buf: &[u8]) -> bool {
+    buf.len() >= DTLS_RECORD_HDR_LEN && buf[0] >= 20 && buf[0] <= 63
+}
+
+fn push_u16_be(out: &mut Vec<u8>, v: u16) {
+    out.push(((v >> 8) & 0xff) as u8);
+    out.push((v & 0xff) as u8);
+}
+
+fn push_u24_be(out: &mut Vec<u8>, v: usize) {
+    out.push(((v >> 16) & 0xff) as u8);
+    out.push(((v >> 8) & 0xff) as u8);
+    out.push((v & 0xff) as u8);
+}
+
+fn push_u48_be(out: &mut Vec<u8>, v: u64) {
+    out.push(((v >> 40) & 0xff) as u8);
+    out.push(((v >> 32) & 0xff) as u8);
+    out.push(((v >> 24) & 0xff) as u8);
+    out.push(((v >> 16) & 0xff) as u8);
+    out.push(((v >> 8) & 0xff) as u8);
+    out.push((v & 0xff) as u8);
+}
+
+fn read_u16_be(b: &[u8], off: usize) -> Option<u16>
+    ensures {
+        elim result [
+          | Some _ ↦ off + 2 ≤ length b.now
+          | None ↦ ⊤
+        ]
+    }
+{
+    if off > b.len() || b.len() - off < 2 {
+        return None;
+    }
+    Some(((b[off] as u16) << 8) | (b[off + 1] as u16))
+}
+
+fn read_u24_be(b: &[u8], off: usize) -> Option<usize>
+    ensures {
+        elim result [
+          | Some v ↦ (off + 3 ≤ length b.now) × (v < 16777216)
+          | None ↦ ⊤
+        ]
+    }
+{
+    if off > b.len() || b.len() - off < 3 {
+        return None;
+    }
+    Some(((b[off] as usize) * 65536) + ((b[off + 1] as usize) * 256) + (b[off + 2] as usize))
+}
+
+fn read_u48_be(b: &[u8], off: usize) -> Option<u64> {
+    if off > b.len() || b.len() - off < 6 {
+        return None;
+    }
+    Some(
+        ((b[off] as u64) << 40)
+            | ((b[off + 1] as u64) << 32)
+            | ((b[off + 2] as u64) << 24)
+            | ((b[off + 3] as u64) << 16)
+            | ((b[off + 4] as u64) << 8)
+            | (b[off + 5] as u64),
+    )
+}
+
+pub fn prf_sha256(secret: &[u8], label: &[u8], seed: &[u8], out_len: usize) -> Vec<u8>
+    requires { out_len ≤ 256 }
+    ensures { length result ≡ out_len }
+{
+    let mut full_seed = Vec::with_capacity(label.len() + seed.len());
+    full_seed.extend_from_copies(label);
+    full_seed.extend_from_copies(seed);
+
+    let mut out = Vec::with_capacity(out_len + 32);
+    let mut a = hmac_sha256(secret, full_seed.as_slice());
+    let blocks = (out_len + 31) / 32;
+    let mut idx: usize = 0;
+    'prf_lp: while idx < blocks {
+        let mut inp = Vec::with_capacity(32 + full_seed.len());
+        inp.extend_from_copies(&a);
+        inp.extend_from_copies(full_seed.as_slice());
+        let p = hmac_sha256(secret, inp.as_slice());
+        out.extend_from_copies(&p);
+        a = hmac_sha256(secret, &a);
+        idx += 1;
+    }
+    out.truncate(out_len);
+    out
+}
+
+#[inline(always)]
+fn record_seq_bytes(epoch: u16, seq: u64) -> [u8; 8] {
+    [
+        ((epoch >> 8) & 0xff) as u8,
+        (epoch & 0xff) as u8,
+        ((seq >> 40) & 0xff) as u8,
+        ((seq >> 32) & 0xff) as u8,
+        ((seq >> 24) & 0xff) as u8,
+        ((seq >> 16) & 0xff) as u8,
+        ((seq >> 8) & 0xff) as u8,
+        (seq & 0xff) as u8,
+    ]
+}
+
+#[inline(always)]
+fn record_nonce(implicit_iv: &[u8; 4], explicit: &[u8]) -> [u8; 12]
+    requires { 8 ≤ length explicit.now }
+{
+    [
+        implicit_iv[0],
+        implicit_iv[1],
+        implicit_iv[2],
+        implicit_iv[3],
+        explicit[0],
+        explicit[1],
+        explicit[2],
+        explicit[3],
+        explicit[4],
+        explicit[5],
+        explicit[6],
+        explicit[7],
+    ]
+}
+
+#[inline(always)]
+fn record_aad(seq_bytes: &[u8; 8], content_type: u8, len: usize) -> [u8; 13] {
+    [
+        seq_bytes[0],
+        seq_bytes[1],
+        seq_bytes[2],
+        seq_bytes[3],
+        seq_bytes[4],
+        seq_bytes[5],
+        seq_bytes[6],
+        seq_bytes[7],
+        content_type,
+        DTLS_VER_MAJOR,
+        DTLS_VER_MINOR,
+        ((len >> 8) & 0xff) as u8,
+        (len & 0xff) as u8,
+    ]
+}
+
+impl DtlsCipherState {
+    pub fn new(key: [u8; 16], implicit_iv: [u8; 4], epoch: u16, seq: u64) -> DtlsCipherState
+        ensures {
+            (result.key ≡ key)
+            × (result.implicit_iv ≡ implicit_iv)
+            × (result.epoch ≡ epoch)
+            × (result.seq ≡ seq)
+        }
+    {
+        let cipher = Aes128GcmKey::new(&key);
+        DtlsCipherState {
+            key,
+            implicit_iv,
+            epoch,
+            seq,
+            cipher,
+        }
+    }
+
+    pub fn seal_record(
+        &mut self,
+        content_type: u8,
+        plaintext: &[u8],
+    ) -> Result<Vec<u8>, DtlsError> {
+        if plaintext.len() > 16384 {
+            return Err(DtlsError::InvalidRecord);
+        }
+        if self.seq >= 0x0000_ffff_ffff_ffff_u64 {
+            return Err(DtlsError::SequenceOverflow);
+        }
+        let explicit = record_seq_bytes(self.epoch, self.seq);
+        let nonce = record_nonce(&self.implicit_iv, &explicit);
+        let pt_len = plaintext.len();
+        let aad = record_aad(&explicit, content_type, pt_len);
+        let payload_len = 8 + pt_len + 16;
+        let mut rec = Vec::with_capacity(DTLS_RECORD_HDR_LEN + payload_len);
+        rec.push(content_type);
+        rec.push(DTLS_VER_MAJOR);
+        rec.push(DTLS_VER_MINOR);
+        rec.extend_from_copies(&explicit);
+        rec.push(((payload_len >> 8) & 0xff) as u8);
+        rec.push((payload_len & 0xff) as u8);
+        rec.extend_from_copies(&explicit);
+        rec.extend_from_copies(plaintext);
+        let tag = self.cipher.seal_in_place(&nonce, &aad, &mut rec.as_mut_slice()[21..21 + pt_len]);
+        self.seq += 1;
+        rec.extend_from_copies(&tag);
+        Ok(rec)
+    }
+
+    pub fn seal_record_in_place(
+        &mut self,
+        content_type: u8,
+        rec: &mut Vec<u8>,
+    ) -> Result<(), DtlsError> {
+        if rec.len() < 21 || rec.len() - 21 > 16384 {
+            return Err(DtlsError::InvalidRecord);
+        }
+        if self.seq >= 0x0000_ffff_ffff_ffff_u64 {
+            return Err(DtlsError::SequenceOverflow);
+        }
+        let pt_len = rec.len() - 21;
+        let explicit = record_seq_bytes(self.epoch, self.seq);
+        let nonce = record_nonce(&self.implicit_iv, &explicit);
+        let aad = record_aad(&explicit, content_type, pt_len);
+        let payload_len = 8 + pt_len + 16;
+        let slice = rec.as_mut_slice();
+        slice[0] = content_type;
+        slice[1] = DTLS_VER_MAJOR;
+        slice[2] = DTLS_VER_MINOR;
+        slice[3..11].copy_from_slice(&explicit);
+        slice[11] = ((payload_len >> 8) & 0xff) as u8;
+        slice[12] = (payload_len & 0xff) as u8;
+        slice[13..21].copy_from_slice(&explicit);
+        let tag = self.cipher.seal_in_place(&nonce, &aad, &mut slice[21..21 + pt_len]);
+        self.seq += 1;
+        rec.extend_from_copies(&tag);
+        Ok(())
+    }
+
+    pub fn open_record_in_place(
+        &self,
+        content_type: u8,
+        epoch: u16,
+        seq: u64,
+        payload: &mut [u8],
+    ) -> Result<(usize, usize), DtlsError>
+        ensures {
+            (length payload.new ≡ length payload.old)
+            × ((a b : ℕ) → result ≡ Ok (a, b) → (a ≤ b) × (b ≤ length payload.new))
+        }
+    {
+        if epoch != self.epoch || payload.len() < 24 || payload.len() > 18432 {
+            return Err(DtlsError::DecryptFailed);
+        }
+        let ct_len = payload.len() - 24;
+        let nonce = record_nonce(&self.implicit_iv, &payload[0..8]);
+        let mut tag = [0u8; 16];
+        tag.copy_from_slice(&payload[8 + ct_len..payload.len()]);
+        let aad = record_aad(&record_seq_bytes(epoch, seq), content_type, ct_len);
+        if !self.cipher.open_in_place(&nonce, &aad, &mut payload[8..8 + ct_len], &tag) {
+            return Err(DtlsError::DecryptFailed);
+        }
+        Ok((8, 8 + ct_len))
+    }
+
+    pub fn open_record(
+        &self,
+        content_type: u8,
+        epoch: u16,
+        seq: u64,
+        payload: &[u8],
+    ) -> Result<Vec<u8>, DtlsError> {
+        if epoch != self.epoch || payload.len() < 24 || payload.len() > 18432 {
+            return Err(DtlsError::DecryptFailed);
+        }
+        let ct_len = payload.len() - 24;
+        let explicit = &payload[0..8];
+        let ct = &payload[8..8 + ct_len];
+        let mut tag = [0u8; 16];
+        tag.copy_from_slice(&payload[8 + ct_len..payload.len()]);
+        let nonce = record_nonce(&self.implicit_iv, explicit);
+        let aad = record_aad(&record_seq_bytes(epoch, seq), content_type, ct_len);
+        let mut pt = Vec::with_capacity(ct_len);
+        pt.extend_from_copies(ct);
+        if !self.cipher.open_in_place(&nonce, &aad, pt.as_mut_slice(), &tag) {
+            return Err(DtlsError::DecryptFailed);
+        }
+        Ok(pt)
+    }
+}
+
+pub fn dtls_record_roundtrip(
+    state: &DtlsCipherState,
+    content_type: u8,
+    plaintext: &[u8],
+) -> Result<Vec<u8>, DtlsError>
+    requires { (length plaintext.now ≤ 16384) × (state.now.seq < 0x0000_ffff_ffff_ffff) }
+{
+    let mut s = state.clone();
+    let rec = s.seal_record(content_type, plaintext)?;
+    if rec.len() < DTLS_RECORD_HDR_LEN {
+        return Err(DtlsError::InvalidRecord);
+    }
+    let Some(epoch) = read_u16_be(rec.as_slice(), 3) else {
+        return Err(DtlsError::InvalidRecord);
+    };
+    let Some(seq) = read_u48_be(rec.as_slice(), 5) else {
+        return Err(DtlsError::InvalidRecord);
+    };
+    state.open_record(content_type, epoch, seq, &rec.as_slice()[DTLS_RECORD_HDR_LEN..rec.len()])
+}
+
+fn wrap_plain_record(content_type: u8, epoch: u16, seq: u64, payload: &[u8]) -> Vec<u8> {
+    let mut rec = Vec::with_capacity(DTLS_RECORD_HDR_LEN + payload.len());
+    rec.push(content_type);
+    rec.push(DTLS_VER_MAJOR);
+    rec.push(DTLS_VER_MINOR);
+    push_u16_be(&mut rec, epoch);
+    push_u48_be(&mut rec, seq);
+    push_u16_be(&mut rec, (payload.len() & 0xffff) as u16);
+    rec.extend_from_copies(payload);
+    rec
+}
+
+fn normalize_hs_msg(msg_type: u8, msg_seq: u16, body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(DTLS_HS_HDR_LEN + body.len());
+    out.push(msg_type);
+    push_u24_be(&mut out, body.len());
+    push_u16_be(&mut out, msg_seq);
+    push_u24_be(&mut out, 0);
+    push_u24_be(&mut out, body.len());
+    out.extend_from_copies(body);
+    out
+}
+
+fn build_hs_fragments(msg_type: u8, msg_seq: u16, body: &[u8]) -> Vec<Vec<u8>> {
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    if body.is_empty() {
+        out.push(normalize_hs_msg(msg_type, msg_seq, body));
+        return out;
+    }
+    let mut off: usize = 0;
+    'hf_sp: while off < body.len() {
+        let rem = body.len() - off;
+        let take = if rem > MAX_FRAG_BODY { MAX_FRAG_BODY } else { rem };
+        let mut frag = Vec::with_capacity(DTLS_HS_HDR_LEN + take);
+        frag.push(msg_type);
+        push_u24_be(&mut frag, body.len());
+        push_u16_be(&mut frag, msg_seq);
+        push_u24_be(&mut frag, off);
+        push_u24_be(&mut frag, take);
+        frag.extend_from_copies(&body[off..off + take]);
+        out.push(frag);
+        off += take;
+    }
+    out
+}
+
+#[derive(Clone, Drop)]
+struct FragEntry {
+    msg_seq: u16,
+    msg_type: u8,
+    encrypted: bool,
+    total_len: usize,
+    buf: Vec<u8>,
+    seen: Vec<u8>,
+    received: usize,
+}
+
+#[derive(Clone, Drop)]
+pub struct DtlsEngine {
+    role: DtlsRole,
+    state: DtlsState,
+    cert: DtlsCert,
+    expected_peer_fp: [u8; 32],
+    peer_fp_ok: bool,
+    local_random: [u8; 32],
+    peer_random: [u8; 32],
+    has_peer_random: bool,
+    ecdhe_sk: U256,
+    ecdhe_pk: [u8; 65],
+    peer_cert_key: Option<P256VerifyingKey>,
+    peer_ecdhe_pk: Option<[u8; 65]>,
+    use_ems: bool,
+    srtp_profile: Option<u16>,
+    master_secret: [u8; 48],
+    has_master: bool,
+    send_epoch: u16,
+    send_plain_seq: u64,
+    write_cipher: Option<DtlsCipherState>,
+    read_cipher: Option<DtlsCipherState>,
+    peer_ccs_received: bool,
+    send_msg_seq: u16,
+    next_recv_msg_seq: u16,
+    transcript: Vec<u8>,
+    reass: Vec<FragEntry>,
+    outbound: VecDeque<Vec<u8>>,
+    inbound_app: VecDeque<Vec<u8>>,
+    last_flight: Vec<Vec<u8>>,
+    server_fin_hs: Vec<u8>,
+    retransmit_at_ms: Option<u64>,
+    retransmit_backoff_ms: u64,
+    got_server_hello: bool,
+    got_peer_cert: bool,
+    got_ske: bool,
+    got_cke: bool,
+    got_cert_verify: bool,
+    got_shd: bool,
+    ghost fp_gate: { (state ≡ DtlsState.Established) → (peer_fp_ok ≡ true) },
+    ghost app_gate: { (length inbound_app ≢ 0) → (state ≡ DtlsState.Established) },
+    ghost app_cap: { length inbound_app ≤ 256 },
+}
+
+fn ct_eq_12(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != 12 || b.len() != 12 {
+        return false;
+    }
+    let mut diff: u8 = 0;
+    let mut i: usize = 0;
+    'ceq12: while i < 12 {
+        diff = diff | (a[i] ^ b[i]);
+        i += 1;
+    }
+    diff == 0
+}
+
+fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff: u8 = 0;
+    let mut i: usize = 0;
+    'ceq32d: while i < 32 {
+        diff = diff | (a[i] ^ b[i]);
+        i += 1;
+    }
+    diff == 0
+}
+
+impl DtlsEngine {
+    pub fn new(
+        role: DtlsRole,
+        cert: DtlsCert,
+        expected_peer_fp: [u8; 32],
+        entropy: &[u8; 64],
+    ) -> Option<DtlsEngine> {
+        let mut local_random = [0u8; 32];
+        local_random.copy_from_slice(&entropy[0..32]);
+        let mut sk_raw = [0u8; 32];
+        sk_raw.copy_from_slice(&entropy[32..64]);
+        sk_raw[0] = sk_raw[0] & 0x7f;
+        let mut ecdhe_sk = U256::from_be_bytes(&sk_raw);
+        let n = p256_n();
+        if ecdhe_sk.is_zero() || !ecdhe_sk.lt(n) {
+            ecdhe_sk = U256::one();
+        }
+        let Affine256::Point { x, y } = p256_base_mul(ecdhe_sk) else {
+            return None;
+        };
+        let xb = x.to_be_bytes();
+        let yb = y.to_be_bytes();
+        let mut ecdhe_pk = [0u8; 65];
+        ecdhe_pk[0] = 0x04;
+        let mut i: usize = 0;
+        'ec_pk: while i < 32 {
+            ecdhe_pk[1 + i] = xb[i];
+            ecdhe_pk[33 + i] = yb[i];
+            i += 1;
+        }
+        Some(DtlsEngine {
+            role,
+            state: DtlsState::Init,
+            cert,
+            expected_peer_fp,
+            peer_fp_ok: false,
+            local_random,
+            peer_random: [0u8; 32],
+            has_peer_random: false,
+            ecdhe_sk,
+            ecdhe_pk,
+            peer_cert_key: None,
+            peer_ecdhe_pk: None,
+            use_ems: false,
+            srtp_profile: None,
+            master_secret: [0u8; 48],
+            has_master: false,
+            send_epoch: 0,
+            send_plain_seq: 0,
+            write_cipher: None,
+            read_cipher: None,
+            peer_ccs_received: false,
+            send_msg_seq: 0,
+            next_recv_msg_seq: 0,
+            transcript: Vec::with_capacity(2048),
+            reass: Vec::new(),
+            outbound: VecDeque::new(),
+            inbound_app: VecDeque::new(),
+            last_flight: Vec::new(),
+            server_fin_hs: Vec::new(),
+            retransmit_at_ms: None,
+            retransmit_backoff_ms: 250,
+            got_server_hello: false,
+            got_peer_cert: false,
+            got_ske: false,
+            got_cke: false,
+            got_cert_verify: false,
+            got_shd: false,
+        })
+    }
+
+    pub fn set_role(&mut self, role: DtlsRole) {
+        if self.state == DtlsState::Init {
+            self.role = role;
+        }
+    }
+
+    pub fn state(&self) -> DtlsState {
+        self.state
+    }
+
+    pub fn is_established(&self) -> bool {
+        self.state == DtlsState::Established
+    }
+
+    pub fn poll_transmit(&mut self) -> Option<Vec<u8>> {
+        self.outbound.pop_front()
+    }
+
+    pub fn poll_app_data(&mut self) -> Option<Vec<u8>>
+        ensures {
+            (d : _) → result ≡ Some d → (self.old.state ≡ DtlsState.Established) × (self.old.peer_fp_ok ≡ true)
+        }
+    {
+        self.inbound_app.pop_front()
+    }
+
+    pub fn poll_timeout_ms(&self) -> Option<u64> {
+        if self.state == DtlsState::Handshaking {
+            self.retransmit_at_ms
+        } else {
+            None
+        }
+    }
+
+    pub fn start(&mut self, now_ms: u64) {
+        if self.state != DtlsState::Init {
+            return;
+        }
+        self.state = DtlsState::Handshaking;
+        if self.role == DtlsRole::Client {
+            self.send_client_hello(&[], now_ms);
+        }
+    }
+
+    pub fn handle_timeout(&mut self, now_ms: u64) {
+        if self.state != DtlsState::Handshaking {
+            return;
+        }
+        let Some(due) = self.retransmit_at_ms else {
+            return;
+        };
+        if now_ms < due {
+            return;
+        }
+        let mut i: usize = 0;
+        'retx: while i < self.last_flight.len() {
+            let mut copy = Vec::with_capacity(self.last_flight[i].len());
+            copy.extend_from_copies(self.last_flight[i].as_slice());
+            self.outbound.push_back(copy);
+            i += 1;
+        }
+        let next_bo = if self.retransmit_backoff_ms < 2000 {
+            self.retransmit_backoff_ms * 2
+        } else {
+            2000
+        };
+        self.retransmit_backoff_ms = next_bo;
+        self.retransmit_at_ms = Some(now_ms.saturating_add(next_bo));
+    }
+
+    pub fn send_app_data(&mut self, plaintext: &[u8]) -> Result<(), DtlsError> {
+        if self.state != DtlsState::Established {
+            return Err(DtlsError::InvalidRecord);
+        }
+        let Some(ref mut wc) = self.write_cipher else {
+            return Err(DtlsError::InvalidRecord);
+        };
+        let rec = wc.seal_record(DTLS_CONTENT_APP_DATA, plaintext)?;
+        self.outbound.push_back(rec);
+        Ok(())
+    }
+
+    pub fn seal_app_record_in_place(&mut self, rec: &mut Vec<u8>) -> Result<(), DtlsError> {
+        if self.state != DtlsState::Established {
+            return Err(DtlsError::InvalidRecord);
+        }
+        let Some(ref mut wc) = self.write_cipher else {
+            return Err(DtlsError::InvalidRecord);
+        };
+        wc.seal_record_in_place(DTLS_CONTENT_APP_DATA, rec)
+    }
+
+    pub fn try_open_app_in_place(&self, data: &mut [u8]) -> InPlaceOpen
+        ensures {
+            (length data.new ≡ length data.old)
+            × ((a b : ℕ) → result ≡ InPlaceOpenV.Plaintext a b →
+                (self.now.state ≡ DtlsState.Established)
+                × (self.now.peer_fp_ok ≡ true)
+                × (a ≤ b)
+                × (b ≤ length data.new))
+        }
+    {
+        if self.state != DtlsState::Established || data.len() < DTLS_RECORD_HDR_LEN + 24 {
+            return InPlaceOpen::NotFastPath;
+        }
+        if data[0] != DTLS_CONTENT_APP_DATA {
+            return InPlaceOpen::NotFastPath;
+        }
+        let Some(epoch) = read_u16_be(data, 3) else {
+            return InPlaceOpen::NotFastPath;
+        };
+        if epoch != 1 {
+            return InPlaceOpen::NotFastPath;
+        }
+        let Some(seq) = read_u48_be(data, 5) else {
+            return InPlaceOpen::NotFastPath;
+        };
+        let Some(rlen_u16) = read_u16_be(data, 11) else {
+            return InPlaceOpen::NotFastPath;
+        };
+        let rlen = rlen_u16 as usize;
+        if DTLS_RECORD_HDR_LEN + rlen != data.len() {
+            return InPlaceOpen::NotFastPath;
+        }
+        let Some(ref rc) = self.read_cipher else {
+            return InPlaceOpen::BadTag;
+        };
+        match rc.open_record_in_place(
+            DTLS_CONTENT_APP_DATA,
+            epoch,
+            seq,
+            &mut data[DTLS_RECORD_HDR_LEN..DTLS_RECORD_HDR_LEN + rlen],
+        ) {
+            Ok((a, b)) => InPlaceOpen::Plaintext(DTLS_RECORD_HDR_LEN + a, DTLS_RECORD_HDR_LEN + b),
+            Err(_) => InPlaceOpen::BadTag,
+        }
+    }
+
+    pub fn close(&mut self) {
+        if self.state == DtlsState::Closed {
+            return;
+        }
+        if let Some(ref mut wc) = self.write_cipher {
+            if let Ok(rec) = wc.seal_record(DTLS_CONTENT_ALERT, &[1, 0]) {
+                self.outbound.push_back(rec);
+            }
+        }
+        self.inbound_app.clear();
+        self.server_fin_hs.clear();
+        self.state = DtlsState::Closed;
+        self.retransmit_at_ms = None;
+    }
+
+    pub fn mark_peer_app_received(&mut self)
+        ensures {
+            (self.new.peer_fp_ok ≡ self.old.peer_fp_ok)
+            × (self.new.state ≡ self.old.state)
+            × (self.new.inbound_app ≡ self.old.inbound_app)
+        }
+    {
+        if !self.server_fin_hs.is_empty() {
+            self.server_fin_hs.clear();
+            self.last_flight.clear();
+        }
+    }
+
+    fn retransmit_server_finish_flight(&mut self)
+        ensures {
+            (self.new.peer_fp_ok ≡ self.old.peer_fp_ok)
+            × (self.new.state ≡ self.old.state)
+            × (self.new.inbound_app ≡ self.old.inbound_app)
+        }
+    {
+        if self.role != DtlsRole::Server
+            || self.state != DtlsState::Established
+            || self.server_fin_hs.is_empty()
+        {
+            return;
+        }
+        self.emit_plain_record(DTLS_CONTENT_CCS, &[1], false);
+        let Some(ref mut wc) = self.write_cipher else {
+            return;
+        };
+        if let Ok(rec) = wc.seal_record(DTLS_CONTENT_HANDSHAKE, self.server_fin_hs.as_slice()) {
+            self.outbound.push_back(rec);
+        }
+    }
+
+    fn emit_plain_record(&mut self, content_type: u8, payload: &[u8], record_in_flight: bool)
+        ensures {
+            (self.new.peer_fp_ok ≡ self.old.peer_fp_ok)
+            × (self.new.state ≡ self.old.state)
+            × (self.new.inbound_app ≡ self.old.inbound_app)
+        }
+    {
+        let rec = wrap_plain_record(content_type, 0, self.send_plain_seq, payload);
+        self.send_plain_seq = self.send_plain_seq.wrapping_add(1);
+        if record_in_flight {
+            let mut copy = Vec::with_capacity(rec.len());
+            copy.extend_from_copies(rec.as_slice());
+            self.last_flight.push(copy);
+        }
+        self.outbound.push_back(rec);
+    }
+
+    fn emit_hs_plain(&mut self, msg_type: u8, body: &[u8], record_transcript: bool) {
+        let mseq = self.send_msg_seq;
+        self.send_msg_seq = self.send_msg_seq.wrapping_add(1);
+        if record_transcript {
+            let norm = normalize_hs_msg(msg_type, mseq, body);
+            self.transcript.extend_from_copies(norm.as_slice());
+        }
+        let frags = build_hs_fragments(msg_type, mseq, body);
+        let mut i: usize = 0;
+        'em_f: while i < frags.len() {
+            self.emit_plain_record(DTLS_CONTENT_HANDSHAKE, frags[i].as_slice(), true);
+            i += 1;
+        }
+    }
+
+    fn send_client_hello(&mut self, cookie: &[u8], now_ms: u64) {
+        self.last_flight.clear();
+        let mut exts = Vec::with_capacity(64);
+        push_u16_be(&mut exts, 0x000a);
+        push_u16_be(&mut exts, 4);
+        push_u16_be(&mut exts, 2);
+        push_u16_be(&mut exts, 0x0017);
+
+        push_u16_be(&mut exts, 0x000b);
+        push_u16_be(&mut exts, 2);
+        exts.push(1);
+        exts.push(0);
+
+        push_u16_be(&mut exts, 0x000d);
+        push_u16_be(&mut exts, 4);
+        push_u16_be(&mut exts, 2);
+        push_u16_be(&mut exts, 0x0403);
+
+        push_u16_be(&mut exts, 0x0017);
+        push_u16_be(&mut exts, 0);
+
+        push_u16_be(&mut exts, 0x000e);
+        push_u16_be(&mut exts, 7);
+        push_u16_be(&mut exts, 4);
+        push_u16_be(&mut exts, 0x0007);
+        push_u16_be(&mut exts, 0x0001);
+        exts.push(0);
+
+        push_u16_be(&mut exts, 0xff01);
+        push_u16_be(&mut exts, 1);
+        exts.push(0);
+
+        let mut body = Vec::with_capacity(
+            64usize
+                .saturating_add(cookie.len())
+                .saturating_add(exts.len()),
+        );
+        body.push(DTLS_VER_MAJOR);
+        body.push(DTLS_VER_MINOR);
+        body.extend_from_copies(&self.local_random);
+        body.push(0);
+        body.push((cookie.len() & 0xff) as u8);
+        body.extend_from_copies(cookie);
+        push_u16_be(&mut body, 2);
+        push_u16_be(&mut body, CIPHER_ECDHE_ECDSA_AES_128_GCM_SHA256);
+        body.push(1);
+        body.push(0);
+        push_u16_be(&mut body, (exts.len() & 0xffff) as u16);
+        body.extend_from_copies(exts.as_slice());
+
+        self.transcript.clear();
+        self.emit_hs_plain(HS_CLIENT_HELLO, body.as_slice(), true);
+        self.retransmit_backoff_ms = 250;
+        self.retransmit_at_ms = Some(now_ms.saturating_add(250));
+    }
+
+    fn derive_keys_from_pms(&mut self, pms: &[u8; 32]) {
+        let ms_vec = if self.use_ems {
+            let th = sha256(self.transcript.as_slice());
+            prf_sha256(pms, b"extended master secret", &th, 48)
+        } else {
+            let mut seed = [0u8; 64];
+            if self.role == DtlsRole::Client {
+                seed[0..32].copy_from_slice(&self.local_random);
+                seed[32..64].copy_from_slice(&self.peer_random);
+            } else {
+                seed[0..32].copy_from_slice(&self.peer_random);
+                seed[32..64].copy_from_slice(&self.local_random);
+            }
+            prf_sha256(pms, b"master secret", &seed, 48)
+        };
+        self.master_secret.copy_from_slice(ms_vec.as_slice());
+        self.has_master = true;
+
+        let mut kb_seed = [0u8; 64];
+        if self.role == DtlsRole::Client {
+            kb_seed[0..32].copy_from_slice(&self.peer_random);
+            kb_seed[32..64].copy_from_slice(&self.local_random);
+        } else {
+            kb_seed[0..32].copy_from_slice(&self.local_random);
+            kb_seed[32..64].copy_from_slice(&self.peer_random);
+        }
+        let kb = prf_sha256(&self.master_secret, b"key expansion", &kb_seed, 40);
+        let mut c_key = [0u8; 16];
+        let mut s_key = [0u8; 16];
+        let mut c_iv = [0u8; 4];
+        let mut s_iv = [0u8; 4];
+        c_key.copy_from_slice(&kb.as_slice()[0..16]);
+        s_key.copy_from_slice(&kb.as_slice()[16..32]);
+        c_iv.copy_from_slice(&kb.as_slice()[32..36]);
+        s_iv.copy_from_slice(&kb.as_slice()[36..40]);
+
+        if self.role == DtlsRole::Client {
+            self.write_cipher = Some(DtlsCipherState::new(c_key, c_iv, 1, 0));
+            self.read_cipher = Some(DtlsCipherState::new(s_key, s_iv, 1, 0));
+        } else {
+            self.write_cipher = Some(DtlsCipherState::new(s_key, s_iv, 1, 0));
+            self.read_cipher = Some(DtlsCipherState::new(c_key, c_iv, 1, 0));
+        }
+    }
+
+    fn compute_ecdhe_pms(&self, peer_pk: &[u8; 65]) -> Option<[u8; 32]> {
+        if peer_pk[0] != 0x04 {
+            return None;
+        }
+        let mut xb = [0u8; 32];
+        let mut yb = [0u8; 32];
+        xb.copy_from_slice(&peer_pk[1..33]);
+        yb.copy_from_slice(&peer_pk[33..65]);
+        let px = U256::from_be_bytes(&xb);
+        let py = U256::from_be_bytes(&yb);
+        let p = p256_p();
+        if !px.lt(p) || !py.lt(p) || !is_on_p256(px, py) {
+            return None;
+        }
+        let Affine256::Point { x, y: _ } = p256_scalar_mul(self.ecdhe_sk, px, py) else {
+            return None;
+        };
+        Some(x.to_be_bytes())
+    }
+
+    fn build_certificate_body(&self) -> Vec<u8> {
+        let clen = self.cert.cert_der.len();
+        let mut body = Vec::with_capacity(6 + clen);
+        push_u24_be(&mut body, 3 + clen);
+        push_u24_be(&mut body, clen);
+        body.extend_from_copies(self.cert.cert_der.as_slice());
+        body
+    }
+
+    fn verify_and_store_peer_cert(&mut self, body: &[u8]) -> Result<(), DtlsError> {
+        let Some(total_len) = read_u24_be(body, 0) else {
+            return Err(DtlsError::InvalidHandshake);
+        };
+        if 3 + total_len != body.len() || total_len < 3 {
+            return Err(DtlsError::InvalidHandshake);
+        }
+        let Some(cert_len) = read_u24_be(body, 3) else {
+            return Err(DtlsError::InvalidHandshake);
+        };
+        if cert_len == 0 || 6 + cert_len > body.len() {
+            return Err(DtlsError::InvalidHandshake);
+        }
+        let der = &body[6..6 + cert_len];
+        let actual_fp = sha256(der);
+        if !ct_eq_32(&actual_fp, &self.expected_peer_fp) {
+            return Err(DtlsError::FingerprintMismatch);
+        }
+        let Ok(parsed) = parse_x509_der(der) else {
+            return Err(DtlsError::BadPeerKey);
+        };
+        match parsed.public_key {
+            CertPublicKey::EcP256(vk) => {
+                self.peer_cert_key = Some(vk);
+                self.got_peer_cert = true;
+                self.peer_fp_ok = true;
+                Ok(())
+            }
+            _ => Err(DtlsError::BadPeerKey),
+        }
+    }
+
+    fn send_server_flight(&mut self, now_ms: u64) -> Result<(), DtlsError> {
+        self.last_flight.clear();
+
+        let mut sh_exts = Vec::with_capacity(28);
+        if self.use_ems {
+            push_u16_be(&mut sh_exts, 0x0017);
+            push_u16_be(&mut sh_exts, 0);
+        }
+        if let Some(prof) = self.srtp_profile {
+            push_u16_be(&mut sh_exts, 0x000e);
+            push_u16_be(&mut sh_exts, 5);
+            push_u16_be(&mut sh_exts, 2);
+            push_u16_be(&mut sh_exts, prof);
+            sh_exts.push(0);
+        }
+        push_u16_be(&mut sh_exts, 0xff01);
+        push_u16_be(&mut sh_exts, 1);
+        sh_exts.push(0);
+        push_u16_be(&mut sh_exts, 0x000b);
+        push_u16_be(&mut sh_exts, 2);
+        sh_exts.push(1);
+        sh_exts.push(0);
+
+        let mut sh = Vec::with_capacity(42 + sh_exts.len());
+        sh.push(DTLS_VER_MAJOR);
+        sh.push(DTLS_VER_MINOR);
+        sh.extend_from_copies(&self.local_random);
+        sh.push(0);
+        push_u16_be(&mut sh, CIPHER_ECDHE_ECDSA_AES_128_GCM_SHA256);
+        sh.push(0);
+        push_u16_be(&mut sh, (sh_exts.len() & 0xffff) as u16);
+        sh.extend_from_copies(sh_exts.as_slice());
+        self.emit_hs_plain(HS_SERVER_HELLO, sh.as_slice(), true);
+
+        let cert_body = self.build_certificate_body();
+        self.emit_hs_plain(HS_CERTIFICATE, cert_body.as_slice(), true);
+
+        let mut params = Vec::with_capacity(69);
+        params.push(0x03);
+        push_u16_be(&mut params, 0x0017);
+        params.push(65);
+        params.extend_from_copies(&self.ecdhe_pk);
+
+        let mut sign_in = Vec::with_capacity(133);
+        sign_in.extend_from_copies(&self.peer_random);
+        sign_in.extend_from_copies(&self.local_random);
+        sign_in.extend_from_copies(params.as_slice());
+        let Some(raw_sig) = sign_es256(&self.cert.signing_key, sign_in.as_slice()) else {
+            return Err(DtlsError::BadSignature);
+        };
+        let der_sig = ecdsa_p256_raw64_to_der(&raw_sig);
+        let mut ske = Vec::with_capacity(params.len() + 4 + der_sig.len());
+        ske.extend_from_copies(params.as_slice());
+        push_u16_be(&mut ske, 0x0403);
+        push_u16_be(&mut ske, (der_sig.len() & 0xffff) as u16);
+        ske.extend_from_copies(der_sig.as_slice());
+        self.emit_hs_plain(HS_SERVER_KEY_EXCHANGE, ske.as_slice(), true);
+
+        let cert_req: [u8; 8] = [0x01, 0x40, 0x00, 0x02, 0x04, 0x03, 0x00, 0x00];
+        self.emit_hs_plain(HS_CERTIFICATE_REQUEST, &cert_req, true);
+        self.emit_hs_plain(HS_SERVER_HELLO_DONE, &[], true);
+
+        self.retransmit_backoff_ms = 250;
+        self.retransmit_at_ms = Some(now_ms.saturating_add(250));
+        Ok(())
+    }
+
+    fn send_client_finish_flight(&mut self, now_ms: u64) -> Result<(), DtlsError> {
+        let Some(peer_pk) = self.peer_ecdhe_pk else {
+            return Err(DtlsError::InvalidHandshake);
+        };
+        let Some(pms) = self.compute_ecdhe_pms(&peer_pk) else {
+            return Err(DtlsError::BadPeerKey);
+        };
+
+        self.last_flight.clear();
+
+        let cert_body = self.build_certificate_body();
+        self.emit_hs_plain(HS_CERTIFICATE, cert_body.as_slice(), true);
+
+        let mut cke = Vec::with_capacity(66);
+        cke.push(65);
+        cke.extend_from_copies(&self.ecdhe_pk);
+        self.emit_hs_plain(HS_CLIENT_KEY_EXCHANGE, cke.as_slice(), true);
+
+        self.derive_keys_from_pms(&pms);
+
+        let Some(raw_sig) = sign_es256(&self.cert.signing_key, self.transcript.as_slice()) else {
+            return Err(DtlsError::BadSignature);
+        };
+        let der_sig = ecdsa_p256_raw64_to_der(&raw_sig);
+        let mut cv = Vec::with_capacity(4 + der_sig.len());
+        push_u16_be(&mut cv, 0x0403);
+        push_u16_be(&mut cv, (der_sig.len() & 0xffff) as u16);
+        cv.extend_from_copies(der_sig.as_slice());
+        self.emit_hs_plain(HS_CERTIFICATE_VERIFY, cv.as_slice(), true);
+
+        self.emit_plain_record(DTLS_CONTENT_CCS, &[1], true);
+        self.send_epoch = 1;
+
+        let th = sha256(self.transcript.as_slice());
+        let vd = prf_sha256(&self.master_secret, b"client finished", &th, 12);
+        let mseq = self.send_msg_seq;
+        self.send_msg_seq = self.send_msg_seq.wrapping_add(1);
+        let fin_hs = normalize_hs_msg(HS_FINISHED, mseq, vd.as_slice());
+        self.transcript.extend_from_copies(fin_hs.as_slice());
+
+        let Some(ref mut wc) = self.write_cipher else {
+            return Err(DtlsError::InvalidHandshake);
+        };
+        let rec = wc.seal_record(DTLS_CONTENT_HANDSHAKE, fin_hs.as_slice())?;
+        let mut copy = Vec::with_capacity(rec.len());
+        copy.extend_from_copies(rec.as_slice());
+        self.last_flight.push(copy);
+        self.outbound.push_back(rec);
+
+        self.retransmit_backoff_ms = 250;
+        self.retransmit_at_ms = Some(now_ms.saturating_add(250));
+        Ok(())
+    }
+
+    fn send_server_finish_flight(&mut self) -> Result<(), DtlsError> {
+        if !self.peer_fp_ok {
+            return Err(DtlsError::FingerprintMismatch);
+        }
+        self.last_flight.clear();
+        self.emit_plain_record(DTLS_CONTENT_CCS, &[1], true);
+        self.send_epoch = 1;
+
+        let th = sha256(self.transcript.as_slice());
+        let vd = prf_sha256(&self.master_secret, b"server finished", &th, 12);
+        let mseq = self.send_msg_seq;
+        self.send_msg_seq = self.send_msg_seq.wrapping_add(1);
+        let fin_hs = normalize_hs_msg(HS_FINISHED, mseq, vd.as_slice());
+        self.transcript.extend_from_copies(fin_hs.as_slice());
+        self.server_fin_hs.clear();
+        self.server_fin_hs.extend_from_copies(fin_hs.as_slice());
+
+        let Some(ref mut wc) = self.write_cipher else {
+            return Err(DtlsError::InvalidHandshake);
+        };
+        let rec = wc.seal_record(DTLS_CONTENT_HANDSHAKE, fin_hs.as_slice())?;
+        let mut copy = Vec::with_capacity(rec.len());
+        copy.extend_from_copies(rec.as_slice());
+        self.last_flight.push(copy);
+        self.outbound.push_back(rec);
+        self.state = DtlsState::Established;
+        self.retransmit_at_ms = None;
+        Ok(())
+    }
+
+    fn handle_hs_message(
+        &mut self,
+        msg_type: u8,
+        msg_seq: u16,
+        body: &[u8],
+        encrypted: bool,
+        now_ms: u64,
+    ) -> Result<(), DtlsError> {
+        if self.role == DtlsRole::Client {
+            if msg_type == HS_HELLO_VERIFY_REQUEST && !encrypted {
+                if body.len() < 3 {
+                    return Err(DtlsError::InvalidHandshake);
+                }
+                let clen = body[2] as usize;
+                if 3 + clen != body.len() {
+                    return Err(DtlsError::InvalidHandshake);
+                }
+                let mut cookie = Vec::with_capacity(clen);
+                cookie.extend_from_copies(&body[3..3 + clen]);
+                self.send_client_hello(cookie.as_slice(), now_ms);
+                return Ok(());
+            }
+            if msg_type == HS_SERVER_HELLO && !encrypted {
+                if body.len() < 38 {
+                    return Err(DtlsError::InvalidHandshake);
+                }
+                if body[0] != DTLS_VER_MAJOR || body[1] != DTLS_VER_MINOR {
+                    return Err(DtlsError::InvalidHandshake);
+                }
+                self.peer_random.copy_from_slice(&body[2..34]);
+                self.has_peer_random = true;
+                let sid_len = body[34] as usize;
+                if sid_len > 32 || body.len() < 35 + sid_len + 3 {
+                    return Err(DtlsError::InvalidHandshake);
+                }
+                let off = 35 + sid_len;
+                let Some(cipher) = read_u16_be(body, off) else {
+                    return Err(DtlsError::InvalidHandshake);
+                };
+                if cipher != CIPHER_ECDHE_ECDSA_AES_128_GCM_SHA256 {
+                    return Err(DtlsError::UnsupportedCipher);
+                }
+                let mut ems = false;
+                if body.len() >= off + 5 {
+                    if let Some(ext_len_u16) = read_u16_be(body, off + 3) {
+                        let ext_len = ext_len_u16 as usize;
+                        if off + 5 + ext_len == body.len() {
+                            let mut epos = off + 5;
+                            'sh_ex: while epos < body.len() {
+                                let Some(et) = read_u16_be(body, epos) else {
+                                    break;
+                                };
+                                let Some(el_u16) = read_u16_be(body, epos + 2) else {
+                                    break;
+                                };
+                                let el = el_u16 as usize;
+                                epos += 4;
+                                if el > body.len() - epos {
+                                    break;
+                                }
+                                if et == 0x0017 {
+                                    ems = true;
+                                }
+                                epos += el;
+                            }
+                        }
+                    }
+                }
+                self.use_ems = ems;
+                let norm = normalize_hs_msg(msg_type, msg_seq, body);
+                self.transcript.extend_from_copies(norm.as_slice());
+                self.got_server_hello = true;
+                return Ok(());
+            }
+            if msg_type == HS_CERTIFICATE && !encrypted {
+                self.verify_and_store_peer_cert(body)?;
+                let norm = normalize_hs_msg(msg_type, msg_seq, body);
+                self.transcript.extend_from_copies(norm.as_slice());
+                return Ok(());
+            }
+            if msg_type == HS_SERVER_KEY_EXCHANGE && !encrypted {
+                if body.len() < 73 || body[0] != 0x03 {
+                    return Err(DtlsError::InvalidHandshake);
+                }
+                let Some(curve) = read_u16_be(body, 1) else {
+                    return Err(DtlsError::InvalidHandshake);
+                };
+                if curve != 0x0017 || body[3] != 65 || body[4] != 0x04 {
+                    return Err(DtlsError::BadPeerKey);
+                }
+                let mut pk = [0u8; 65];
+                pk.copy_from_slice(&body[4..69]);
+                let Some(sig_alg) = read_u16_be(body, 69) else {
+                    return Err(DtlsError::InvalidHandshake);
+                };
+                let Some(sig_len_u16) = read_u16_be(body, 71) else {
+                    return Err(DtlsError::InvalidHandshake);
+                };
+                let sig_len = sig_len_u16 as usize;
+                if sig_alg != 0x0403 || 73 + sig_len != body.len() {
+                    return Err(DtlsError::BadSignature);
+                }
+                let Some(peer_vk) = self.peer_cert_key else {
+                    return Err(DtlsError::InvalidHandshake);
+                };
+                let mut sign_in = Vec::with_capacity(133);
+                sign_in.extend_from_copies(&self.local_random);
+                sign_in.extend_from_copies(&self.peer_random);
+                sign_in.extend_from_copies(&body[0..69]);
+                if !verify_es256_der(&peer_vk, sign_in.as_slice(), &body[73..body.len()]) {
+                    return Err(DtlsError::BadSignature);
+                }
+                self.peer_ecdhe_pk = Some(pk);
+                self.got_ske = true;
+                let norm = normalize_hs_msg(msg_type, msg_seq, body);
+                self.transcript.extend_from_copies(norm.as_slice());
+                return Ok(());
+            }
+            if msg_type == HS_CERTIFICATE_REQUEST && !encrypted {
+                let norm = normalize_hs_msg(msg_type, msg_seq, body);
+                self.transcript.extend_from_copies(norm.as_slice());
+                return Ok(());
+            }
+            if msg_type == HS_SERVER_HELLO_DONE && !encrypted {
+                if !self.got_server_hello || !self.got_peer_cert || !self.got_ske {
+                    return Err(DtlsError::InvalidHandshake);
+                }
+                let norm = normalize_hs_msg(msg_type, msg_seq, body);
+                self.transcript.extend_from_copies(norm.as_slice());
+                self.got_shd = true;
+                self.send_client_finish_flight(now_ms)?;
+                return Ok(());
+            }
+            if msg_type == HS_FINISHED && encrypted {
+                if !self.has_master || !self.peer_ccs_received || body.len() != 12 {
+                    return Err(DtlsError::BadFinished);
+                }
+                let th = sha256(self.transcript.as_slice());
+                let expected = prf_sha256(&self.master_secret, b"server finished", &th, 12);
+                if !ct_eq_12(expected.as_slice(), body) {
+                    return Err(DtlsError::BadFinished);
+                }
+                if !self.peer_fp_ok {
+                    return Err(DtlsError::FingerprintMismatch);
+                }
+                self.state = DtlsState::Established;
+                self.retransmit_at_ms = None;
+                self.last_flight.clear();
+                return Ok(());
+            }
+            Err(DtlsError::InvalidHandshake)
+        } else {
+            if msg_type == HS_CLIENT_HELLO && !encrypted {
+                if self.state == DtlsState::Established {
+                    return Err(DtlsError::InvalidHandshake);
+                }
+                if body.len() < 40 {
+                    return Err(DtlsError::InvalidHandshake);
+                }
+                self.peer_random.copy_from_slice(&body[2..34]);
+                self.has_peer_random = true;
+                let sid_len = body[34] as usize;
+                if sid_len > 32 || body.len() < 35 + sid_len + 1 {
+                    return Err(DtlsError::InvalidHandshake);
+                }
+                let clen_off = 35 + sid_len;
+                let cookie_len = body[clen_off] as usize;
+                if cookie_len > 32 || body.len() < clen_off + 1 + cookie_len + 2 {
+                    return Err(DtlsError::InvalidHandshake);
+                }
+                let cs_off = clen_off + 1 + cookie_len;
+                let Some(cs_len_u16) = read_u16_be(body, cs_off) else {
+                    return Err(DtlsError::InvalidHandshake);
+                };
+                let cs_len = cs_len_u16 as usize;
+                if (cs_len & 1) != 0 || body.len() < cs_off + 2 + cs_len + 1 {
+                    return Err(DtlsError::InvalidHandshake);
+                }
+                let mut found_cipher = false;
+                let mut ci: usize = 0;
+                'cs_sc: while ci + 2 <= cs_len {
+                    if let Some(cs) = read_u16_be(body, cs_off + 2 + ci) {
+                        if cs == CIPHER_ECDHE_ECDSA_AES_128_GCM_SHA256 {
+                            found_cipher = true;
+                        }
+                    }
+                    ci += 2;
+                }
+                if !found_cipher {
+                    return Err(DtlsError::UnsupportedCipher);
+                }
+                let comp_off = cs_off + 2 + cs_len;
+                let comp_len = body[comp_off] as usize;
+                if body.len() < comp_off + 1 + comp_len {
+                    return Err(DtlsError::InvalidHandshake);
+                }
+                let ext_off = comp_off + 1 + comp_len;
+                let mut ems = false;
+                let mut chosen_srtp: Option<u16> = None;
+                if body.len() >= ext_off + 2 {
+                    if let Some(ext_len_u16) = read_u16_be(body, ext_off) {
+                        let ext_len = ext_len_u16 as usize;
+                        if ext_off + 2 + ext_len == body.len() {
+                            let mut epos = ext_off + 2;
+                            'ch_ex: while epos < body.len() {
+                                let Some(et) = read_u16_be(body, epos) else {
+                                    break;
+                                };
+                                let Some(el_u16) = read_u16_be(body, epos + 2) else {
+                                    break;
+                                };
+                                let el = el_u16 as usize;
+                                epos += 4;
+                                if el > body.len() - epos {
+                                    break;
+                                }
+                                if et == 0x0017 {
+                                    ems = true;
+                                } else if et == 0x000e && el >= 4 {
+                                    if let Some(plen_u16) = read_u16_be(body, epos) {
+                                        let plen = plen_u16 as usize;
+                                        if (plen & 1) == 0 && 2 + plen <= el {
+                                            let mut pi: usize = 0;
+                                            'sr_p: while pi + 2 <= plen {
+                                                if let Some(pr) = read_u16_be(body, epos + 2 + pi) {
+                                                    if pr == 0x0007 {
+                                                        chosen_srtp = Some(0x0007);
+                                                    } else if pr == 0x0001 && chosen_srtp.is_none() {
+                                                        chosen_srtp = Some(0x0001);
+                                                    }
+                                                }
+                                                pi += 2;
+                                            }
+                                        }
+                                    }
+                                }
+                                epos += el;
+                            }
+                        }
+                    }
+                }
+                self.use_ems = ems;
+                self.srtp_profile = chosen_srtp;
+                self.transcript.clear();
+                let norm = normalize_hs_msg(msg_type, msg_seq, body);
+                self.transcript.extend_from_copies(norm.as_slice());
+                self.state = DtlsState::Handshaking;
+                self.send_server_flight(now_ms)?;
+                return Ok(());
+            }
+            if msg_type == HS_CERTIFICATE && !encrypted {
+                self.verify_and_store_peer_cert(body)?;
+                let norm = normalize_hs_msg(msg_type, msg_seq, body);
+                self.transcript.extend_from_copies(norm.as_slice());
+                return Ok(());
+            }
+            if msg_type == HS_CLIENT_KEY_EXCHANGE && !encrypted {
+                if body.len() != 66 || body[0] != 65 || body[1] != 0x04 {
+                    return Err(DtlsError::BadPeerKey);
+                }
+                let mut pk = [0u8; 65];
+                pk.copy_from_slice(&body[1..66]);
+                let Some(pms) = self.compute_ecdhe_pms(&pk) else {
+                    return Err(DtlsError::BadPeerKey);
+                };
+                self.peer_ecdhe_pk = Some(pk);
+                let norm = normalize_hs_msg(msg_type, msg_seq, body);
+                self.transcript.extend_from_copies(norm.as_slice());
+                self.derive_keys_from_pms(&pms);
+                self.got_cke = true;
+                return Ok(());
+            }
+            if msg_type == HS_CERTIFICATE_VERIFY && !encrypted {
+                if body.len() < 4 {
+                    return Err(DtlsError::InvalidHandshake);
+                }
+                let Some(sig_alg) = read_u16_be(body, 0) else {
+                    return Err(DtlsError::InvalidHandshake);
+                };
+                let Some(sig_len_u16) = read_u16_be(body, 2) else {
+                    return Err(DtlsError::InvalidHandshake);
+                };
+                let sig_len = sig_len_u16 as usize;
+                if sig_alg != 0x0403 || 4 + sig_len != body.len() {
+                    return Err(DtlsError::BadSignature);
+                }
+                let Some(peer_vk) = self.peer_cert_key else {
+                    return Err(DtlsError::InvalidHandshake);
+                };
+                if !verify_es256_der(&peer_vk, self.transcript.as_slice(), &body[4..body.len()]) {
+                    return Err(DtlsError::BadSignature);
+                }
+                let norm = normalize_hs_msg(msg_type, msg_seq, body);
+                self.transcript.extend_from_copies(norm.as_slice());
+                self.got_cert_verify = true;
+                return Ok(());
+            }
+            if msg_type == HS_FINISHED && encrypted {
+                if !self.has_master
+                    || !self.got_peer_cert
+                    || !self.got_cke
+                    || !self.got_cert_verify
+                    || !self.peer_ccs_received
+                    || body.len() != 12
+                {
+                    return Err(DtlsError::BadFinished);
+                }
+                let th = sha256(self.transcript.as_slice());
+                let expected = prf_sha256(&self.master_secret, b"client finished", &th, 12);
+                if !ct_eq_12(expected.as_slice(), body) {
+                    return Err(DtlsError::BadFinished);
+                }
+                let norm = normalize_hs_msg(msg_type, msg_seq, body);
+                self.transcript.extend_from_copies(norm.as_slice());
+                self.send_server_finish_flight()?;
+                return Ok(());
+            }
+            Err(DtlsError::InvalidHandshake)
+        }
+    }
+
+    fn ingest_handshake_payload(
+        &mut self,
+        payload: &[u8],
+        encrypted: bool,
+        now_ms: u64,
+    ) -> Result<(), DtlsError> {
+        let mut off: usize = 0;
+        'hs_recs: while off < payload.len() {
+            if payload.len() - off < DTLS_HS_HDR_LEN {
+                return Err(DtlsError::InvalidHandshake);
+            }
+            let msg_type = payload[off];
+            let Some(total_len) = read_u24_be(payload, off + 1) else {
+                return Err(DtlsError::InvalidHandshake);
+            };
+            let Some(msg_seq) = read_u16_be(payload, off + 4) else {
+                return Err(DtlsError::InvalidHandshake);
+            };
+            let Some(frag_off) = read_u24_be(payload, off + 6) else {
+                return Err(DtlsError::InvalidHandshake);
+            };
+            let Some(frag_len) = read_u24_be(payload, off + 9) else {
+                return Err(DtlsError::InvalidHandshake);
+            };
+            off += DTLS_HS_HDR_LEN;
+            if frag_len > payload.len() - off || total_len > 32768 {
+                return Err(DtlsError::InvalidHandshake);
+            }
+            if frag_off > total_len || frag_len > total_len - frag_off {
+                return Err(DtlsError::InvalidHandshake);
+            }
+            let frag = &payload[off..off + frag_len];
+            off += frag_len;
+
+            if msg_seq < self.next_recv_msg_seq {
+                if encrypted && msg_type == HS_FINISHED {
+                    self.retransmit_server_finish_flight();
+                }
+                continue;
+            }
+            if (msg_type == HS_FINISHED) != encrypted {
+                return Err(DtlsError::InvalidHandshake);
+            }
+            if frag_off == 0 && frag_len == total_len && msg_seq == self.next_recv_msg_seq {
+                self.next_recv_msg_seq = self.next_recv_msg_seq.wrapping_add(1);
+                self.handle_hs_message(msg_type, msg_seq, frag, encrypted, now_ms)?;
+                continue;
+            }
+
+            let mut slot: Option<usize> = None;
+            let mut si: usize = 0;
+            'find_s: while si < self.reass.len() {
+                if self.reass[si].msg_seq == msg_seq && self.reass[si].encrypted == encrypted {
+                    slot = Some(si);
+                    break;
+                }
+                si += 1;
+            }
+            let idx = match slot {
+                Some(i) => i,
+                None => {
+                    if self.reass.len() >= 16 {
+                        return Err(DtlsError::InvalidHandshake);
+                    }
+                    let mut buf = Vec::with_capacity(total_len);
+                    buf.extend_with_copies(0u8, total_len);
+                    let mut seen = Vec::with_capacity(total_len);
+                    seen.extend_with_copies(0u8, total_len);
+                    self.reass.push(FragEntry {
+                        msg_seq,
+                        msg_type,
+                        encrypted,
+                        total_len,
+                        buf,
+                        seen,
+                        received: 0,
+                    });
+                    self.reass.len() - 1
+                }
+            };
+            if idx < self.reass.len() {
+                let entry = &mut self.reass[idx];
+                if entry.total_len == total_len
+                    && entry.msg_type == msg_type
+                    && entry.encrypted == encrypted
+                {
+                    let mut k: usize = 0;
+                    'cp_fg: while k < frag_len {
+                        let pos = frag_off + k;
+                        if pos < entry.buf.len() && pos < entry.seen.len() {
+                            if entry.seen[pos] == 0 {
+                                entry.buf[pos] = frag[k];
+                                entry.seen[pos] = 1;
+                                entry.received = entry.received.saturating_add(1);
+                            }
+                        }
+                        k += 1;
+                    }
+                }
+            }
+        }
+
+        let mut progress = true;
+        let mut guard: usize = 0;
+        'drain_r: while progress && guard < 16 {
+            progress = false;
+            guard += 1;
+            let mut found: Option<usize> = None;
+            let mut ri: usize = 0;
+            'scan_r: while ri < self.reass.len() {
+                if self.reass[ri].msg_seq == self.next_recv_msg_seq
+                    && self.reass[ri].received == self.reass[ri].total_len
+                {
+                    found = Some(ri);
+                    break;
+                }
+                ri += 1;
+            }
+            if let Some(idx) = found {
+                let entry = self.reass.remove(idx);
+                self.next_recv_msg_seq = self.next_recv_msg_seq.wrapping_add(1);
+                self.handle_hs_message(
+                    entry.msg_type,
+                    entry.msg_seq,
+                    entry.buf.as_slice(),
+                    entry.encrypted,
+                    now_ms,
+                )?;
+                progress = true;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn handle_datagram(&mut self, data: &[u8], now_ms: u64) -> Result<(), DtlsError> {
+        if self.state == DtlsState::Closed {
+            return Ok(());
+        }
+        let mut pos: usize = 0;
+        'dtls_r: while pos < data.len() {
+            if data.len() - pos < DTLS_RECORD_HDR_LEN {
+                return Err(DtlsError::InvalidRecord);
+            }
+            let content_type = data[pos];
+            let Some(epoch) = read_u16_be(data, pos + 3) else {
+                return Err(DtlsError::InvalidRecord);
+            };
+            let Some(seq) = read_u48_be(data, pos + 5) else {
+                return Err(DtlsError::InvalidRecord);
+            };
+            let Some(rlen_u16) = read_u16_be(data, pos + 11) else {
+                return Err(DtlsError::InvalidRecord);
+            };
+            let rlen = rlen_u16 as usize;
+            pos += DTLS_RECORD_HDR_LEN;
+            if rlen > data.len() - pos {
+                return Err(DtlsError::InvalidRecord);
+            }
+            let payload = &data[pos..pos + rlen];
+            pos += rlen;
+
+            let alert = match epoch {
+                0 => match content_type {
+                    DTLS_CONTENT_HANDSHAKE => {
+                        if self.state == DtlsState::Established {
+                            let _ = self.ingest_handshake_payload(payload, false, now_ms);
+                        } else {
+                            self.ingest_handshake_payload(payload, false, now_ms)?;
+                        }
+                        None
+                    }
+                    DTLS_CONTENT_CCS => {
+                        if payload.len() == 1 && payload[0] == 1 {
+                            self.peer_ccs_received = true;
+                        }
+                        None
+                    }
+                    DTLS_CONTENT_ALERT if payload.len() >= 2 => Some((payload[0], payload[1])),
+                    _ => None,
+                },
+                1 => {
+                    let Some(ref rc) = self.read_cipher else {
+                        continue;
+                    };
+                    let Ok(plain) = rc.open_record(content_type, epoch, seq, payload) else {
+                        continue;
+                    };
+                    match content_type {
+                        DTLS_CONTENT_HANDSHAKE => {
+                            self.ingest_handshake_payload(plain.as_slice(), true, now_ms)?;
+                            None
+                        }
+                        DTLS_CONTENT_APP_DATA => {
+                            if self.state == DtlsState::Established {
+                                self.mark_peer_app_received();
+                                if self.inbound_app.len() >= 256 {
+                                    self.inbound_app.clear();
+                                    self.state = DtlsState::Closed;
+                                    return Err(DtlsError::InvalidRecord);
+                                }
+                                self.inbound_app.push_back(plain);
+                            }
+                            None
+                        }
+                        DTLS_CONTENT_ALERT if plain.len() >= 2 => Some((plain[0], plain[1])),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            if let Some((level, desc)) = alert {
+                if desc == 0 || level == 2 {
+                    self.inbound_app.clear();
+                    self.state = DtlsState::Closed;
+                    return if desc == 0 { Ok(()) } else { Err(DtlsError::AlertFatal(desc)) };
+                }
+            }
+        }
+        Ok(())
+    }
+}

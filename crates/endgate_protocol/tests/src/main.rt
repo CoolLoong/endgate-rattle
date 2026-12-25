@@ -1,0 +1,504 @@
+#![targets("x86_64-linux")]
+#![never_panics]
+
+mod golden;
+
+use endgate_protocol::{
+    ActorRuntimeID, ActorUniqueID, BStr, BlockPos, Bytes, CMD_PERM_ALL, CameraFade, Clientbound,
+    Commands, CompressionAlgo, ContainerRef, EntityMap, InjectSpec, NetworkSettings, PackInfoEntry,
+    ProtocolVersion, RawPacket, RewriteOutcome, Uuid, Vec3f, clientbound, encode,
+    first_join_start_game, ids, inject, parse_preversion, plan_frame, read_commands, rewrite_frame,
+    serverbound, splice_resource_pack_stack, write_commands,
+};
+use endgate_protocol_gen::{PacketView, read_request_network_settings, read_view};
+use std::os::linux;
+
+#[total]
+fn test_id_goldens_and_involution() -> bool {
+    for g in &golden::ID_GOLDENS {
+        let pkt = RawPacket::from_id_and_body(g.version, g.id, g.body);
+        let map = EntityMap {
+            client_runtime: ActorRuntimeID(g.cr),
+            client_unique: ActorUniqueID(g.cu),
+            server_runtime: ActorRuntimeID(g.sr),
+            server_unique: ActorUniqueID(g.su),
+        };
+        let patched = match rewrite_frame(&pkt, &map) {
+            RewriteOutcome::Patched(b) => b,
+            _ => return false,
+        };
+        if patched.as_slice() != g.expected {
+            return false;
+        }
+        let pkt2 = match RawPacket::parse(g.version, patched) {
+            Ok(p) => p,
+            Err(_) => return false,
+        };
+        let back = match rewrite_frame(&pkt2, &map) {
+            RewriteOutcome::Patched(b) => b,
+            _ => return false,
+        };
+        if back.as_slice() != pkt.frame().as_slice() {
+            return false;
+        }
+        let id_map = EntityMap {
+            client_runtime: ActorRuntimeID(g.cr),
+            client_unique: ActorUniqueID(g.cu),
+            server_runtime: ActorRuntimeID(g.cr),
+            server_unique: ActorUniqueID(g.cu),
+        };
+        match rewrite_frame(&pkt, &id_map) {
+            RewriteOutcome::Unchanged => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+#[total]
+fn test_ctrl_goldens() -> bool {
+    let mut start_game_checked: usize = 0;
+    let mut cmd_checked: usize = 0;
+    let mut chat_checked: usize = 0;
+    for g in &golden::CTRL_GOLDENS {
+        let pkt = RawPacket::from_id_and_body(g.version, g.id, g.body);
+        if g.dir == 4 {
+            let (hdr, body) = match parse_preversion(pkt.frame().clone()) {
+                Ok(v) => v,
+                Err(_) => return false,
+            };
+            if (hdr & 0x3FF) != ids::REQUEST_NETWORK_SETTINGS_PACKET {
+                return false;
+            }
+            match read_request_network_settings(&body) {
+                Ok(_) => {}
+                Err(_) => return false,
+            }
+        } else if g.dir == 3 {
+            let mut cmds = match read_commands(g.version, pkt.body()) {
+                Ok(c) => c,
+                Err(_) => return false,
+            };
+            let rt = write_commands(g.version, &cmds);
+            if rt.as_slice() != pkt.frame().as_slice() {
+                return false;
+            }
+            let mut servers: Vec<String> = Vec::new();
+            servers.push(String::from("lobby"));
+            servers.push(String::from("survival"));
+            let spec = InjectSpec {
+                builtin_mask: CMD_PERM_ALL,
+                server_names_sorted: servers,
+                plugin_commands: Vec::new(),
+            };
+            let old_ev_len = match &cmds {
+                Commands::A(p) => p.enum_values.len(),
+            };
+            let old_en_len = match &cmds {
+                Commands::A(p) => p.enums.len(),
+            };
+            inject(&mut cmds, &spec);
+            let new_ev_len = match &cmds {
+                Commands::A(p) => p.enum_values.len(),
+            };
+            let new_en_len = match &cmds {
+                Commands::A(p) => p.enums.len(),
+            };
+            if new_ev_len < old_ev_len || new_en_len < old_en_len {
+                return false;
+            }
+            let injected_wire = write_commands(g.version, &cmds);
+            let pkt2 = match RawPacket::parse(g.version, injected_wire) {
+                Ok(p) => p,
+                Err(_) => return false,
+            };
+            match read_commands(g.version, pkt2.body()) {
+                Ok(cmds2) => {
+                    if cmds2 != cmds {
+                        return false;
+                    }
+                }
+                Err(_) => return false,
+            }
+            cmd_checked = cmd_checked.saturating_add(1);
+        } else if g.dir == 5 {
+            match read_view(g.version, g.id, pkt.body()) {
+                Some(Ok(PacketView::Text(_))) => {}
+                _ => return false,
+            }
+            if let Some((src, msg)) = encode::parse_client_chat_text(g.version, pkt.body()) {
+                if src.as_str() != "Steve" || msg.as_str() != "hello" {
+                    return false;
+                }
+                chat_checked = chat_checked.saturating_add(1);
+            }
+        } else if g.dir == 1 {
+            match plan_frame(g.version, pkt.frame()) {
+                Ok(fp) => {
+                    if fp.id != g.id {
+                        return false;
+                    }
+                }
+                Err(_) => return false,
+            }
+            match clientbound(g.version, &pkt) {
+                Some(Ok(cb)) => {
+                    if let Clientbound::StartGame(sg) = cb {
+                        let edited = match first_join_start_game(
+                            &pkt,
+                            sg.seed_span,
+                            sg.client_side_generation_span,
+                        ) {
+                            Some(b) => b,
+                            None => return false,
+                        };
+                        let pkt_ed = match RawPacket::parse(g.version, edited) {
+                            Ok(p) => p,
+                            Err(_) => return false,
+                        };
+                        match clientbound(g.version, &pkt_ed) {
+                            Some(Ok(Clientbound::StartGame(sg2))) => {
+                                if sg2.entity_id != sg.entity_id || sg2.runtime_id != sg.runtime_id {
+                                    return false;
+                                }
+                                let sb = pkt_ed.body().as_slice();
+                                if sg2.seed_span.1 != 8
+                                    || sg2.seed_span.0 > sb.len()
+                                    || 8 > sb.len() - sg2.seed_span.0
+                                {
+                                    return false;
+                                }
+                                let s0 = sg2.seed_span.0;
+                                let zeros: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 0];
+                                if &sb[s0..s0 + 8] != &zeros {
+                                    return false;
+                                }
+                                if sg2.client_side_generation_span.1 != 1
+                                    || sg2.client_side_generation_span.0 >= sb.len()
+                                    || sb[sg2.client_side_generation_span.0] != 0
+                                {
+                                    return false;
+                                }
+                                start_game_checked = start_game_checked.saturating_add(1);
+                            }
+                            _ => return false,
+                        }
+                    }
+                }
+                _ => return false,
+            }
+        } else if g.dir == 2 {
+            match serverbound(g.version, &pkt) {
+                Some(Ok(_)) => {}
+                _ => return false,
+            }
+        } else {
+            return false;
+        }
+    }
+    start_game_checked >= 5 && cmd_checked >= 4 && chat_checked >= 4
+}
+
+#[total]
+fn encode_sample(v: ProtocolVersion, enc_id: u16) -> Option<Bytes> {
+    let sample_bytes = Bytes::copy_from_slice(&[1u8, 2u8, 3u8]);
+    let gr_bytes = Bytes::copy_from_slice(&[0u8]);
+    let sample_vec3 = Vec3f {
+        x: 1.5,
+        y: 64.0,
+        z: -2.5,
+    };
+    let sample_pos = BlockPos {
+        x: 10,
+        y: 64,
+        z: -20,
+    };
+    let sample_uuid = Uuid {
+        most_significant_bits: 0x0102_0304_0506_0708,
+        least_significant_bits: 0x090a_0b0c_0d0e_0f10,
+    };
+    match enc_id {
+        golden::ENC_ACTOR_EVENT_SPAWN_ALIVE => Some(encode::encode_actor_event_spawn_alive(
+            v,
+            ActorRuntimeID(0x0102_0304_0506_0708),
+        )),
+        golden::ENC_ACTOR_LINK_REMOVE => Some(encode::encode_actor_link_remove(
+            v,
+            ActorUniqueID(-123456),
+            ActorUniqueID(-123456),
+        )),
+        golden::ENC_BOSS_EVENT_REMOVE => {
+            Some(encode::encode_boss_event_remove(v, ActorUniqueID(-123456)))
+        }
+        golden::ENC_CAMERA_CLEAR => Some(encode::encode_camera_clear(v)),
+        golden::ENC_CAMERA_FADE => Some(encode::encode_fade(
+            v,
+            CameraFade {
+                fade_in: 1.5,
+                hold: 1.5,
+                fade_out: 1.5,
+            },
+        )),
+        golden::ENC_CHANGE_DIMENSION => Some(encode::encode_change_dimension(v, 42, sample_vec3)),
+        golden::ENC_CLIENT_CACHE_STATUS => Some(encode::encode_client_cache_status(v, true)),
+        golden::ENC_CLIENT_TO_SERVER_HANDSHAKE => {
+            Some(encode::encode_client_to_server_handshake(v))
+        }
+        golden::ENC_CLOSE_FORM => Some(encode::encode_close_form(v)),
+        golden::ENC_COMMAND_REQUEST_PREFIX => {
+            let mut raw = Vec::with_capacity(37);
+            raw.push(ids::COMMAND_REQUEST_PACKET as u8);
+            raw.push(1u8);
+            raw.push(b'x');
+            raw.push(6u8);
+            raw.extend_from_copies(b"player");
+            raw.extend_with_copies(0u8, 27);
+            let spliced = encode::splice_command_request(v, raw.as_slice(), "eg_test")?;
+            let _ = spliced;
+            let tail: [u8; 34] = [
+                6, b'p', b'l', b'a', b'y', b'e', b'r', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            ];
+            let cmd = BStr::from_str("eg_test");
+            Some(endgate_protocol_gen::encode::encode_command_request_prefix(
+                v,
+                ids::COMMAND_REQUEST_PACKET,
+                &cmd,
+                &tail,
+            ))
+        }
+        golden::ENC_CONTAINER_CLOSE => Some(encode::encode_container_close(
+            v,
+            ContainerRef {
+                container_id: 7,
+                container_type: 7,
+            },
+        )),
+        golden::ENC_DISCONNECT => Some(encode::encode_disconnect(v, 42, "eg_test")),
+        golden::ENC_GAME_RULES_CHANGED => Some(encode::encode_game_rules_changed(v, &gr_bytes)),
+        golden::ENC_LEVEL_CHUNK_EMPTY => {
+            Some(encode::encode_level_chunk_empty(v, 42, 42, 42, &sample_bytes))
+        }
+        golden::ENC_LEVEL_EVENT => Some(encode::encode_level_event(v, 42, 42)),
+        golden::ENC_LOADING_SCREEN_END => Some(encode::encode_loading_screen_end(v)),
+        golden::ENC_LOADING_SCREEN_START => Some(encode::encode_loading_screen_start(v)),
+        golden::ENC_LOGIN => Some(encode::encode_login(v, 42, &sample_bytes)),
+        golden::ENC_MOB_EFFECT_REMOVE => Some(encode::encode_mob_effect_remove(
+            v,
+            ActorRuntimeID(0x0102_0304_0506_0708),
+            42,
+        )),
+        golden::ENC_NETWORK_SETTINGS => Some(encode::encode_network_settings(
+            v,
+            NetworkSettings {
+                threshold: 19132,
+                algorithm: CompressionAlgo::Zlib,
+            },
+        )),
+        golden::ENC_PLAY_STATUS => Some(encode::encode_play_status(v, 42)),
+        golden::ENC_PLAYER_FOG_CLEAR => Some(encode::encode_player_fog_clear(v)),
+        golden::ENC_PLAYER_LIST_REMOVE => {
+            let uuids: [Uuid; 1] = [sample_uuid];
+            Some(encode::encode_player_list_remove(v, &uuids))
+        }
+        golden::ENC_PRIMITIVE_SHAPES_REMOVE => {
+            let ids_arr: [u64; 2] = [11, 22];
+            Some(encode::encode_primitive_shapes_remove(v, &ids_arr))
+        }
+        golden::ENC_REMOVE_ACTOR => Some(encode::encode_remove_actor(v, ActorUniqueID(-123456))),
+        golden::ENC_REMOVE_OBJECTIVE => {
+            let nm = BStr::from_str("eg_test");
+            Some(encode::encode_remove_objective(v, &nm))
+        }
+        golden::ENC_REQUEST_CHUNK_RADIUS => Some(encode::encode_request_chunk_radius(v, 42, 7)),
+        golden::ENC_REQUEST_NETWORK_SETTINGS => Some(encode::encode_request_network_settings(v, 42)),
+        golden::ENC_RESOURCE_PACKS_INFO => {
+            let mut packs: Vec<PackInfoEntry> = Vec::new();
+            packs.push(PackInfoEntry {
+                uuid: sample_uuid,
+                version: String::from("1.0.0"),
+                size: 4096,
+                content_key: String::from("k"),
+                subpack_name: String::from("s"),
+                content_identity: String::from("cid"),
+                raytracing: true,
+                cdn_url: String::from("https://cdn.example/p.zip"),
+            });
+            Some(encode::encode_resource_packs_info(
+                v,
+                true,
+                true,
+                packs.as_slice(),
+            ))
+        }
+        golden::ENC_RESPAWN_READY => Some(encode::encode_respawn_ready(
+            v,
+            sample_vec3,
+            ActorRuntimeID(0x0102_0304_0506_0708),
+        )),
+        golden::ENC_RP_CHUNK_DATA => Some(encode::encode_rp_chunk_data(
+            v,
+            "eg_test",
+            42,
+            0x0102_0304_0506_0708,
+            &[1u8, 2u8, 3u8],
+        )),
+        golden::ENC_RP_DATA_INFO => Some(encode::encode_rp_data_info(
+            v,
+            "eg_test",
+            65536,
+            42,
+            0x0102_0304_0506_0708,
+            &[1u8, 2u8, 3u8],
+            true,
+        )),
+        golden::ENC_RP_DOWNLOADING_FINISHED => Some(encode::encode_rp_downloading_finished(v)),
+        golden::ENC_RP_STACK_FINISHED => Some(encode::encode_rp_stack_finished(v)),
+        golden::ENC_RP_STACK_PREFIX => {
+            let tail = Bytes::copy_from_slice(&[0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]);
+            let mut packs: Vec<(String, String, String)> = Vec::new();
+            packs.push((
+                String::from("uuid-1"),
+                String::from("1.0.0"),
+                String::from("s"),
+            ));
+            splice_resource_pack_stack(
+                v,
+                ids::RESOURCE_PACK_STACK_PACKET,
+                &tail,
+                (0, 0),
+                true,
+                packs.as_slice(),
+            )
+        }
+        golden::ENC_SERVER_STORE_INFO => Some(encode::encode_server_store_info(v, None)),
+        golden::ENC_SERVER_TO_CLIENT_HANDSHAKE => {
+            Some(encode::encode_server_to_client_handshake(v, "eg_test"))
+        }
+        golden::ENC_SET_ACTOR_DATA_I64 => {
+            let entries: [(u32, i64); 1] = [(37, -100)];
+            Some(encode::encode_set_actor_data_i64(
+                v,
+                ActorRuntimeID(0x0102_0304_0506_0708),
+                &entries,
+            ))
+        }
+        golden::ENC_SET_COMMANDS_ENABLED => Some(encode::encode_set_commands_enabled(v, true)),
+        golden::ENC_SET_DEFAULT_GAME_TYPE => Some(encode::encode_set_default_game_type(v, 42)),
+        golden::ENC_SET_DIFFICULTY => Some(encode::encode_set_difficulty(v, 42)),
+        golden::ENC_SET_HUD_HIDE => {
+            let elems: [i32; 2] = [1, 2];
+            Some(encode::encode_set_hud_hide(v, &elems))
+        }
+        golden::ENC_SET_HUD_RESET => {
+            let elems: [i32; 2] = [1, 2];
+            Some(encode::encode_set_hud_reset(v, &elems))
+        }
+        golden::ENC_SET_LOCAL_PLAYER_AS_INITIALIZED => {
+            Some(encode::encode_set_local_player_as_initialized(
+                v,
+                ActorRuntimeID(0x0102_0304_0506_0708),
+            ))
+        }
+        golden::ENC_SET_PLAYER_GAME_TYPE => Some(encode::encode_set_player_game_type(v, 42)),
+        golden::ENC_SET_SCORE_REMOVE => {
+            let mut entries: Vec<(i64, BStr)> = Vec::new();
+            entries.push((-10, BStr::from_str("obj")));
+            Some(encode::encode_set_score_remove(v, entries.as_slice()))
+        }
+        golden::ENC_SET_SPAWN_WORLD => Some(encode::encode_set_spawn_world(v, sample_pos, 42)),
+        golden::ENC_SET_TIME => Some(encode::encode_set_time(v, 42)),
+        golden::ENC_SET_TITLE => Some(encode::encode_set_title(v, 42, "eg_test", 42, 42, 42)),
+        golden::ENC_STOP_ALL_SOUNDS => Some(encode::encode_stop_all_sounds(v)),
+        golden::ENC_TEXT_CHAT => Some(encode::encode_client_chat_text(v, "eg_test", "eg_test")),
+        golden::ENC_TEXT_RAW => Some(encode::encode_text(v, "eg_test")),
+        golden::ENC_TITLE_CLEAR => Some(encode::encode_title_clear(v)),
+        golden::ENC_TITLE_RESET => Some(encode::encode_title_reset(v)),
+        golden::ENC_TRANSFER => Some(encode::encode_transfer(v, "eg_test", 19132, true)),
+        golden::ENC_UPDATE_CLIENT_INPUT_LOCKS => {
+            Some(encode::encode_update_client_input_locks(v, 65536))
+        }
+        _ => None,
+    }
+}
+
+#[total]
+fn test_enc_goldens() -> bool {
+    let mut checked: usize = 0;
+    for g in &golden::ENC_GOLDENS {
+        let Some(actual) = encode_sample(g.version, g.enc_id) else {
+            return false;
+        };
+        if actual.as_slice() != g.expected {
+            return false;
+        }
+        checked = checked.saturating_add(1);
+    }
+    checked == golden::ENC_GOLDENS.len() && checked == golden::ENC_COUNT * 5
+}
+
+#[total]
+fn test_text_chat_localize_true() -> bool {
+    let body = Bytes::copy_from_slice(&[
+        1u8, 1u8, 1u8, 4u8, b'A', b'l', b'e', b'x', 2u8, b'h', b'i', 0u8, 0u8, 0u8,
+    ]);
+    for v in &ProtocolVersion::SUPPORTED_VERSIONS {
+        match encode::parse_client_chat_text(*v, &body) {
+            Some((src, msg)) => {
+                if src.as_str() != "Alex" || msg.as_str() != "hi" {
+                    return false;
+                }
+            }
+            None => return false,
+        }
+    }
+    true
+}
+
+#[total]
+fn test_malformed_id_packet() -> bool {
+    let empty: [u8; 0] = [];
+    let pkt = RawPacket::from_id_and_body(ProtocolVersion::V2259, ids::MOVE_PLAYER_PACKET, &empty);
+    let map = EntityMap {
+        client_runtime: ActorRuntimeID(1),
+        client_unique: ActorUniqueID(1),
+        server_runtime: ActorRuntimeID(2),
+        server_unique: ActorUniqueID(2),
+    };
+    let _ = Bytes::empty();
+    match rewrite_frame(&pkt, &map) {
+        RewriteOutcome::Malformed(_) => true,
+        _ => false,
+    }
+}
+
+#[unconfined]
+fn report(ok: bool, name: &[u8]) -> bool {
+    if ok {
+        let _ = linux::write(1, b"PASS ");
+    } else {
+        let _ = linux::write(1, b"FAIL ");
+    }
+    let _ = linux::write(1, name);
+    let _ = linux::write(1, b"\n");
+    ok
+}
+
+#[unconfined]
+#[never_panics]
+fn main() -> u8 {
+    if !report(test_id_goldens_and_involution(), b"id_goldens_485_and_involution") {
+        1
+    } else if !report(test_ctrl_goldens(), b"ctrl_goldens_304_startgame_commands_text") {
+        2
+    } else if !report(test_enc_goldens(), b"enc_goldens_270_all_54_encoders_x_5_versions") {
+        3
+    } else if !report(test_text_chat_localize_true(), b"text_chat_localize_true") {
+        4
+    } else if !report(test_malformed_id_packet(), b"malformed_id_packet") {
+        5
+    } else {
+        let _ = linux::write(1, b"ALL_PASSED 5/5\n");
+        0
+    }
+}

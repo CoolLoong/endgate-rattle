@@ -1,0 +1,90 @@
+use crate::jwks::JwksSnapshot;
+use crate::jwt::{DEFAULT_MAX_JWT_SIZE, JsonWebToken};
+use crate::online::{OnlineVerdict, verify_online_token};
+use crate::token::VerifiedIdentity;
+use endgate_crypto::P384VerifyingKey;
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct OfferIdentity {
+    pub key: P384VerifyingKey,
+    pub cpk_is_der: bool,
+    pub token: String,
+    pub domain: String,
+    pub self_signed: bool,
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct OfferCheck {
+    pub key: P384VerifyingKey,
+    pub expected_xuid: Option<String>,
+    pub expected_cpk: Option<String>,
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub enum OfferVerdict {
+    Accept(OfferCheck),
+    Reject,
+    NeedKeys,
+}
+
+pub fn verify_offer_binding(offer: &OfferCheck, id: &VerifiedIdentity) -> bool
+    ensures exact { result ≡ specs.binding_ok offer.now id.now.client_key id.now.xuid id.now.cpk }
+    ensures sound {
+        result ≡ true →
+        (id.now.client_key.x ≡ offer.now.key.x)
+        × (id.now.client_key.y ≡ offer.now.key.y)
+        × ((x : _) → offer.now.expected_xuid ≡ Some x → id.now.xuid ≡ x)
+        × ((c : _) → offer.now.expected_cpk ≡ Some c → id.now.cpk ≡ c)
+    }
+{
+    if id.client_key.x_bytes() != offer.key.x_bytes()
+        || id.client_key.y_bytes() != offer.key.y_bytes()
+    {
+        return false;
+    }
+    if let Some(ref x) = offer.expected_xuid {
+        if x.as_str() != id.xuid.as_str() {
+            return false;
+        }
+    }
+    if let Some(ref c) = offer.expected_cpk {
+        if c.as_str() != id.cpk.as_str() {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn verify_offer_identity(
+    id: &OfferIdentity,
+    online: Option<&JwksSnapshot>,
+    now_unix: i64,
+) -> OfferVerdict {
+    if !id.cpk_is_der {
+        return OfferVerdict::Reject;
+    }
+    match online {
+        Some(snapshot) => {
+            if id.self_signed {
+                return OfferVerdict::Reject;
+            }
+            let Some(jwt) = JsonWebToken::decode(id.token.as_str(), DEFAULT_MAX_JWT_SIZE) else {
+                return OfferVerdict::Reject;
+            };
+            match verify_online_token(&jwt, snapshot, now_unix) {
+                OnlineVerdict::Accept(tok) => OfferVerdict::Accept(OfferCheck {
+                    key: id.key,
+                    expected_xuid: Some(String::from(tok.get_xuid())),
+                    expected_cpk: Some(String::from(tok.get_client_public_key())),
+                }),
+                OnlineVerdict::NeedKeys => OfferVerdict::NeedKeys,
+                OnlineVerdict::Reject(_) => OfferVerdict::Reject,
+            }
+        }
+        None => OfferVerdict::Accept(OfferCheck {
+            key: id.key,
+            expected_xuid: None,
+            expected_cpk: None,
+        }),
+    }
+}

@@ -1,0 +1,297 @@
+use crate::config::{ProxyConfig, ServerInfo, Transport};
+use crate::messages::{
+    MSG_EVACUATION_FAILED, cant_connect_msg, connected_server_error_msg,
+    connecting_server_error_msg, moved_to_new_server_msg,
+};
+use crate::util::eq_ci;
+use endgate_auth::{GameProfile, clean_vhost};
+use endgate_session::{Route, ServerTarget};
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub enum FailureOutcome {
+    ConnectNext {
+        target: ServerTarget,
+        notify: Option<String>,
+    },
+    Message(String),
+    Disconnect(String),
+}
+
+pub fn build_route(cfg: &ProxyConfig, profile: &GameProfile) -> Route {
+    let mut list: Option<&[String]> = None;
+    let cd = profile.get_client_data();
+    let mut i: usize = 0;
+    'br_cd: while i < cd.len() {
+        if cd[i].0.as_str() == "ServerAddress" {
+            if let Some(addr) = cd[i].1.as_str() {
+                let vhost = clean_vhost(addr);
+                list = cfg.lookup_forced_host(vhost.as_str());
+            }
+            break;
+        }
+        i += 1;
+    }
+    let src = match list {
+        Some(l) => l,
+        None => cfg.get_attempt_connection_order(),
+    };
+    let mut candidates: Vec<String> = Vec::with_capacity(src.len());
+    let mut j: usize = 0;
+    'br_cp: while j < src.len() {
+        candidates.push(src[j].clone());
+        j += 1;
+    }
+    Route::new(candidates)
+}
+
+pub fn lookup_server_target(cfg: &ProxyConfig, name: &str) -> Option<(ServerTarget, Option<Transport>)> {
+    let srvs = cfg.get_servers();
+    let mut i: usize = 0;
+    'lst_l: while i < srvs.len() {
+        if eq_ci(srvs[i].0.as_bytes(), name.as_bytes()) {
+            let Some(info) = ServerInfo::parse(srvs[i].0.as_str(), srvs[i].1.as_str()) else {
+                return None;
+            };
+            return Some((
+                ServerTarget {
+                    name: String::from(info.get_name()),
+                    host: String::from(info.get_host()),
+                    port: info.get_port(),
+                },
+                info.get_transport(),
+            ));
+        }
+        i += 1;
+    }
+    None
+}
+
+pub fn next_server(
+    cfg: &ProxyConfig,
+    route: &mut Route,
+    current: Option<&str>,
+    in_flight: Option<&str>,
+    exclude: Option<&str>,
+) -> Option<ServerTarget>
+    ensures advance { route.old.next_index ≤ route.new.next_index }
+{
+    'ns_l: while route.next_index < route.candidates.len() {
+        let idx = route.next_index;
+        route.next_index = idx + 1;
+        let cand = route.candidates[idx].as_str();
+        let skip_cur = match current {
+            Some(c) => eq_ci(c.as_bytes(), cand.as_bytes()),
+            None => false,
+        };
+        if skip_cur {
+            continue;
+        }
+        let skip_fl = match in_flight {
+            Some(f) => eq_ci(f.as_bytes(), cand.as_bytes()),
+            None => false,
+        };
+        if skip_fl {
+            continue;
+        }
+        let skip_ex = match exclude {
+            Some(e) => eq_ci(e.as_bytes(), cand.as_bytes()),
+            None => false,
+        };
+        if skip_ex {
+            continue;
+        }
+        let Some((target, transport)) = lookup_server_target(cfg, cand) else {
+            continue;
+        };
+        if transport == Some(Transport::RakNet) {
+            continue;
+        }
+        return Some(target);
+    }
+    None
+}
+
+pub fn decide_failure(
+    cfg: &ProxyConfig,
+    route: &mut Route,
+    cur: Option<&str>,
+    failed: &str,
+    reason: &str,
+    kicked: bool,
+    had_active_before: bool,
+) -> FailureOutcome {
+    let current_removed = match cur {
+        Some(c) => lookup_server_target(cfg, c).is_none(),
+        None => false,
+    };
+    let is_current = match cur {
+        Some(c) => eq_ci(c.as_bytes(), failed.as_bytes()),
+        None => true,
+    };
+    if !had_active_before || is_current || current_removed {
+        if !kicked || cfg.is_failover_on_unexpected_server_disconnect() || !had_active_before {
+            if let Some(target) = next_server(cfg, route, cur, None, Some(failed)) {
+                let notify = if kicked && had_active_before {
+                    Some(moved_to_new_server_msg(failed, reason))
+                } else {
+                    None
+                };
+                return FailureOutcome::ConnectNext { target, notify };
+            }
+        }
+        let msg = if current_removed {
+            String::from(MSG_EVACUATION_FAILED)
+        } else if kicked {
+            moved_to_new_server_msg(failed, reason)
+        } else if is_current && had_active_before {
+            connected_server_error_msg(failed)
+        } else {
+            connecting_server_error_msg(failed)
+        };
+        FailureOutcome::Disconnect(msg)
+    } else if kicked {
+        FailureOutcome::Message(moved_to_new_server_msg(failed, reason))
+    } else {
+        FailureOutcome::Message(cant_connect_msg(failed, reason))
+    }
+}
+
+pub fn lookup_server_target_with_dyn(
+    cfg: &ProxyConfig,
+    dyn_srvs: &[(String, String)],
+    name: &str,
+) -> Option<(ServerTarget, Option<Transport>)> {
+    let mut i: usize = 0;
+    'lstd_l: while i < dyn_srvs.len() {
+        if eq_ci(dyn_srvs[i].0.as_bytes(), name.as_bytes()) {
+            let Some(info) = ServerInfo::parse(dyn_srvs[i].0.as_str(), dyn_srvs[i].1.as_str()) else {
+                return None;
+            };
+            return Some((
+                ServerTarget {
+                    name: String::from(info.get_name()),
+                    host: String::from(info.get_host()),
+                    port: info.get_port(),
+                },
+                info.get_transport(),
+            ));
+        }
+        i += 1;
+    }
+    lookup_server_target(cfg, name)
+}
+
+pub fn next_server_with_dyn(
+    cfg: &ProxyConfig,
+    dyn_srvs: &[(String, String)],
+    route: &mut Route,
+    current: Option<&str>,
+    in_flight: Option<&str>,
+    exclude: Option<&str>,
+) -> Option<ServerTarget>
+    ensures advance { route.old.next_index ≤ route.new.next_index }
+{
+    'nsd_l: while route.next_index < route.candidates.len() {
+        let idx = route.next_index;
+        route.next_index = idx + 1;
+        let cand = route.candidates[idx].as_str();
+        let skip_cur = match current {
+            Some(c) => eq_ci(c.as_bytes(), cand.as_bytes()),
+            None => false,
+        };
+        if skip_cur {
+            continue;
+        }
+        let skip_fl = match in_flight {
+            Some(f) => eq_ci(f.as_bytes(), cand.as_bytes()),
+            None => false,
+        };
+        if skip_fl {
+            continue;
+        }
+        let skip_ex = match exclude {
+            Some(e) => eq_ci(e.as_bytes(), cand.as_bytes()),
+            None => false,
+        };
+        if skip_ex {
+            continue;
+        }
+        let Some((target, transport)) = lookup_server_target_with_dyn(cfg, dyn_srvs, cand) else {
+            continue;
+        };
+        if transport == Some(Transport::RakNet) {
+            continue;
+        }
+        return Some(target);
+    }
+    None
+}
+
+pub fn decide_failure_with_dyn(
+    cfg: &ProxyConfig,
+    dyn_srvs: &[(String, String)],
+    route: &mut Route,
+    cur: Option<&str>,
+    failed: &str,
+    reason: &str,
+    kicked: bool,
+    had_active_before: bool,
+) -> FailureOutcome {
+    let current_removed = match cur {
+        Some(c) => lookup_server_target_with_dyn(cfg, dyn_srvs, c).is_none(),
+        None => false,
+    };
+    let is_current = match cur {
+        Some(c) => eq_ci(c.as_bytes(), failed.as_bytes()),
+        None => true,
+    };
+    if !had_active_before || is_current || current_removed {
+        if !kicked || cfg.is_failover_on_unexpected_server_disconnect() || !had_active_before {
+            if let Some(target) =
+                next_server_with_dyn(cfg, dyn_srvs, route, cur, None, Some(failed))
+            {
+                let notify = if kicked && had_active_before {
+                    Some(moved_to_new_server_msg(failed, reason))
+                } else {
+                    None
+                };
+                return FailureOutcome::ConnectNext { target, notify };
+            }
+        }
+        let msg = if current_removed {
+            String::from(MSG_EVACUATION_FAILED)
+        } else if kicked {
+            moved_to_new_server_msg(failed, reason)
+        } else if is_current && had_active_before {
+            connected_server_error_msg(failed)
+        } else {
+            connecting_server_error_msg(failed)
+        };
+        FailureOutcome::Disconnect(msg)
+    } else if kicked {
+        FailureOutcome::Message(moved_to_new_server_msg(failed, reason))
+    } else {
+        FailureOutcome::Message(cant_connect_msg(failed, reason))
+    }
+}
+
+pub fn find_transfer_server(cfg: &ProxyConfig, host: &str, port: u16) -> Option<String> {
+    let srvs = cfg.get_servers();
+    let mut i: usize = 0;
+    'ft_n: while i < srvs.len() {
+        if eq_ci(srvs[i].0.as_bytes(), host.as_bytes()) {
+            return Some(srvs[i].0.clone());
+        }
+        i += 1;
+    }
+    let mut j: usize = 0;
+    'ft_a: while j < srvs.len() {
+        if let Some(info) = ServerInfo::parse(srvs[j].0.as_str(), srvs[j].1.as_str()) {
+            if eq_ci(info.get_host().as_bytes(), host.as_bytes()) && info.get_port() == port {
+                return Some(srvs[j].0.clone());
+            }
+        }
+        j += 1;
+    }
+    None
+}

@@ -1,0 +1,328 @@
+#![targets("x86_64-linux")]
+#![total(derives)]
+#![never_panics]
+
+use endgate_shell::{
+    EAGAIN, EPOLLET, EPOLLIN, EPOLLOUT, EpollEvent, EpollPoller, EventFd, Itimerspec, SHUT_WR,
+    SockAddr, TcpListenerOs, TcpStreamOs, TimerFd, Token, UdpSocketOs, decode_token, encode_token,
+    format_host_port, is_ip_literal, parse_bind_addr, parse_ip_literal, remote_of, sockaddr_to_std,
+    std_to_sockaddr,
+};
+use std::os::linux;
+
+#[total]
+fn test_abi_roundtrips() -> bool {
+    let ev1 = EpollEvent::new(EPOLLIN | EPOLLOUT | EPOLLET, 0x0123_4567_89ab_cdef);
+    let raw1 = ev1.encode();
+    let dec1 = EpollEvent::decode(raw1);
+    let ev_zero = EpollEvent::new(0, 0);
+    let ev_max = EpollEvent::new(u32::MAX, u64::MAX);
+    let raw_arb: [u8; 12] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+    let epoll_ok = dec1 == ev1
+        && EpollEvent::decode(ev_zero.encode()) == ev_zero
+        && EpollEvent::decode(ev_max.encode()) == ev_max
+        && EpollEvent::decode(raw_arb).encode() == raw_arb;
+
+    let disarmed = Itimerspec::disarm();
+    let armed_zero = Itimerspec::one_shot_after_ns(0);
+    let armed_mid = Itimerspec::one_shot_after_ns(1_500_000_042);
+    let armed_max = Itimerspec::one_shot_after_ns(u64::MAX);
+    let mut bad_nsec = [0u8; 32];
+    let [n0, n1, n2, n3, n4, n5, n6, n7] = 1_000_000_000u64.to_le_bytes();
+    bad_nsec[24] = n0;
+    bad_nsec[25] = n1;
+    bad_nsec[26] = n2;
+    bad_nsec[27] = n3;
+    bad_nsec[28] = n4;
+    bad_nsec[29] = n5;
+    bad_nsec[30] = n6;
+    bad_nsec[31] = n7;
+    let timer_ok = Itimerspec::decode_value_ns(disarmed) == Some(0)
+        && Itimerspec::decode_value_ns(armed_zero) == Some(1)
+        && armed_zero != disarmed
+        && Itimerspec::decode_value_ns(armed_mid) == Some(1_500_000_042)
+        && Itimerspec::decode_value_ns(armed_max) == Some(u64::MAX)
+        && Itimerspec::decode_value_ns(bad_nsec).is_none();
+
+    let v4 = SockAddr::v4([127, 0, 0, 1], 19132);
+    let (v4_buf, v4_len) = v4.to_raw_128();
+    let v6_ip: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    let v6 = SockAddr::v6(v6_ip, 19133, 0x1234_5678, 7);
+    let (v6_buf, v6_len) = v6.to_raw_128();
+    let short_len: [u8; 4] = [8, 0, 0, 0];
+    let bad_fam_buf = [99u8; 128];
+    let full_len: [u8; 4] = [128, 0, 0, 0];
+    let sock_ok = v4.port() == 19132
+        && v6.port() == 19133
+        && SockAddr::decode_sockaddr(&v4_buf, &v4_len) == Some(v4)
+        && SockAddr::decode_sockaddr(&v6_buf, &v6_len) == Some(v6)
+        && SockAddr::decode_sockaddr(&v4_buf, &short_len).is_none()
+        && SockAddr::decode_sockaddr(&bad_fam_buf, &full_len).is_none();
+
+    epoll_ok && timer_ok && sock_ok
+}
+
+#[total]
+fn test_token_roundtrips() -> bool {
+    let fixed_ok = decode_token(encode_token(Token::Wake)) == Some(Token::Wake)
+        && decode_token(encode_token(Token::Timer)) == Some(Token::Timer)
+        && decode_token(encode_token(Token::Listen)) == Some(Token::Listen)
+        && decode_token(encode_token(Token::ClientUdp)) == Some(Token::ClientUdp)
+        && decode_token(encode_token(Token::SignalFd)) == Some(Token::SignalFd)
+        && decode_token(encode_token(Token::QueryUdp)) == Some(Token::QueryUdp);
+    let dyn_ok = decode_token(encode_token(Token::SignalConn(0))) == Some(Token::SignalConn(0))
+        && decode_token(encode_token(Token::SignalConn(42))) == Some(Token::SignalConn(42))
+        && decode_token(encode_token(Token::LegUdp(17))) == Some(Token::LegUdp(17))
+        && decode_token(encode_token(Token::LegTcp(999))) == Some(Token::LegTcp(999))
+        && decode_token(encode_token(Token::PingTcp(u32::MAX)))
+            == Some(Token::PingTcp(u32::MAX));
+    let invalid_ok = decode_token(0).is_none()
+        && decode_token(1).is_none()
+        && decode_token((1u64 << 32) | 1).is_none()
+        && decode_token(11u64 << 32).is_none();
+    fixed_ok && dyn_ok && invalid_ok
+}
+
+#[total]
+fn test_addr_helpers() -> bool {
+    let bind_v4 = parse_bind_addr("127.0.0.1:19132");
+    let bind_v6 = parse_bind_addr("[::1]:19133");
+    let bind_bad = parse_bind_addr("not-an-addr");
+    let lit_ok = parse_ip_literal("127.0.0.1", 8080) == Some(SockAddr::v4([127, 0, 0, 1], 8080))
+        && is_ip_literal("::1")
+        && !is_ip_literal("play.example.com");
+    let fmt_ok = format_host_port("127.0.0.1", 19132).as_str() == "127.0.0.1:19132"
+        && format_host_port("::1", 19132).as_str() == "[::1]:19132";
+    let sa = SockAddr::v4([10, 0, 0, 5], 12345);
+    let std_rt = std_to_sockaddr(sockaddr_to_std(sa)) == sa;
+    let rem = remote_of(sa);
+    let rem_ok = !rem.is_v6 && rem.port == 12345 && rem.ip[12] == 10 && rem.ip[15] == 5;
+    bind_v4.is_some() && bind_v6.is_some() && bind_bad.is_none() && lit_ok && fmt_ok && std_rt && rem_ok
+}
+
+#[partial]
+#[never_panics]
+#[unconfined]
+fn test_live_epoll_udp_eventfd_timerfd() -> bool {
+    let Ok(poller) = EpollPoller::create() else {
+        return false;
+    };
+    let Ok(efd) = EventFd::create() else {
+        return false;
+    };
+    let Ok(tfd) = TimerFd::create() else {
+        return false;
+    };
+    if poller.add(efd.raw_fd(), EPOLLIN, 1).is_err() {
+        return false;
+    }
+    if poller.add(tfd.raw_fd(), EPOLLIN, 2).is_err() {
+        return false;
+    }
+    if efd.notify().is_err() {
+        return false;
+    }
+    let mut evs = [EpollEvent::new(0, 0); 8];
+    let efd_ok = match poller.wait(&mut evs, Some(1000)) {
+        Ok(n) => n >= 1 && evs[0].token == 1 && efd.drain() == Ok(1),
+        Err(_) => false,
+    };
+
+    if tfd.arm_after_ns(5_000_000).is_err() {
+        return false;
+    }
+    let tfd_ok = match poller.wait(&mut evs, Some(1000)) {
+        Ok(n) => {
+            n >= 1
+                && evs[0].token == 2
+                && match tfd.drain() {
+                    Ok(exp) => exp >= 1,
+                    Err(_) => false,
+                }
+        }
+        Err(_) => false,
+    };
+
+    let Ok(rx) = UdpSocketOs::bind_v4([127, 0, 0, 1], 0) else {
+        return false;
+    };
+    let Ok(tx) = UdpSocketOs::bind_v4([127, 0, 0, 1], 0) else {
+        return false;
+    };
+    let _ = rx.set_reuseaddr(true);
+    let Ok(rx_addr) = rx.local_addr() else {
+        return false;
+    };
+    let Ok(tx_addr) = tx.local_addr() else {
+        return false;
+    };
+
+    let mut recv_buf = [0u8; 32];
+    let nonblock_ok = rx.recvfrom(&mut recv_buf) == Err(EAGAIN);
+    if poller.add(rx.raw_fd(), EPOLLIN, 77).is_err() {
+        return false;
+    }
+    let msg = b"bedrock-ping";
+    if tx.sendto(msg, rx_addr) != Ok(12) {
+        return false;
+    }
+    let udp_poll_ok = match poller.wait(&mut evs, Some(2000)) {
+        Ok(n) => n >= 1 && evs[0].token == 77 && (evs[0].events & EPOLLIN) != 0,
+        Err(_) => false,
+    };
+    let udp_recv_ok = match rx.recvfrom(&mut recv_buf) {
+        Ok((n, peer)) => n == 12 && &recv_buf[0..12] == msg && peer == tx_addr,
+        Err(_) => false,
+    };
+    let _ = poller.delete(rx.raw_fd());
+
+    efd_ok && tfd_ok && nonblock_ok && udp_poll_ok && udp_recv_ok
+}
+
+#[partial]
+#[never_panics]
+#[unconfined]
+fn test_live_epoll_tcp_loopback() -> bool {
+    let Ok(poller) = EpollPoller::create() else {
+        return false;
+    };
+    let Ok(listener) = TcpListenerOs::bind_v4([127, 0, 0, 1], 0) else {
+        return false;
+    };
+    let Ok(server_addr) = listener.local_addr() else {
+        return false;
+    };
+    let empty_accept_ok = match listener.accept() {
+        Err(err) => err == EAGAIN,
+        Ok(_) => false,
+    };
+    if !empty_accept_ok {
+        return false;
+    }
+    if poller.add(listener.raw_fd(), EPOLLIN, 101).is_err() {
+        return false;
+    }
+
+    let Ok(client) = TcpStreamOs::connect(server_addr) else {
+        return false;
+    };
+    let _ = client.set_nodelay(true);
+    if poller.add(client.raw_fd(), EPOLLOUT | EPOLLIN, 102).is_err() {
+        return false;
+    }
+
+    let mut evs = [EpollEvent::new(0, 0); 8];
+    let mut accepted_opt: Option<TcpStreamOs> = None;
+    let mut tries: u32 = 0;
+    while accepted_opt.is_none() && tries < 10 {
+        if poller.wait(&mut evs, Some(1000)).is_err() {
+            return false;
+        }
+        if let Ok((srv_stream, _peer)) = listener.accept() {
+            let _ = srv_stream.set_nodelay(true);
+            if poller.add(srv_stream.raw_fd(), EPOLLIN, 103).is_err() {
+                return false;
+            }
+            accepted_opt = Some(srv_stream);
+        }
+        tries = tries.saturating_add(1);
+    }
+    let Some(server_stream) = accepted_opt else {
+        return false;
+    };
+
+    let mut wrote_client = false;
+    let mut w_tries: u32 = 0;
+    while !wrote_client && w_tries < 10 {
+        match client.write(b"hello-tcp") {
+            Ok(9) => wrote_client = true,
+            Err(err) if err == EAGAIN => {
+                let _ = poller.wait(&mut evs, Some(1000));
+            }
+            _ => return false,
+        }
+        w_tries = w_tries.saturating_add(1);
+    }
+    if !wrote_client {
+        return false;
+    }
+
+    let mut srv_buf = [0u8; 32];
+    let mut srv_got = false;
+    let mut r_tries: u32 = 0;
+    while !srv_got && r_tries < 10 {
+        let _ = poller.wait(&mut evs, Some(1000));
+        match server_stream.read(&mut srv_buf) {
+            Ok(9) => {
+                srv_got = &srv_buf[0..9] == b"hello-tcp";
+            }
+            Err(err) if err == EAGAIN => {}
+            _ => return false,
+        }
+        r_tries = r_tries.saturating_add(1);
+    }
+    if !srv_got {
+        return false;
+    }
+
+    if server_stream.write(b"ack-tcp") != Ok(7) {
+        return false;
+    }
+    if poller.modify(client.raw_fd(), EPOLLIN, 102).is_err() {
+        return false;
+    }
+
+    let mut cli_buf = [0u8; 32];
+    let mut cli_got = false;
+    let mut c_tries: u32 = 0;
+    while !cli_got && c_tries < 10 {
+        let _ = poller.wait(&mut evs, Some(1000));
+        match client.read(&mut cli_buf) {
+            Ok(7) => {
+                cli_got = &cli_buf[0..7] == b"ack-tcp";
+            }
+            Err(err) if err == EAGAIN => {}
+            _ => return false,
+        }
+        c_tries = c_tries.saturating_add(1);
+    }
+    let shutdown_ok = client.shutdown(SHUT_WR).is_ok();
+
+    cli_got && shutdown_ok
+}
+
+#[partial]
+#[never_panics]
+#[unconfined]
+fn report(ok: bool, name: &[u8]) -> bool {
+    if ok {
+        let _ = linux::write(1, b"PASS ");
+    } else {
+        let _ = linux::write(1, b"FAIL ");
+    }
+    let _ = linux::write(1, name);
+    let _ = linux::write(1, b"\n");
+    ok
+}
+
+#[unconfined]
+#[never_panics]
+fn main() -> u8 {
+    if !report(test_abi_roundtrips(), b"abi_roundtrips") {
+        1
+    } else if !report(test_token_roundtrips(), b"token_roundtrips") {
+        2
+    } else if !report(test_addr_helpers(), b"addr_helpers") {
+        3
+    } else if !report(
+        test_live_epoll_udp_eventfd_timerfd(),
+        b"live_epoll_udp_eventfd_timerfd",
+    ) {
+        4
+    } else if !report(test_live_epoll_tcp_loopback(), b"live_epoll_tcp_loopback") {
+        5
+    } else {
+        let _ = linux::write(1, b"ALL_PASSED 5/5\n");
+        0
+    }
+}

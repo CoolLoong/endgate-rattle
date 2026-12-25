@@ -1,0 +1,40 @@
+from Prim.Native.Nat use bit_and, bit_xor, suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.core.specs.Numbers.Bits use rotate_left, rotate_right
+from native.Bool use eqb
+from std.Bool use cond
+from std.List use List, [], ◌∷◌
+
+abbrev pub poly_ieee : ℕ
+poly_ieee = 0xedb88320
+
+abbrev pub poly_castagnoli : ℕ
+poly_castagnoli = 0x82f63b78
+
+abbrev pub crc32_step : ℕ → ℕ → ℕ
+crc32_step poly crc = cond (eqb (bit_and crc 1) 0) (crc / 2) (bit_xor (crc / 2) poly)
+
+abbrev pub crc32_bits : ℕ → ℕ → ℕ → ℕ
+crc32_bits _ zero crc = crc
+crc32_bits poly (suc k) crc = crc32_step poly (crc32_bits poly k crc)
+
+abbrev pub crc32_byte : ℕ → ℕ → ℕ → ℕ
+crc32_byte poly crc byte = crc32_bits poly 8 (bit_xor crc byte)
+
+abbrev pub crc32_update : ℕ → ℕ → List ℕ → ℕ
+crc32_update _ crc [] = crc
+crc32_update poly crc (b ∷ rest) = crc32_update poly (crc32_byte poly crc b) rest
+
+abbrev pub crc32_with_poly : ℕ → List ℕ → ℕ
+crc32_with_poly poly bytes = bit_xor (crc32_update poly 0xffffffff bytes) 0xffffffff
+
+abbrev pub crc32_ieee : List ℕ → ℕ
+crc32_ieee bytes = crc32_with_poly poly_ieee bytes
+
+abbrev pub crc32c : List ℕ → ℕ
+crc32c bytes = crc32_with_poly poly_castagnoli bytes
+
+abbrev pub mask_crc32c : ℕ → ℕ
+mask_crc32c crc = (rotate_right 32 crc 15 + 0xa282ead8) % 2 ^ 32
+
+abbrev pub unmask_crc32c : ℕ → ℕ
+unmask_crc32c masked = rotate_left 32 ((masked + 2 ^ 32 - 0xa282ead8) % 2 ^ 32) 15

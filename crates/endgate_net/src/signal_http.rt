@@ -1,0 +1,496 @@
+use core::str;
+use endgate_formats::push_u64_dec;
+
+ghost { from native.List use get_elem? };
+
+pub const PROBE_PATH: &str = "/v1/join";
+pub const MAX_MESSAGE: usize = 1024 * 1024;
+pub const TLS_REFUSAL: [u8; 7] = [0x15, 0x03, 0x01, 0x00, 0x02, 0x02, 0x28];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HttpSignalingError {
+    MalformedHttp,
+    SignalingRefused(u32),
+    HttpStatus(u16),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct SignalingRequest<'a> {
+    pub method: &'a str,
+    pub path: &'a str,
+    pub host: &'a str,
+    pub body: &'a [u8],
+}
+
+pub fn join_path(network_id: u64) -> String {
+    let mut s = String::from("/v1/join/");
+    push_u64_dec(&mut s, network_id);
+    s
+}
+
+pub fn probe_request(host: &str) -> Vec<u8> {
+    build_request("GET", host, PROBE_PATH, None)
+}
+
+pub fn offer_request(host: &str, network_id: u64, sdp: &str) -> Vec<u8> {
+    let path = join_path(network_id);
+    build_request("POST", host, path.as_str(), Some(("application/sdp", sdp)))
+}
+
+fn build_request(method: &str, host: &str, path: &str, body: Option<(&str, &str)>) -> Vec<u8> {
+    let mut out = String::from(method);
+    out.push_str(" ");
+    out.push_str(path);
+    out.push_str(" HTTP/1.1\r\nConnection: Keep-Alive\r\n");
+    match body {
+        Some((ct, b)) => {
+            out.push_str("Content-Type: ");
+            out.push_str(ct);
+            out.push_str("\r\nUser-Agent: libhttpclient/1.0.0.0\r\nContent-Length: ");
+            push_u64_dec(&mut out, b.as_bytes().len() as u64);
+            out.push_str("\r\nHost: ");
+            out.push_str(host);
+            out.push_str("\r\n\r\n");
+            out.push_str(b);
+        }
+        None => {
+            out.push_str("User-Agent: libhttpclient/1.0.0.0\r\nHost: ");
+            out.push_str(host);
+            out.push_str("\r\n\r\n");
+        }
+    }
+    let mut res = Vec::with_capacity(out.as_bytes().len());
+    res.extend_from_copies(out.as_bytes());
+    res
+}
+
+const fn ascii_lower(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+fn eq_ascii_ci_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    'ci_b: while i < a.len() {
+        if ascii_lower(a[i]) != ascii_lower(b[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn find_byte(b: &[u8], needle: u8) -> Option<usize>
+    ensures {
+        elim result [
+          | Some idx ↦ (idx < length b.now) × (get_elem? b.now idx ≡ Some needle)
+          | None ↦ ⊤
+        ]
+    }
+{
+    let mut i: usize = 0;
+    'fb: while i < b.len() {
+        if b[i] == needle {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_crlf_crlf(b: &[u8]) -> Option<usize>
+    ensures {
+        elim result [
+          | Some idx ↦ idx + 4 ≤ length b.now
+          | None ↦ ⊤
+        ]
+    }
+{
+    if b.len() < 4 {
+        return None;
+    }
+    let lim = b.len() - 3;
+    let mut i: usize = 0;
+    'fc4: while i < lim {
+        if b[i] == 13 && b[i + 1] == 10 && b[i + 2] == 13 && b[i + 3] == 10 {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_lf(b: &[u8]) -> Option<usize>
+    ensures {
+        elim result [
+          | Some idx ↦ idx + 1 ≤ length b.now
+          | None ↦ ⊤
+        ]
+    }
+{
+    let mut i: usize = 0;
+    'flf: while i < b.len() {
+        if b[i] == 10 {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn trim_ws_bytes<'a>(b: &'a [u8]) -> &'a [u8] {
+    let mut lo: usize = 0;
+    'tl: while lo < b.len() && (b[lo] == 32 || b[lo] == 9 || b[lo] == 13 || b[lo] == 10) {
+        lo += 1;
+    }
+    let mut hi: usize = b.len();
+    'tr: while hi > lo && (b[hi - 1] == 32 || b[hi - 1] == 9 || b[hi - 1] == 13 || b[hi - 1] == 10) {
+        hi -= 1;
+    }
+    &b[lo..hi]
+}
+
+fn trim_ws_str<'a>(s: &'a str) -> &'a str {
+    let _ = s.is_char_boundary(0);
+    let b = s.as_bytes();
+    let mut lo: usize = 0;
+    'tsl: while lo < b.len() && (b[lo] == 32 || b[lo] == 9 || b[lo] == 13 || b[lo] == 10) {
+        lo += 1;
+    }
+    let mut hi: usize = b.len();
+    'tsr: while hi > lo && (b[hi - 1] == 32 || b[hi - 1] == 9 || b[hi - 1] == 13 || b[hi - 1] == 10) {
+        hi -= 1;
+    }
+    let (p, _) = s.split_at(hi);
+    let (_, out) = p.split_at(lo);
+    out
+}
+
+fn parse_usize_dec(b: &[u8]) -> Option<usize> {
+    if b.is_empty() || b.len() > 20 {
+        return None;
+    }
+    let mut acc: usize = 0;
+    let mut i: usize = 0;
+    'pud: while i < b.len() {
+        let c = b[i];
+        if c < 48 || c > 57 {
+            return None;
+        }
+        let d = (c - 48) as usize;
+        let Some(mul) = acc.checked_mul(10) else {
+            return None;
+        };
+        let Some(add) = mul.checked_add(d) else {
+            return None;
+        };
+        acc = add;
+        i += 1;
+    }
+    Some(acc)
+}
+
+fn parse_u32_dec(b: &[u8]) -> Option<u32> {
+    if b.is_empty() || b.len() > 10 {
+        return None;
+    }
+    let mut acc: u64 = 0;
+    let mut i: usize = 0;
+    'pu32: while i < b.len() {
+        let c = b[i];
+        if c < 48 || c > 57 {
+            return None;
+        }
+        acc = acc * 10 + ((c - 48) as u64);
+        if acc > (u32::MAX as u64) {
+            return None;
+        }
+        i += 1;
+    }
+    Some(acc as u32)
+}
+
+fn parse_u16_dec(b: &[u8]) -> Option<u16> {
+    if b.is_empty() || b.len() > 5 {
+        return None;
+    }
+    let mut acc: u32 = 0;
+    let mut i: usize = 0;
+    'pu16: while i < b.len() {
+        let c = b[i];
+        if c < 48 || c > 57 {
+            return None;
+        }
+        acc = acc * 10 + ((c - 48) as u32);
+        if acc > 65535 {
+            return None;
+        }
+        i += 1;
+    }
+    Some(acc as u16)
+}
+
+fn head(raw: &[u8]) -> Option<(usize, Option<usize>)>
+    ensures {
+        elim result [
+          | Some pair ↦ pair.0 ≤ length raw.now
+          | None ↦ ⊤
+        ]
+    }
+{
+    let split = find_crlf_crlf(raw)?;
+    let hdr = &raw[0..split];
+    let mut pos: usize = 0;
+    let mut cl: Option<usize> = None;
+    'hscan: while pos < hdr.len() {
+        let rem = &hdr[pos..hdr.len()];
+        let (line_end, next_pos) = match find_lf(rem) {
+            Some(lf) => (pos + lf, pos + lf + 1),
+            None => (hdr.len(), hdr.len()),
+        };
+        let line = trim_ws_bytes(&hdr[pos..line_end]);
+        if let Some(colon) = find_byte(line, 58) {
+            let name = trim_ws_bytes(&line[0..colon]);
+            let val = trim_ws_bytes(&line[colon + 1..line.len()]);
+            if eq_ascii_ci_bytes(name, b"content-length") {
+                if cl.is_none() {
+                    let parsed = parse_usize_dec(val)?;
+                    if parsed > MAX_MESSAGE {
+                        return None;
+                    }
+                    cl = Some(parsed);
+                }
+            }
+        }
+        pos = next_pos;
+    }
+    Some((split + 4, cl))
+}
+
+pub fn response_complete(raw: &[u8]) -> bool {
+    match head(raw) {
+        Some((body, Some(len))) => raw.len() >= body.saturating_add(len),
+        _ => false,
+    }
+}
+
+pub fn response_complete_eof(raw: &[u8]) -> bool {
+    match head(raw) {
+        Some((body, Some(len))) => raw.len() >= body.saturating_add(len),
+        Some((_, None)) => true,
+        None => false,
+    }
+}
+
+pub fn request_length(raw: &[u8]) -> Option<usize> {
+    let (body, len) = head(raw)?;
+    let total = body.saturating_add(len.unwrap_or(0));
+    if total > MAX_MESSAGE {
+        return None;
+    }
+    Some(total)
+}
+
+pub fn request_complete(raw: &[u8]) -> bool {
+    match request_length(raw) {
+        Some(total) => raw.len() >= total,
+        None => false,
+    }
+}
+
+pub fn is_tls(raw: &[u8]) -> bool {
+    !raw.is_empty() && raw[0] == 0x16
+}
+
+fn split_once_ascii<'a>(s: &'a str, idx: usize) -> Option<(&'a str, &'a str)> {
+    if !s.is_char_boundary(idx) {
+        return None;
+    }
+    let (a, b_incl) = s.split_at(idx);
+    if !b_incl.is_char_boundary(1) {
+        return None;
+    }
+    let (_, b) = b_incl.split_at(1);
+    Some((a, b))
+}
+
+pub fn parse_request<'a>(raw: &'a [u8]) -> Result<SignalingRequest<'a>, HttpSignalingError> {
+    let Some((body_off, content_len)) = head(raw) else {
+        return Err(HttpSignalingError::MalformedHttp);
+    };
+    let head_bytes = &raw[0..body_off];
+    let Ok(head_str) = str::from_utf8(head_bytes) else {
+        return Err(HttpSignalingError::MalformedHttp);
+    };
+    let first_lf = match find_lf(head_bytes) {
+        Some(lf) => lf,
+        None => head_bytes.len(),
+    };
+    if !head_str.is_char_boundary(first_lf) {
+        return Err(HttpSignalingError::MalformedHttp);
+    }
+    let (first_line_raw, rest_hdr) = head_str.split_at(first_lf);
+    let first_line = trim_ws_str(first_line_raw);
+    let Some(sp1) = find_byte(first_line.as_bytes(), 32) else {
+        return Err(HttpSignalingError::MalformedHttp);
+    };
+    let Some((method, after1)) = split_once_ascii(first_line, sp1) else {
+        return Err(HttpSignalingError::MalformedHttp);
+    };
+    let target = match find_byte(after1.as_bytes(), 32) {
+        Some(sp2) => {
+            if !after1.is_char_boundary(sp2) {
+                return Err(HttpSignalingError::MalformedHttp);
+            }
+            let (t, _) = after1.split_at(sp2);
+            t
+        }
+        None => after1,
+    };
+    if method.is_empty() || target.is_empty() {
+        return Err(HttpSignalingError::MalformedHttp);
+    }
+    let path = match find_byte(target.as_bytes(), 63) {
+        Some(q) => {
+            if !target.is_char_boundary(q) {
+                return Err(HttpSignalingError::MalformedHttp);
+            }
+            let (p, _) = target.split_at(q);
+            p
+        }
+        None => target,
+    };
+
+    let mut host: &'a str = "";
+    let rb = rest_hdr.as_bytes();
+    let mut pos: usize = 0;
+    'host_s: while pos < rb.len() {
+        let rem = &rb[pos..rb.len()];
+        let (line_end, next_pos) = match find_lf(rem) {
+            Some(lf) => (pos + lf, pos + lf + 1),
+            None => (rb.len(), rb.len()),
+        };
+        if rest_hdr.is_char_boundary(pos) && rest_hdr.is_char_boundary(line_end) {
+            let (pref, _) = rest_hdr.split_at(line_end);
+            let (_, line) = pref.split_at(pos);
+            let lt = trim_ws_str(line);
+            if let Some(colon) = find_byte(lt.as_bytes(), 58) {
+                if let Some((k, v)) = split_once_ascii(lt, colon) {
+                    if eq_ascii_ci_bytes(trim_ws_bytes(k.as_bytes()), b"host") {
+                        host = trim_ws_str(v);
+                        break;
+                    }
+                }
+            }
+        }
+        pos = next_pos;
+    }
+
+    let body_end = match content_len {
+        Some(cl) => {
+            let end = body_off.saturating_add(cl);
+            if end > raw.len() {
+                return Err(HttpSignalingError::MalformedHttp);
+            }
+            end
+        }
+        None => raw.len(),
+    };
+    Ok(SignalingRequest {
+        method,
+        path,
+        host,
+        body: &raw[body_off..body_end],
+    })
+}
+
+pub fn response(status: u16, content_type: &str, body: &str) -> Vec<u8> {
+    let reason = if status == 200 {
+        "OK"
+    } else if status == 400 {
+        "Bad Request"
+    } else if status == 404 {
+        "Not Found"
+    } else if status == 503 {
+        "Service Unavailable"
+    } else {
+        "Error"
+    };
+    let mut s = String::from("HTTP/1.1 ");
+    push_u64_dec(&mut s, status as u64);
+    s.push_str(" ");
+    s.push_str(reason);
+    s.push_str("\r\nContent-Type: ");
+    s.push_str(content_type);
+    s.push_str("\r\nContent-Length: ");
+    push_u64_dec(&mut s, body.as_bytes().len() as u64);
+    s.push_str("\r\nConnection: close\r\n\r\n");
+    s.push_str(body);
+    let mut out = Vec::with_capacity(s.as_bytes().len());
+    out.extend_from_copies(s.as_bytes());
+    out
+}
+
+pub fn parse_response<'a>(raw: &'a [u8]) -> Result<(u16, &'a [u8]), HttpSignalingError> {
+    let Some((body_off, content_len)) = head(raw) else {
+        return Err(HttpSignalingError::MalformedHttp);
+    };
+    if body_off < 4 {
+        return Err(HttpSignalingError::MalformedHttp);
+    }
+    let split = body_off - 4;
+    let head_bytes = &raw[0..split];
+    let Ok(head_str) = str::from_utf8(head_bytes) else {
+        return Err(HttpSignalingError::MalformedHttp);
+    };
+    let first_lf = match find_lf(head_bytes) {
+        Some(lf) => lf,
+        None => head_bytes.len(),
+    };
+    if !head_str.is_char_boundary(first_lf) {
+        return Err(HttpSignalingError::MalformedHttp);
+    }
+    let (first_line_raw, _) = head_str.split_at(first_lf);
+    let first_line = trim_ws_str(first_line_raw);
+    let Some(sp1) = find_byte(first_line.as_bytes(), 32) else {
+        return Err(HttpSignalingError::MalformedHttp);
+    };
+    let Some((_, after1)) = split_once_ascii(first_line, sp1) else {
+        return Err(HttpSignalingError::MalformedHttp);
+    };
+    let code_bytes = match find_byte(after1.as_bytes(), 32) {
+        Some(sp2) => &after1.as_bytes()[0..sp2],
+        None => after1.as_bytes(),
+    };
+    let Some(status) = parse_u16_dec(code_bytes) else {
+        return Err(HttpSignalingError::MalformedHttp);
+    };
+    let body_end = match content_len {
+        Some(cl) => {
+            let end = body_off.saturating_add(cl);
+            if end > raw.len() {
+                return Err(HttpSignalingError::MalformedHttp);
+            }
+            end
+        }
+        None => raw.len(),
+    };
+    Ok((status, &raw[body_off..body_end]))
+}
+
+pub fn answer_sdp(raw: &[u8]) -> Result<String, HttpSignalingError> {
+    let (status, body) = parse_response(raw)?;
+    let trimmed = trim_ws_bytes(body);
+    if let Some(code) = parse_u32_dec(trimmed) {
+        return Err(HttpSignalingError::SignalingRefused(code));
+    }
+    if status < 200 || status >= 300 {
+        return Err(HttpSignalingError::HttpStatus(status));
+    }
+    let Ok(s) = str::from_utf8(trimmed) else {
+        return Err(HttpSignalingError::MalformedHttp);
+    };
+    Ok(String::from(s))
+}

@@ -1,0 +1,67 @@
+alias(
+    name = "endgate",
+    actual = "//crates/endgate_bin:endgate.o3",
+    visibility = ["//visibility:public"],
+)
+
+alias(
+    name = "dev",
+    actual = "//crates/endgate_bin:endgate",
+    tags = ["manual"],
+    visibility = ["//visibility:public"],
+)
+
+test_suite(
+    name = "all_tests",
+    tests = [
+        "//crates/endgate_auth/tests:auth_tests_test",
+        "//crates/endgate_crypto/tests/core:crypto_core_tests_test",
+        "//crates/endgate_crypto/tests/ecdsa:crypto_ecdsa_tests_test",
+        "//crates/endgate_crypto/tests/shader:crypto_shader_tests_test",
+        "//crates/endgate_crypto/tests/tls:crypto_tls_tests_test",
+        "//crates/endgate_formats/tests/compression:compression_tests_test",
+        "//crates/endgate_formats/tests/formats:formats_tests_test",
+        "//crates/endgate_formats/tests/logfmt:logfmt_tests_test",
+        "//crates/endgate_kernel/tests/config:kernel_config_tests_test",
+        "//crates/endgate_kernel/tests/limits:kernel_limits_tests_test",
+        "//crates/endgate_kernel/tests/replay:kernel_replay_tests_test",
+        "//crates/endgate_net/tests/nethernet:net_nethernet_tests_test",
+        "//crates/endgate_net/tests/tls:net_tls_tests_test",
+        "//crates/endgate_protocol/tests:protocol_tests_test",
+        "//crates/endgate_protocol_gen/tests:protocol_gen_tests_test",
+        "//crates/endgate_session/tests:session_tests_test",
+        "//crates/endgate_shell/tests/os:shell_os_tests_test",
+        "//crates/endgate_wire/tests:wire_tests_test",
+        "//test/cases/e2e:e2e_tests_test",
+        "//test/cases/replay:replay_tests_test",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+alias(
+    name = "benchmark",
+    actual = "//benchmark:bench",
+    tags = ["manual"],
+    visibility = ["//visibility:public"],
+)
+
+alias(
+    name = "bench",
+    actual = "//benchmark:bench",
+    tags = ["manual"],
+    visibility = ["//visibility:public"],
+)
+
+alias(
+    name = "stress",
+    actual = "//test/cases/stress:stress",
+    tags = ["manual"],
+    visibility = ["//visibility:public"],
+)
+
+alias(
+    name = "plugin_stress",
+    actual = "//test/cases/plugin_stress:plugin_stress",
+    tags = ["manual"],
+    visibility = ["//visibility:public"],
+)

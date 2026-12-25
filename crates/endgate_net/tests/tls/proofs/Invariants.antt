@@ -1,0 +1,11 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.net_tls_tests.crate.given use from_hex-given
+from RattleGenerated.Prelude use ◌-◌, ◌≤◌
+
+abbrev pub from_hex {𝓁} : from_hex-given {𝓁, _}
+from_hex = record {
+  hx = λ now. now.i ≤ now.pairs;
+  hx-measure = λ now. now.pairs - now.i;
+}

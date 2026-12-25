@@ -1,0 +1,305 @@
+#![targets("x86_64-linux")]
+#![never_panics]
+
+use endgate_kernel::{
+    ConfigError, DEFAULT_CONFIG, DEFAULT_PORT, PacketLimiterConfig, PingPassthroughMode,
+    PlayerInfoForwarding, ProxyConfig, ServerInfo, Transport, ValidationError, ValidationWarning,
+};
+use std::os::linux;
+
+#[total]
+fn test_server_info_parse() -> bool {
+    let basic = match ServerInfo::parse("lobby", "127.0.0.1:19133") {
+        Some(info) => {
+            info.get_name() == "lobby"
+                && info.get_address() == "127.0.0.1:19133"
+                && info.get_host() == "127.0.0.1"
+                && info.get_port() == 19133
+                && info.get_transport().is_none()
+        }
+        None => false,
+    };
+
+    let default_port = match ServerInfo::parse("hub", "play.example.com") {
+        Some(info) => info.get_host() == "play.example.com" && info.get_port() == DEFAULT_PORT,
+        None => false,
+    };
+
+    let nethernet = match ServerInfo::parse("nn", "nethernet://10.0.0.5:7551") {
+        Some(info) => {
+            info.get_host() == "10.0.0.5"
+                && info.get_port() == 7551
+                && info.get_transport() == Some(Transport::NetherNet)
+        }
+        None => false,
+    };
+
+    let raknet = match ServerInfo::parse("rn", "raknet://[::1]:19134") {
+        Some(info) => {
+            info.get_host() == "::1"
+                && info.get_port() == 19134
+                && info.get_transport() == Some(Transport::RakNet)
+        }
+        None => false,
+    };
+
+    let ipv6_noport = match ServerInfo::parse("v6", "[2001:db8::1]") {
+        Some(info) => info.get_host() == "2001:db8::1" && info.get_port() == DEFAULT_PORT,
+        None => false,
+    };
+
+    let bare_ipv6 = match ServerInfo::parse("barev6", "::1") {
+        Some(info) => info.get_host() == "::1" && info.get_port() == DEFAULT_PORT,
+        None => false,
+    };
+
+    let rejected = ServerInfo::parse("bad1", "tcp://127.0.0.1:19132").is_none()
+        && ServerInfo::parse("bad2", "127.0.0.1:0").is_none()
+        && ServerInfo::parse("bad3", "127.0.0.1:65536").is_none()
+        && ServerInfo::parse("bad4", "127.0.0.1:abc").is_none()
+        && ServerInfo::parse("bad5", ":19132").is_none()
+        && ServerInfo::parse("bad6", "[::1").is_none()
+        && ServerInfo::parse("bad7", "[::1]extra").is_none()
+        && ServerInfo::parse("bad8", "").is_none();
+
+    basic && default_port && nethernet && raknet && ipv6_noport && bare_ipv6 && rejected
+}
+
+#[total]
+fn test_default_config_and_validation() -> bool {
+    let Ok(cfg) = ProxyConfig::from_toml_str(DEFAULT_CONFIG) else {
+        return false;
+    };
+    let fields_ok = cfg.get_bind() == "[::]:19132"
+        && cfg.get_motd() == "Endgate Server"
+        && cfg.get_show_max_players() == 500
+        && cfg.is_online_mode()
+        && !cfg.is_online_mode_kick_existing_players()
+        && cfg.get_player_info_forwarding_mode() == PlayerInfoForwarding::Modern
+        && cfg.get_forwarding_key_file() == "keys/forwarding_key.pem"
+        && cfg.get_ping_passthrough() == PingPassthroughMode::Disabled
+        && cfg.is_enable_player_address_logging()
+        && !cfg.is_show_ping_requests()
+        && !cfg.get_ping_passthrough().enabled()
+        && !cfg.get_query().enabled
+        && cfg.get_query().port == 19132
+        && cfg.get_query().map.as_str() == "Endgate"
+        && !cfg.get_query().show_plugins
+        && cfg.get_packet_limiter_config()
+            == PacketLimiterConfig {
+                interval: 7,
+                pps: -1,
+                bytes: -1,
+                bytes_after_decompression: 5242880,
+            }
+        && cfg.lookup_server("lobby") == Some("127.0.0.1:19133")
+        && cfg.get_attempt_connection_order().len() == 1
+        && cfg.get_compression_threshold() == 256
+        && cfg.get_compression_level() == -1
+        && cfg.get_login_ratelimit() == 3000
+        && cfg.get_connect_timeout() == 5000
+        && cfg.get_read_timeout() == 30000
+        && !cfg.is_log_command_executions()
+        && cfg.is_log_player_connections()
+        && cfg.is_failover_on_unexpected_server_disconnect()
+        && cfg.is_announce_proxy_commands()
+        && cfg.get_command_rate_limit() == 50
+        && cfg.is_forward_commands_if_rate_limited()
+        && cfg.get_kick_after_rate_limited_commands() == 0
+        && !cfg.is_kick_on_command_rate_limit();
+
+    let fh_ok = match cfg.lookup_forced_host("LOBBY.Example.COM") {
+        Some(list) => list.len() == 1 && list[0].as_str() == "lobby",
+        None => false,
+    };
+
+    let report = cfg.validate();
+    let valid_ok = report.is_valid() && report.warnings.is_empty();
+
+    fields_ok && fh_ok && valid_ok
+}
+
+#[total]
+fn test_merge_overrides_and_forced_hosts() -> bool {
+    let empty_matches_base = match ProxyConfig::from_toml_str("") {
+        Ok(cfg) => cfg == ProxyConfig::default_base() && cfg.get_forced_hosts().is_empty(),
+        Err(_) => false,
+    };
+
+    let partial = "motd = \"Custom\"\nonline-mode = false\nplayer-info-forwarding-mode = \"none\"\nping-passthrough = \"Description\"\nenable-player-address-logging = false\n[query]\nenabled = true\nport = 25565\nmap = \"Hub\"\nshow-plugins = true\n[servers]\nsurvival = \"nethernet://10.0.0.2:19135\"\ntry = [\"survival\"]\n[forced-hosts]\n\"Play.Test.NET\" = \"survival\"\n[advanced]\nshow-ping-requests = true\nkick-after-rate-limited-commands = 5\n";
+    let partial_ok = match ProxyConfig::from_toml_str(partial) {
+        Ok(cfg) => {
+            let rep = cfg.validate();
+            cfg.get_bind() == "[::]:19132"
+                && cfg.get_motd() == "Custom"
+                && !cfg.is_online_mode()
+                && cfg.get_player_info_forwarding_mode() == PlayerInfoForwarding::None
+                && cfg.get_ping_passthrough() == PingPassthroughMode::Description
+                && cfg.get_ping_passthrough().enabled()
+                && !cfg.is_enable_player_address_logging()
+                && cfg.is_show_ping_requests()
+                && cfg.get_query().enabled
+                && cfg.get_query().port == 25565
+                && cfg.get_query().map.as_str() == "Hub"
+                && cfg.get_query().show_plugins
+                && cfg.lookup_server("lobby").is_none()
+                && cfg.lookup_server("survival") == Some("nethernet://10.0.0.2:19135")
+                && cfg.is_kick_on_command_rate_limit()
+                && match cfg.lookup_forced_host("play.test.net") {
+                    Some(l) => l.len() == 1 && l[0].as_str() == "survival",
+                    None => false,
+                }
+                && rep.is_valid()
+                && rep.warnings.len() == 2
+                && rep.warnings[0] == ValidationWarning::OfflineMode
+                && rep.warnings[1] == ValidationWarning::ForwardingDisabled
+        }
+        Err(_) => false,
+    };
+
+    let empty_servers_fallback = match ProxyConfig::from_toml_str("[servers]\n") {
+        Ok(cfg) => cfg.lookup_server("lobby") == Some("127.0.0.1:19133"),
+        Err(_) => false,
+    };
+
+    empty_matches_base && partial_ok && empty_servers_fallback
+}
+
+#[total]
+fn test_unknown_fields_and_type_errors() -> bool {
+    let unknown_root = ProxyConfig::from_toml_str("bogus = 1") == Err(ConfigError::UnknownField);
+    let unknown_adv =
+        ProxyConfig::from_toml_str("[advanced]\nunknown-flag = true\n") == Err(ConfigError::UnknownField);
+    let unknown_pp =
+        ProxyConfig::from_toml_str("ping-passthrough = \"mods\"\n") == Err(ConfigError::InvalidValue);
+    let unknown_fwd = ProxyConfig::from_toml_str("player-info-forwarding-mode = \"legacy\"\n")
+        == Err(ConfigError::InvalidValue);
+    let unknown_q =
+        ProxyConfig::from_toml_str("[query]\nextra = true\n") == Err(ConfigError::UnknownField);
+    let unknown_pl =
+        ProxyConfig::from_toml_str("[packet-limiter]\nextra = 1\n") == Err(ConfigError::UnknownField);
+    let bad_type = ProxyConfig::from_toml_str("online-mode = \"yes\"") == Err(ConfigError::TypeMismatch);
+    let out_of_range =
+        ProxyConfig::from_toml_str("show-max-players = 999999999999") == Err(ConfigError::IntOutOfRange);
+    let bad_toml = match ProxyConfig::from_toml_str("bind = [unclosed") {
+        Err(ConfigError::TomlParse(_)) => true,
+        _ => false,
+    };
+
+    unknown_root
+        && unknown_adv
+        && unknown_pp
+        && unknown_fwd
+        && unknown_q
+        && unknown_pl
+        && bad_type
+        && out_of_range
+        && bad_toml
+}
+
+#[total]
+fn test_validation_errors_and_restart_settings() -> bool {
+    let bad_cfg_str = "bind = \"\"\ntls-certificate = \"cert.pem\"\n[servers]\nbad = \"tcp://1.2.3.4:19132\"\ntry = [\"missing\"]\n[forced-hosts]\n\"empty.example\" = []\n\"bad.example\" = [\"ghost\"]\n[advanced]\ncompression-threshold = 70000\ncompression-level = 10\nlogin-ratelimit = -1\ncommand-rate-limit = -5\n";
+    let bad_ok = match ProxyConfig::from_toml_str(bad_cfg_str) {
+        Ok(cfg) => {
+            let rep = cfg.validate();
+            !rep.is_valid()
+                && rep.errors.len() == 10
+                && rep.errors[0] == ValidationError::EmptyBind
+                && rep.errors[1] == ValidationError::InvalidCompressionThreshold(70000)
+                && rep.errors[2] == ValidationError::InvalidCompressionLevel(10)
+                && rep.errors[3] == ValidationError::InvalidLoginRatelimit(-1)
+                && rep.errors[4] == ValidationError::InvalidCommandRateLimit(-5)
+                && rep.errors[5] == ValidationError::IncompleteTlsConfig
+        }
+        Err(_) => false,
+    };
+
+    let warn_cfg_str = "online-mode = false\nplayer-info-forwarding-mode = \"none\"\n[servers]\ntry = []\n[advanced]\ncompression-threshold = 0\ncompression-level = 0\n";
+    let warn_ok = match ProxyConfig::from_toml_str(warn_cfg_str) {
+        Ok(cfg) => {
+            let rep = cfg.validate();
+            rep.is_valid()
+                && rep.warnings.len() == 5
+                && rep.warnings[0] == ValidationWarning::OfflineMode
+                && rep.warnings[1] == ValidationWarning::ForwardingDisabled
+                && rep.warnings[2] == ValidationWarning::NoServersConfigured
+                && rep.warnings[3] == ValidationWarning::CompressionThresholdZero
+                && rep.warnings[4] == ValidationWarning::CompressionLevelZero
+        }
+        Err(_) => false,
+    };
+
+    let modern_offline_rejected = match ProxyConfig::from_toml_str("online-mode = false\n") {
+        Ok(cfg) => {
+            let rep = cfg.validate();
+            !rep.is_valid()
+                && rep.errors.len() == 1
+                && rep.errors[0] == ValidationError::ModernForwardingRequiresOnlineMode
+        }
+        Err(_) => false,
+    };
+
+    let restart_ok = match (
+        ProxyConfig::from_toml_str("bind = \"127.0.0.1:20000\"\nonline-mode = false\nplayer-info-forwarding-mode = \"none\"\ntls-certificate = \"a.pem\"\ntls-certificate-key = \"a.key\"\nmotd = \"Old\"\n"),
+        ProxyConfig::from_toml_str("bind = \"[::]:19132\"\nonline-mode = true\nmotd = \"New\"\n"),
+    ) {
+        (Ok(running), Ok(mut reloaded)) => {
+            reloaded.keep_restart_settings(&running);
+            reloaded.get_bind() == "127.0.0.1:20000"
+                && !reloaded.is_online_mode()
+                && reloaded.get_tls_certificate() == "a.pem"
+                && reloaded.get_tls_certificate_key() == "a.key"
+                && reloaded.get_motd() == "New"
+        }
+        _ => false,
+    };
+
+    bad_ok && warn_ok && modern_offline_rejected && restart_ok
+}
+
+#[unconfined]
+fn report(ok: bool, name: &[u8]) -> bool {
+    if ok {
+        let _ = linux::write(1, b"PASS ");
+    } else {
+        let _ = linux::write(1, b"FAIL ");
+    }
+    let _ = linux::write(1, name);
+    let _ = linux::write(1, b"\n");
+    ok
+}
+
+#[unconfined]
+#[never_panics]
+fn main() {
+    if !report(test_server_info_parse(), b"server_info_parse") {
+        linux::exit_group(1);
+    }
+    if !report(
+        test_default_config_and_validation(),
+        b"default_config_and_validation",
+    ) {
+        linux::exit_group(2);
+    }
+    if !report(
+        test_merge_overrides_and_forced_hosts(),
+        b"merge_overrides_and_forced_hosts",
+    ) {
+        linux::exit_group(3);
+    }
+    if !report(
+        test_unknown_fields_and_type_errors(),
+        b"unknown_fields_and_type_errors",
+    ) {
+        linux::exit_group(4);
+    }
+    if !report(
+        test_validation_errors_and_restart_settings(),
+        b"validation_errors_and_restart_settings",
+    ) {
+        linux::exit_group(5);
+    }
+    let _ = linux::write(1, b"ALL_PASSED 5/5\n");
+    linux::exit_group(0);
+}

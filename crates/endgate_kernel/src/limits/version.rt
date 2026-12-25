@@ -1,0 +1,79 @@
+use core::marker::Model;
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct ProxyVersion {
+    name: String,
+    vendor: String,
+    version: String,
+}
+
+impl Model for ProxyVersion {
+    ghost Value = { specs.ProxyVersionModel };
+    ghost ProxyVersion = {
+        λ name vendor version. record {
+            name = name;
+            vendor = vendor;
+            version = version;
+        }
+    };
+}
+
+fn str_to_string(text: &str) -> String
+    ensures { result ≡ text.now }
+{
+    let mut out = String::with_capacity(text.len());
+    out.push_str(text);
+    out
+}
+
+impl ProxyVersion {
+    pub fn new(name: &str, vendor: &str, version: &str) -> ProxyVersion
+        ensures {
+            result ≡ record {
+                name = name.now;
+                vendor = vendor.now;
+                version = version.now;
+            }
+        }
+    {
+        ProxyVersion {
+            name: str_to_string(name),
+            vendor: str_to_string(vendor),
+            version: str_to_string(version),
+        }
+    }
+
+    pub fn from_strings(name: String, vendor: String, version: String) -> ProxyVersion
+        ensures {
+            result ≡ record {
+                name = name;
+                vendor = vendor;
+                version = version;
+            }
+        }
+    {
+        ProxyVersion {
+            name,
+            vendor,
+            version,
+        }
+    }
+
+    pub fn get_name(&self) -> &str
+        ensures { result.now ≡ self.now.name }
+    {
+        self.name.as_str()
+    }
+
+    pub fn get_vendor(&self) -> &str
+        ensures { result.now ≡ self.now.vendor }
+    {
+        self.vendor.as_str()
+    }
+
+    pub fn get_version(&self) -> &str
+        ensures { result.now ≡ self.now.version }
+    {
+        self.version.as_str()
+    }
+}

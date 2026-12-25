@@ -1,0 +1,306 @@
+#![targets("x86_64-linux")]
+#![never_panics]
+
+use endgate_protocol_gen::consts;
+use endgate_protocol_gen::encode;
+use endgate_protocol_gen::ids;
+use endgate_protocol_gen::layouts::ScDataItemEntry_6ea63537491f;
+use endgate_protocol_gen::{
+    PacketClass, PacketView, ProtocolVersion, classify, read_commands,
+    read_request_network_settings, read_view, scan_packet, write_commands,
+};
+use endgate_wire::{
+    ActorRuntimeID, ActorUniqueID, BStr, Bytes, EntityMap, Patch, Reader, Scan, Uuid, Writer,
+    splice,
+};
+use std::os::linux;
+
+#[total]
+fn test_versions() -> bool {
+    let ok_2168 = ProtocolVersion::get_protocol_version(2168) == Some(ProtocolVersion::V2168)
+        && ProtocolVersion::V2168.get_protocol() == 2168
+        && ProtocolVersion::V2168.get_name().as_bytes() == b"1.26.40"
+        && ProtocolVersion::V2168.get_version_introduced_in().as_bytes() == b"1.26.40"
+        && ProtocolVersion::V2168.get_most_recent_supported_version().as_bytes() == b"1.26.40"
+        && ProtocolVersion::V2168.get_versions_supported_by().len() == 1;
+    let ok_2169 = ProtocolVersion::get_protocol_version(2169) == Some(ProtocolVersion::V2169)
+        && ProtocolVersion::V2169.get_protocol() == 2169
+        && ProtocolVersion::V2169.get_name().as_bytes() == b"1.26.45"
+        && ProtocolVersion::V2169.get_version_introduced_in().as_bytes() == b"1.26.45"
+        && ProtocolVersion::V2169.get_most_recent_supported_version().as_bytes() == b"1.26.45"
+        && ProtocolVersion::V2169.get_versions_supported_by().len() == 1;
+    let ok_2193 = ProtocolVersion::get_protocol_version(2193) == Some(ProtocolVersion::V2193)
+        && ProtocolVersion::V2193.get_protocol() == 2193
+        && ProtocolVersion::V2193.get_name().as_bytes() == b"1.26.50"
+        && ProtocolVersion::V2193.get_version_introduced_in().as_bytes() == b"1.26.50"
+        && ProtocolVersion::V2193.get_most_recent_supported_version().as_bytes() == b"1.26.50"
+        && ProtocolVersion::V2193.get_versions_supported_by().len() == 1;
+    let ok_2225 = ProtocolVersion::get_protocol_version(2225) == Some(ProtocolVersion::V2225)
+        && ProtocolVersion::V2225.get_protocol() == 2225
+        && ProtocolVersion::V2225.get_name().as_bytes() == b"1.26.60"
+        && ProtocolVersion::V2225.get_version_introduced_in().as_bytes() == b"1.26.60"
+        && ProtocolVersion::V2225.get_most_recent_supported_version().as_bytes() == b"1.26.60"
+        && ProtocolVersion::V2225.get_versions_supported_by().len() == 1;
+    let v2259_names = ProtocolVersion::V2259.get_versions_supported_by();
+    let ok_2259 = ProtocolVersion::get_protocol_version(2259) == Some(ProtocolVersion::V2259)
+        && ProtocolVersion::V2259.get_protocol() == 2259
+        && ProtocolVersion::V2259.get_name().as_bytes() == b"1.26.70"
+        && ProtocolVersion::V2259.get_version_introduced_in().as_bytes() == b"1.26.70"
+        && ProtocolVersion::V2259.get_most_recent_supported_version().as_bytes() == b"1.26.71"
+        && v2259_names.len() == 2
+        && v2259_names[0].as_bytes() == b"1.26.70"
+        && v2259_names[1].as_bytes() == b"1.26.71";
+    let ok_none = ProtocolVersion::get_protocol_version(999) == None;
+    ok_2168 && ok_2169 && ok_2193 && ok_2225 && ok_2259 && ok_none
+}
+
+#[total]
+fn test_data_item_key_filter() -> bool {
+    let map = EntityMap {
+        client_runtime: ActorRuntimeID(10),
+        client_unique: ActorUniqueID(100),
+        server_runtime: ActorRuntimeID(20),
+        server_unique: ActorUniqueID(200),
+    };
+    let mut w37 = Writer::new();
+    w37.uvarint32(37);
+    w37.uvarint32(7);
+    w37.u8(7);
+    w37.varint64(100);
+    let b37 = w37.into_bytes();
+    let mut r37 = Reader::new(&b37);
+    let mut p37: Vec<Patch> = Vec::new();
+    let ok37 = match ScDataItemEntry_6ea63537491f::scan(&mut r37, &map, &mut p37) {
+        Ok(()) => {
+            if p37.len() == 1 {
+                let spliced = splice(&b37, p37.as_slice());
+                let mut exp = Writer::new();
+                exp.uvarint32(37);
+                exp.uvarint32(7);
+                exp.u8(7);
+                exp.varint64(200);
+                spliced.as_slice() == exp.as_slice()
+            } else {
+                false
+            }
+        }
+        Err(_) => false,
+    };
+
+    let mut w37_nomatch = Writer::new();
+    w37_nomatch.uvarint32(37);
+    w37_nomatch.uvarint32(7);
+    w37_nomatch.u8(7);
+    w37_nomatch.varint64(555);
+    let b37_nm = w37_nomatch.into_bytes();
+    let mut r37_nm = Reader::new(&b37_nm);
+    let mut p37_nm: Vec<Patch> = Vec::new();
+    let ok37_nm = match ScDataItemEntry_6ea63537491f::scan(&mut r37_nm, &map, &mut p37_nm) {
+        Ok(()) => p37_nm.is_empty(),
+        Err(_) => false,
+    };
+
+    let mut w38 = Writer::new();
+    w38.uvarint32(38);
+    w38.uvarint32(7);
+    w38.u8(7);
+    w38.varint64(100);
+    let b38 = w38.into_bytes();
+    let mut r38 = Reader::new(&b38);
+    let mut p38: Vec<Patch> = Vec::new();
+    let ok38 = match ScDataItemEntry_6ea63537491f::scan(&mut r38, &map, &mut p38) {
+        Ok(()) => p38.is_empty(),
+        Err(_) => false,
+    };
+
+    ok37 && ok37_nm && ok38
+}
+
+#[total]
+fn test_encode_view_roundtrip() -> bool {
+    let rns = encode::encode_request_network_settings(ProtocolVersion::V2259, 2259);
+    let mut rr = Reader::new(&rns);
+    let ok_rns = match rr.uvarint32() {
+        Ok(id) => {
+            if id == ids::REQUEST_NETWORK_SETTINGS_PACKET {
+                let body = rns.slice_from(rr.position());
+                match read_request_network_settings(&body) {
+                    Ok(p) => p == 2259,
+                    Err(_) => false,
+                }
+            } else {
+                false
+            }
+        }
+        Err(_) => false,
+    };
+
+    let ns_2168 = encode::encode_network_settings(
+        ProtocolVersion::V2168,
+        256,
+        consts::compression_zlib(ProtocolVersion::V2168),
+    );
+    let ns_2259 = encode::encode_network_settings(
+        ProtocolVersion::V2259,
+        256,
+        consts::compression_zlib(ProtocolVersion::V2259),
+    );
+    let diff_ns = ns_2259.len() == ns_2168.len().saturating_add(1);
+
+    let mut r2259 = Reader::new(&ns_2259);
+    let ok_ns_view = match r2259.uvarint32() {
+        Ok(id) => {
+            let body = ns_2259.slice_from(r2259.position());
+            match read_view(ProtocolVersion::V2259, id, &body) {
+                Some(Ok(PacketView::NetworkSettings(v))) => {
+                    v.compression_threshold == 256 && v.compression_algorithm == 0
+                }
+                _ => false,
+            }
+        }
+        Err(_) => false,
+    };
+
+    let msg = BStr::from_str("kicked");
+    let disc = encode::encode_disconnect(ProtocolVersion::V2259, 5, &msg);
+    let mut rd = Reader::new(&disc);
+    let ok_disc = match rd.uvarint32() {
+        Ok(id) => {
+            let body = disc.slice_from(rd.position());
+            match read_view(ProtocolVersion::V2259, id, &body) {
+                Some(Ok(PacketView::Disconnect(v))) => {
+                    v.reason == 5
+                        && match v.messages_DisconnectPacketMessages_message {
+                            Some(m) => m == msg,
+                            None => false,
+                        }
+                }
+                _ => false,
+            }
+        }
+        Err(_) => false,
+    };
+
+    let be_2168 = encode::encode_boss_event_remove(ProtocolVersion::V2168, 42);
+    let be_2193 = encode::encode_boss_event_remove(ProtocolVersion::V2193, 42);
+    let mut rb1 = Reader::new(&be_2168);
+    let ok_be1 = match rb1.uvarint32() {
+        Ok(id) => {
+            let body = be_2168.slice_from(rb1.position());
+            match read_view(ProtocolVersion::V2168, id, &body) {
+                Some(Ok(PacketView::BossEvent(v))) => {
+                    v.boss_id == 42 && v.event_type == consts::boss_event_remove(ProtocolVersion::V2168)
+                }
+                _ => false,
+            }
+        }
+        Err(_) => false,
+    };
+    let mut rb2 = Reader::new(&be_2193);
+    let ok_be2 = match rb2.uvarint32() {
+        Ok(id) => {
+            let body = be_2193.slice_from(rb2.position());
+            match read_view(ProtocolVersion::V2193, id, &body) {
+                Some(Ok(PacketView::BossEvent(v))) => {
+                    v.boss_id == 42 && v.event_type == consts::boss_event_remove(ProtocolVersion::V2193)
+                }
+                _ => false,
+            }
+        }
+        Err(_) => false,
+    };
+
+    let ok_cls = classify(ProtocolVersion::V2259, ids::START_GAME_PACKET) == PacketClass::ControlId
+        && classify(ProtocolVersion::V2259, ids::MOVE_PLAYER_PACKET) == PacketClass::Id
+        && classify(ProtocolVersion::V2259, ids::DISCONNECT_PACKET) == PacketClass::Control;
+
+    let map = EntityMap {
+        client_runtime: ActorRuntimeID(10),
+        client_unique: ActorUniqueID(42),
+        server_runtime: ActorRuntimeID(20),
+        server_unique: ActorUniqueID(99),
+    };
+    let mut r_sc = Reader::new(&be_2168);
+    let ok_scan = match r_sc.uvarint32() {
+        Ok(id) => {
+            let body = be_2168.slice_from(r_sc.position());
+            let mut rb = Reader::new(&body);
+            let mut ps: Vec<Patch> = Vec::new();
+            match scan_packet(ProtocolVersion::V2168, id, &mut rb, &map, &mut ps) {
+                Some(Ok(())) => ps.len() == 1,
+                _ => false,
+            }
+        }
+        Err(_) => false,
+    };
+
+    let uuids: [Uuid; 1] = [Uuid {
+        most_significant_bits: 1,
+        least_significant_bits: 2,
+    }];
+    let pl = encode::encode_player_list_remove(ProtocolVersion::V2259, &uuids);
+    let mut rpl = Reader::new(&pl);
+    let ok_pl = match rpl.uvarint32() {
+        Ok(id) => {
+            let body = pl.slice_from(rpl.position());
+            match read_view(ProtocolVersion::V2259, id, &body) {
+                Some(Ok(PacketView::PlayerList(v))) => {
+                    v.entries.len() == 1 && v.entries[0].entries_RemoveEntry_uuid == Some(uuids[0])
+                }
+                _ => false,
+            }
+        }
+        Err(_) => false,
+    };
+
+    let mut cw = Writer::new();
+    cw.uvarint32(0);
+    cw.uvarint32(0);
+    cw.uvarint32(0);
+    cw.uvarint32(0);
+    cw.uvarint32(0);
+    cw.uvarint32(0);
+    cw.uvarint32(0);
+    cw.uvarint32(0);
+    let cbody = cw.into_bytes();
+    let ok_cmd = match read_commands(ProtocolVersion::V2259, &cbody) {
+        Ok(c) => {
+            let enc = write_commands(ProtocolVersion::V2259, &c);
+            let mut rc = Reader::new(&enc);
+            match rc.uvarint32() {
+                Ok(id) => id == ids::AVAILABLE_COMMANDS_PACKET && enc.slice_from(rc.position()) == cbody,
+                Err(_) => false,
+            }
+        }
+        Err(_) => false,
+    };
+
+    ok_rns && diff_ns && ok_ns_view && ok_disc && ok_be1 && ok_be2 && ok_cls && ok_scan && ok_pl && ok_cmd
+}
+
+#[unconfined]
+fn report(ok: bool, name: &[u8]) -> bool {
+    if ok {
+        let _ = linux::write(1, b"PASS ");
+    } else {
+        let _ = linux::write(1, b"FAIL ");
+    }
+    let _ = linux::write(1, name);
+    let _ = linux::write(1, b"\n");
+    ok
+}
+
+#[unconfined]
+#[never_panics]
+fn main() -> u8 {
+    if !report(test_versions(), b"versions") {
+        1
+    } else if !report(test_data_item_key_filter(), b"data_item_key_filter") {
+        2
+    } else if !report(test_encode_view_roundtrip(), b"encode_view_roundtrip") {
+        3
+    } else {
+        let _ = linux::write(1, b"ALL_PASSED 3/3\n");
+        0
+    }
+}

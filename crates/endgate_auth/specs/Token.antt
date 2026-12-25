@@ -1,0 +1,66 @@
+from Prim.Native.Nat use ℕ
+from Rattle.endgate_auth.specs.Jwt use bytes_eq, jwt_str_field
+from Rattle.endgate_auth.types use
+    jwt-JsonWebToken as JsonWebToken,
+    token-GameServerToken as GameServerToken
+from Rattle.endgate_formats.specs.Json use
+    json_as_array, json_as_str, json_object_get
+from Rattle.endgate_formats.types use json-JsonValue as JsonValue
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use none, some
+
+abbrev pub k_xid : List ℕ
+k_xid = [ 120, 105, 100 ]
+
+abbrev pub k_xname : List ℕ
+k_xname = [ 120, 110, 97, 109, 101 ]
+
+abbrev pub k_cpk : List ℕ
+k_cpk = [ 99, 112, 107 ]
+
+abbrev pub k_exp : List ℕ
+k_exp = [ 101, 120, 112 ]
+
+abbrev pub k_nbf : List ℕ
+k_nbf = [ 110, 98, 102 ]
+
+abbrev pub k_aud : List ℕ
+k_aud = [ 97, 117, 100 ]
+
+abbrev pub k_iss : List ℕ
+k_iss = [ 105, 115, 115 ]
+
+abbrev pub s_multiplayer_aud : List ℕ
+s_multiplayer_aud = [
+    97, 112, 105, 58, 47, 47, 97, 117, 116, 104, 45, 109, 105, 110, 101, 99, 114, 97, 102, 116,
+    45, 115, 101, 114, 118, 105, 99, 101, 115, 47, 109, 117, 108, 116, 105, 112, 108, 97, 121, 101,
+    114
+]
+
+abbrev pub parse_game_server_token : JsonWebToken → GameServerToken
+parse_game_server_token tok = record {
+  xuid = jwt_str_field tok.claims k_xid;
+  display_name = jwt_str_field tok.claims k_xname;
+  client_public_key = jwt_str_field tok.claims k_cpk;
+}
+
+abbrev pub aud_array_has_multiplayer : List JsonValue → Bool
+aud_array_has_multiplayer [] = false
+aud_array_has_multiplayer (x ∷ xs) =
+    cond (elim (json_as_str x) [ | none ↦ false | some s ↦ bytes_eq s s_multiplayer_aud ])
+      true
+      (aud_array_has_multiplayer xs)
+
+abbrev pub token_has_multiplayer_aud : JsonWebToken → Bool
+token_has_multiplayer_aud tok =
+    elim (json_object_get tok.claims k_aud) [
+      | none ↦ false
+      | some v ↦
+          cond (elim (json_as_str v) [ | none ↦ false | some s ↦ bytes_eq s s_multiplayer_aud ])
+            true
+            (elim (json_as_array v) [
+              | none ↦ false
+              | some items ↦ aud_array_has_multiplayer items
+            ])
+    ]

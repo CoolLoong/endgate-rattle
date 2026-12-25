@@ -1,0 +1,1223 @@
+#![targets("x86_64-linux")]
+#![total(derives)]
+#![never_panics]
+
+use endgate_crypto::Aes128GcmKey;
+use endgate_formats::{Compression, CompressionAlgorithm, batch, crc32c};
+use endgate_protocol::{
+    ActorRuntimeID, ActorUniqueID, Bytes, CMD_PERM_ALL, Clientbound, EntityMap, InjectSpec,
+    PacketClass, ProtocolVersion, RawPacket, RewriteOutcome, clientbound, encode,
+    first_join_start_game, ids, inject, plan_frame, read_commands, rewrite_frame, serverbound,
+    write_commands,
+};
+use endgate_session::{WorldState, build_put_world_frames, build_take_back_frames};
+use endgate_shell::monotonic_now_ns;
+use endgate_testkit::{
+    BackendConfig, CaptureFixture, DIR_C2S, DIR_S2C, TestBackend, TestClient, build_proxy_config,
+    contains_bytes, load_capture_fixture, make_p384_key, read_proc_status_kib,
+    start_proxy_with_capture, write_stdout, write_stdout_u64,
+};
+use std::os::linux;
+use std::thread;
+use std::time::Duration;
+
+const ALPHA_RID: u64 = 1;
+const ALPHA_UID: i64 = -8589934591;
+const ALT_RID: u64 = 7777;
+const ALT_UID: i64 = -7777777;
+const CRAFTING_DATA_PACKET: u32 = 52;
+const FEATURE_REGISTRY_PACKET: u32 = 191;
+
+#[total]
+fn is_static_join_s2c(pid: u32) -> bool {
+    pid == ids::PLAY_STATUS_PACKET
+        || pid == ids::SERVER_TO_CLIENT_HANDSHAKE_PACKET
+        || pid == ids::DISCONNECT_PACKET
+        || pid == ids::RESOURCE_PACKS_INFO_PACKET
+        || pid == ids::RESOURCE_PACK_STACK_PACKET
+        || pid == ids::START_GAME_PACKET
+        || pid == ids::TRANSFER_PACKET
+        || pid == ids::NETWORK_SETTINGS_PACKET
+        || pid == ids::AVAILABLE_ACTOR_IDENTIFIERS_PACKET
+        || pid == ids::BIOME_DEFINITION_LIST_PACKET
+        || pid == ids::ITEM_REGISTRY_PACKET
+        || pid == ids::DIMENSION_DATA_PACKET
+        || pid == ids::AVAILABLE_COMMANDS_PACKET
+        || pid == CRAFTING_DATA_PACKET
+        || pid == FEATURE_REGISTRY_PACKET
+        || pid == ids::CHANGE_DIMENSION_PACKET
+}
+
+#[total]
+fn is_skip_c2s(pid: u32) -> bool {
+    pid == ids::LOGIN_PACKET
+        || pid == ids::CLIENT_TO_SERVER_HANDSHAKE_PACKET
+        || pid == ids::RESOURCE_PACK_CLIENT_RESPONSE_PACKET
+        || pid == ids::REQUEST_NETWORK_SETTINGS_PACKET
+        || pid == ids::DISCONNECT_PACKET
+}
+
+#[partial]
+#[unconfined]
+fn write_kv_u64(k: &str, v: u64) {
+    write_stdout(k);
+    write_stdout_u64(v);
+}
+
+#[partial]
+#[unconfined]
+fn write_mib_per_s(bytes: u64, ns: u64) {
+    if ns == 0 {
+        write_stdout("0.0");
+        return;
+    }
+    let tenths = bytes
+        .saturating_mul(10_000_000_000u64)
+        / (ns.saturating_mul(1_048_576u64).max(1));
+    write_stdout_u64(tenths / 10);
+    write_stdout(".");
+    write_stdout_u64(tenths % 10);
+}
+
+#[partial]
+#[unconfined]
+fn sort_u64(vals: &mut Vec<u64>) {
+    let mut i: usize = 0;
+    while i < vals.len() {
+        let mut j = i.saturating_add(1);
+        while j < vals.len() && i < vals.len() {
+            if vals[j] < vals[i] {
+                let tmp = vals[i];
+                vals[i] = vals[j];
+                vals[j] = tmp;
+            }
+            j = j.saturating_add(1);
+        }
+        i = i.saturating_add(1);
+    }
+}
+
+#[partial]
+#[unconfined]
+fn percentile_u64(sorted: &[u64], num: usize, den: usize) -> u64 {
+    if sorted.is_empty() || den == 0 {
+        return 0;
+    }
+    let idx = sorted.len().saturating_sub(1).saturating_mul(num) / den;
+    if idx < sorted.len() {
+        sorted[idx]
+    } else {
+        sorted[sorted.len() - 1]
+    }
+}
+
+#[partial]
+#[unconfined]
+fn make_real_start_game(fx: &CaptureFixture, to_rid: u64, to_uid: i64) -> Option<Vec<u8>> {
+    let raw = fx.first_frame(DIR_S2C, ids::START_GAME_PACKET)?;
+    if to_rid == ALPHA_RID && to_uid == ALPHA_UID {
+        return Some(raw);
+    }
+    let v = ProtocolVersion::MAXIMUM_VERSION;
+    let pkt = RawPacket::parse(v, Bytes::from_vec(raw.clone())).ok()?;
+    let map = EntityMap {
+        client_runtime: ActorRuntimeID(to_rid),
+        client_unique: ActorUniqueID(to_uid),
+        server_runtime: ActorRuntimeID(ALPHA_RID),
+        server_unique: ActorUniqueID(ALPHA_UID),
+    };
+    match rewrite_frame(&pkt, &map) {
+        RewriteOutcome::Patched(b) => Some(b.into_vec()),
+        RewriteOutcome::Unchanged => Some(raw),
+        RewriteOutcome::Malformed(_) => None,
+    }
+}
+
+#[partial]
+#[unconfined]
+fn chunk_frames(frames: &[Vec<u8>], per_batch: usize) -> Vec<Vec<Vec<u8>>> {
+    let mut out: Vec<Vec<Vec<u8>>> = Vec::new();
+    let step = if per_batch == 0 { 1 } else { per_batch };
+    let mut i: usize = 0;
+    while i < frames.len() {
+        let mut b: Vec<Vec<u8>> = Vec::with_capacity(step);
+        let mut k: usize = 0;
+        while k < step && i < frames.len() {
+            b.push(frames[i].clone());
+            i = i.saturating_add(1);
+            k = k.saturating_add(1);
+        }
+        out.push(b);
+    }
+    out
+}
+
+#[partial]
+#[unconfined]
+fn sum_bytes(frames: &[Vec<u8>]) -> u64 {
+    let mut total: u64 = 0;
+    let mut i: usize = 0;
+    while i < frames.len() {
+        total = total.saturating_add(frames[i].len() as u64);
+        i += 1;
+    }
+    total
+}
+
+#[partial]
+#[unconfined]
+fn bench_compression_profile(
+    label: &str,
+    batches: &[Vec<Vec<u8>>],
+    raw_bytes: u64,
+    frame_count: u64,
+    comp: Option<Compression>,
+    rounds: usize,
+) {
+    let mut encoded: Vec<Vec<u8>> = Vec::with_capacity(batches.len());
+    let mut wire_bytes: u64 = 0;
+    let mut bi: usize = 0;
+    while bi < batches.len() {
+        if let Ok(w) = batch::encode(batches[bi].as_slice(), comp) {
+            wire_bytes = wire_bytes.saturating_add(w.len() as u64);
+            encoded.push(w);
+        }
+        bi += 1;
+    }
+
+    let t0 = monotonic_now_ns();
+    let mut enc_sink: u64 = 0;
+    let mut r: usize = 0;
+    while r < rounds {
+        let mut i: usize = 0;
+        while i < batches.len() {
+            if let Ok(w) = batch::encode(batches[i].as_slice(), comp) {
+                enc_sink = enc_sink.saturating_add(w.len() as u64);
+            }
+            i += 1;
+        }
+        r += 1;
+    }
+    let enc_ns = monotonic_now_ns().saturating_sub(t0);
+
+    let t1 = monotonic_now_ns();
+    let mut dec_sink: u64 = 0;
+    let mut r2: usize = 0;
+    while r2 < rounds {
+        let mut i: usize = 0;
+        while i < encoded.len() {
+            if let Ok(fr) = batch::decode(encoded[i].as_slice(), comp) {
+                dec_sink = dec_sink.saturating_add(fr.len() as u64);
+            }
+            i += 1;
+        }
+        r2 += 1;
+    }
+    let dec_ns = monotonic_now_ns().saturating_sub(t1);
+
+    let total_raw = raw_bytes.saturating_mul(rounds as u64);
+    let total_frames = frame_count.saturating_mul(rounds as u64).max(1);
+    let ratio_pct = wire_bytes.saturating_mul(100) / raw_bytes.max(1);
+
+    write_stdout("  ");
+    write_stdout(label);
+    write_kv_u64(" wire_kib=", wire_bytes / 1024);
+    write_kv_u64(" ratio_pct=", ratio_pct);
+    write_kv_u64(" enc_ns_per_frame=", enc_ns / total_frames);
+    write_stdout(" enc_mib_s=");
+    write_mib_per_s(total_raw, enc_ns);
+    write_kv_u64(" dec_ns_per_frame=", dec_ns / total_frames);
+    write_stdout(" dec_mib_s=");
+    write_mib_per_s(total_raw, dec_ns);
+    write_kv_u64(" sink=", (enc_sink ^ dec_sink) & 0xff);
+    write_stdout("\n");
+}
+
+#[derive(Clone, Copy)]
+struct PidStat {
+    pid: u32,
+    dir: u8,
+    bytes: u64,
+    ns_per_frame: u64,
+    rewritten: bool,
+}
+
+#[partial]
+#[unconfined]
+fn sort_pid_stats_desc(stats: &mut Vec<PidStat>) {
+    let mut i: usize = 0;
+    while i < stats.len() {
+        let mut j = i.saturating_add(1);
+        while j < stats.len() && i < stats.len() {
+            if stats[j].ns_per_frame > stats[i].ns_per_frame {
+                let tmp = stats[i];
+                stats[i] = stats[j];
+                stats[j] = tmp;
+            }
+            j = j.saturating_add(1);
+        }
+        i = i.saturating_add(1);
+    }
+}
+
+#[partial]
+#[unconfined]
+fn run_micro_hotspot_profile(fx: &CaptureFixture) {
+    let v = ProtocolVersion::MAXIMUM_VERSION;
+    let emap = EntityMap {
+        client_runtime: ActorRuntimeID(ALT_RID),
+        client_unique: ActorUniqueID(ALT_UID),
+        server_runtime: ActorRuntimeID(ALPHA_RID),
+        server_unique: ActorUniqueID(ALPHA_UID),
+    };
+
+    let mut all_s2c: Vec<Vec<u8>> = Vec::new();
+    let mut gp_s2c: Vec<Vec<u8>> = Vec::new();
+    let mut gp_c2s: Vec<Vec<u8>> = Vec::new();
+    let mut i: usize = 0;
+    while i < fx.frames.len() {
+        let f = &fx.frames[i];
+        match f.dir {
+            DIR_S2C => {
+                all_s2c.push(f.raw_frame.clone());
+                if !is_static_join_s2c(f.packet_id) {
+                    gp_s2c.push(f.raw_frame.clone());
+                }
+            }
+            DIR_C2S => {
+                if !is_skip_c2s(f.packet_id) {
+                    gp_c2s.push(f.raw_frame.clone());
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    let all_s2c_bytes = sum_bytes(all_s2c.as_slice());
+    let gp_s2c_bytes = sum_bytes(gp_s2c.as_slice());
+    let gp_c2s_bytes = sum_bytes(gp_c2s.as_slice());
+
+    write_stdout("=== PART 1: REAL-FIXTURE PIPELINE HOTSPOT PROFILE (O3) ===\n");
+    write_kv_u64("dataset all_s2c_frames=", all_s2c.len() as u64);
+    write_kv_u64(" all_s2c_kib=", all_s2c_bytes / 1024);
+    write_kv_u64(" gameplay_s2c_frames=", gp_s2c.len() as u64);
+    write_kv_u64(" gameplay_s2c_kib=", gp_s2c_bytes / 1024);
+    write_kv_u64(" gameplay_c2s_frames=", gp_c2s.len() as u64);
+    write_kv_u64(" gameplay_c2s_bytes=", gp_c2s_bytes);
+    write_stdout("\n");
+
+    let gp_s2c_batches = chunk_frames(gp_s2c.as_slice(), 8);
+    let all_s2c_batches = chunk_frames(all_s2c.as_slice(), 8);
+    let gp_c2s_batches = chunk_frames(gp_c2s.as_slice(), 4);
+
+    write_stdout("\n[1A] Batch Codec (8-frame batches gameplay_s2c / all_s2c, 4-frame gameplay_c2s)\n");
+    bench_compression_profile(
+        "gp_s2c  zlib_l6",
+        gp_s2c_batches.as_slice(),
+        gp_s2c_bytes,
+        gp_s2c.len() as u64,
+        Some(Compression::new(CompressionAlgorithm::Zlib, 256, 6)),
+        80,
+    );
+    bench_compression_profile(
+        "gp_s2c  zlib_l1",
+        gp_s2c_batches.as_slice(),
+        gp_s2c_bytes,
+        gp_s2c.len() as u64,
+        Some(Compression::new(CompressionAlgorithm::Zlib, 256, 1)),
+        80,
+    );
+    bench_compression_profile(
+        "gp_s2c  snappy ",
+        gp_s2c_batches.as_slice(),
+        gp_s2c_bytes,
+        gp_s2c.len() as u64,
+        Some(Compression::new(CompressionAlgorithm::Snappy, 256, 6)),
+        200,
+    );
+    bench_compression_profile(
+        "gp_s2c  none   ",
+        gp_s2c_batches.as_slice(),
+        gp_s2c_bytes,
+        gp_s2c.len() as u64,
+        Some(Compression::new(CompressionAlgorithm::None, 256, 0)),
+        400,
+    );
+    bench_compression_profile(
+        "all_s2c zlib_l6",
+        all_s2c_batches.as_slice(),
+        all_s2c_bytes,
+        all_s2c.len() as u64,
+        Some(Compression::new(CompressionAlgorithm::Zlib, 256, 6)),
+        12,
+    );
+    bench_compression_profile(
+        "all_s2c zlib_l1",
+        all_s2c_batches.as_slice(),
+        all_s2c_bytes,
+        all_s2c.len() as u64,
+        Some(Compression::new(CompressionAlgorithm::Zlib, 256, 1)),
+        12,
+    );
+    bench_compression_profile(
+        "all_s2c snappy ",
+        all_s2c_batches.as_slice(),
+        all_s2c_bytes,
+        all_s2c.len() as u64,
+        Some(Compression::new(CompressionAlgorithm::Snappy, 256, 6)),
+        40,
+    );
+    bench_compression_profile(
+        "gp_c2s  zlib_l6",
+        gp_c2s_batches.as_slice(),
+        gp_c2s_bytes,
+        gp_c2s.len() as u64,
+        Some(Compression::new(CompressionAlgorithm::Zlib, 256, 6)),
+        500,
+    );
+
+    write_stdout("\n[1B] Per-Frame Session Hot Path (Bytes wrap/copy, plan, rewrite_frame, view+world)\n");
+    let rounds_gp: usize = 400;
+    let total_gp = (gp_s2c.len() as u64).saturating_mul(rounds_gp as u64).max(1);
+
+    let t_wrap0 = monotonic_now_ns();
+    let mut wrap_sink: u64 = 0;
+    let mut r: usize = 0;
+    while r < rounds_gp {
+        let mut fi: usize = 0;
+        while fi < gp_s2c.len() {
+            let b = Bytes::from_vec(gp_s2c[fi].clone());
+            let v_out = b.into_vec();
+            wrap_sink = wrap_sink.saturating_add(v_out.len() as u64);
+            fi += 1;
+        }
+        r += 1;
+    }
+    let wrap_ns = monotonic_now_ns().saturating_sub(t_wrap0);
+
+    let mut gp_s2c_bytes_vec: Vec<Bytes> = Vec::with_capacity(gp_s2c.len());
+    let mut gi: usize = 0;
+    while gi < gp_s2c.len() {
+        gp_s2c_bytes_vec.push(Bytes::from_vec(gp_s2c[gi].clone()));
+        gi += 1;
+    }
+
+    let t_plan0 = monotonic_now_ns();
+    let mut plan_sink: u64 = 0;
+    let mut r2: usize = 0;
+    while r2 < rounds_gp {
+        let mut fi: usize = 0;
+        while fi < gp_s2c_bytes_vec.len() {
+            if let Ok(p) = plan_frame(v, &gp_s2c_bytes_vec[fi]) {
+                plan_sink = plan_sink.saturating_add(p.id as u64);
+            }
+            fi += 1;
+        }
+        r2 += 1;
+    }
+    let plan_ns = monotonic_now_ns().saturating_sub(t_plan0);
+
+    let mut rw_pass_ns: u64 = 0;
+    let mut rw_id_ns: u64 = 0;
+    let mut rw_ctrl_ns: u64 = 0;
+    let mut rw_ctrlid_ns: u64 = 0;
+    let mut rw_pass_n: u64 = 0;
+    let mut rw_id_n: u64 = 0;
+    let mut rw_ctrl_n: u64 = 0;
+    let mut rw_ctrlid_n: u64 = 0;
+    let mut pid_stats: Vec<PidStat> = Vec::with_capacity(fx.frames.len());
+    let mut fi: usize = 0;
+    while fi < fx.frames.len() {
+        let f = &fx.frames[fi];
+        let b = Bytes::from_vec(f.raw_frame.clone());
+        let cls = match plan_frame(v, &b) {
+            Ok(p) => p.class,
+            Err(_) => PacketClass::Pass,
+        };
+        let iters: usize = if f.raw_frame.len() > 32768 { 20 } else { 200 };
+        let mut rewritten = false;
+        let ts0 = monotonic_now_ns();
+        let mut k: usize = 0;
+        while k < iters {
+            if let Ok(rp) = RawPacket::parse(v, b.clone()) {
+                match rewrite_frame(&rp, &emap) {
+                    RewriteOutcome::Patched(_) => rewritten = true,
+                    _ => {}
+                }
+            }
+            k += 1;
+        }
+        let dt = monotonic_now_ns().saturating_sub(ts0);
+        let avg = dt / (iters as u64).max(1);
+        match cls {
+            PacketClass::Pass => {
+                rw_pass_ns = rw_pass_ns.saturating_add(avg);
+                rw_pass_n = rw_pass_n.saturating_add(1);
+            }
+            PacketClass::Id => {
+                rw_id_ns = rw_id_ns.saturating_add(avg);
+                rw_id_n = rw_id_n.saturating_add(1);
+            }
+            PacketClass::Control => {
+                rw_ctrl_ns = rw_ctrl_ns.saturating_add(avg);
+                rw_ctrl_n = rw_ctrl_n.saturating_add(1);
+            }
+            PacketClass::ControlId => {
+                rw_ctrlid_ns = rw_ctrlid_ns.saturating_add(avg);
+                rw_ctrlid_n = rw_ctrlid_n.saturating_add(1);
+            }
+        }
+        pid_stats.push(PidStat {
+            pid: f.packet_id,
+            dir: f.dir,
+            bytes: f.raw_frame.len() as u64,
+            ns_per_frame: avg,
+            rewritten,
+        });
+        fi += 1;
+    }
+
+    let t_view0 = monotonic_now_ns();
+    let mut world = WorldState::new();
+    let mut view_hits: u64 = 0;
+    let mut r3: usize = 0;
+    while r3 < rounds_gp {
+        let mut vi: usize = 0;
+        while vi < gp_s2c_bytes_vec.len() {
+            if let Ok(p) = plan_frame(v, &gp_s2c_bytes_vec[vi]) {
+                if p.class == PacketClass::Control || p.class == PacketClass::ControlId {
+                    if let Ok(rp) = RawPacket::parse(v, gp_s2c_bytes_vec[vi].clone()) {
+                        if let Some(Ok(cb)) = clientbound(v, &rp) {
+                            world.track(&cb, ActorRuntimeID(ALPHA_RID), Some(8));
+                            view_hits = view_hits.saturating_add(1);
+                        }
+                    }
+                }
+            }
+            vi += 1;
+        }
+        r3 += 1;
+    }
+    let view_ns = monotonic_now_ns().saturating_sub(t_view0);
+
+    let mut gp_c2s_bytes_vec: Vec<Bytes> = Vec::with_capacity(gp_c2s.len());
+    let mut ci: usize = 0;
+    while ci < gp_c2s.len() {
+        gp_c2s_bytes_vec.push(Bytes::from_vec(gp_c2s[ci].clone()));
+        ci += 1;
+    }
+    let t_sb0 = monotonic_now_ns();
+    let mut sb_hits: u64 = 0;
+    let mut r4: usize = 0;
+    while r4 < rounds_gp {
+        let mut si: usize = 0;
+        while si < gp_c2s_bytes_vec.len() {
+            if let Ok(p) = plan_frame(v, &gp_c2s_bytes_vec[si]) {
+                if p.class == PacketClass::Control || p.class == PacketClass::ControlId {
+                    if let Ok(rp) = RawPacket::parse(v, gp_c2s_bytes_vec[si].clone()) {
+                        if let Some(Ok(_)) = serverbound(v, &rp) {
+                            sb_hits = sb_hits.saturating_add(1);
+                        }
+                    }
+                }
+            }
+            si += 1;
+        }
+        r4 += 1;
+    }
+    let sb_ns = monotonic_now_ns().saturating_sub(t_sb0);
+
+    write_kv_u64("  bytes_clone+arc+into_vec ns_per_frame=", wrap_ns / total_gp);
+    write_stdout(" copy_mib_s=");
+    write_mib_per_s(gp_s2c_bytes.saturating_mul(rounds_gp as u64), wrap_ns);
+    write_kv_u64(" sink=", wrap_sink & 0xff);
+    write_stdout("\n");
+
+    write_kv_u64("  plan_frame               ns_per_frame=", plan_ns / total_gp);
+    write_kv_u64(" sink=", plan_sink & 0xff);
+    write_stdout("\n");
+
+    write_kv_u64("  rewrite_frame Pass      avg_ns=", rw_pass_ns / rw_pass_n.max(1));
+    write_kv_u64(" (n=", rw_pass_n);
+    write_kv_u64(")  Id avg_ns=", rw_id_ns / rw_id_n.max(1));
+    write_kv_u64(" (n=", rw_id_n);
+    write_kv_u64(")  Control avg_ns=", rw_ctrl_ns / rw_ctrl_n.max(1));
+    write_kv_u64(" (n=", rw_ctrl_n);
+    write_kv_u64(")  ControlId avg_ns=", rw_ctrlid_ns / rw_ctrlid_n.max(1));
+    write_kv_u64(" (n=", rw_ctrlid_n);
+    write_stdout(")\n");
+
+    write_kv_u64("  s2c clientbound+track    ns_per_gp_frame=", view_ns / total_gp);
+    write_kv_u64(" ns_per_ctrl_hit=", view_ns / view_hits.max(1));
+    write_stdout("\n");
+
+    let total_c2s = (gp_c2s.len() as u64).saturating_mul(rounds_gp as u64).max(1);
+    write_kv_u64("  c2s serverbound          ns_per_gp_frame=", sb_ns / total_c2s);
+    write_kv_u64(" ns_per_ctrl_hit=", sb_ns / sb_hits.max(1));
+    write_stdout("\n");
+
+    sort_pid_stats_desc(&mut pid_stats);
+    write_stdout("\n[1C] Top 12 Slowest Real Frames in rewrite_frame (non-identity EntityMap)\n");
+    let mut ti: usize = 0;
+    while ti < 12 && ti < pid_stats.len() {
+        let s = pid_stats[ti];
+        write_stdout("  #");
+        write_stdout_u64((ti as u64).saturating_add(1));
+        write_stdout(if s.dir == DIR_S2C { " S2C " } else { " C2S " });
+        write_kv_u64("pid=", s.pid as u64);
+        write_kv_u64(" bytes=", s.bytes);
+        write_kv_u64(" ns=", s.ns_per_frame);
+        write_stdout(if s.rewritten { " patched=yes\n" } else { " patched=no\n" });
+        ti += 1;
+    }
+
+    write_stdout("\n[1D] Heavy Join/Switch Real Packet Operations\n");
+    if let Some(sg_raw) = fx.first_frame(DIR_S2C, ids::START_GAME_PACKET) {
+        let sg_b = Bytes::from_vec(sg_raw.clone());
+        let iters: usize = 100;
+        let t0 = monotonic_now_ns();
+        let mut sg_view = None;
+        let mut k: usize = 0;
+        while k < iters {
+            if let Ok(rp) = RawPacket::parse(v, sg_b.clone()) {
+                if let Some(Ok(Clientbound::StartGame(sg))) = clientbound(v, &rp) {
+                    let _ = first_join_start_game(&rp, sg.seed_span, sg.client_side_generation_span);
+                    sg_view = Some(sg);
+                }
+            }
+            k += 1;
+        }
+        let dt = monotonic_now_ns().saturating_sub(t0);
+        write_kv_u64("  StartGame parse+patch (", sg_raw.len() as u64);
+        write_kv_u64("B) us=", dt / ((iters as u64) * 1000));
+        write_stdout("\n");
+
+        if let Some(ref sg) = sg_view {
+            let t_tb0 = monotonic_now_ns();
+            let mut tb_frames: u64 = 0;
+            let mut k2: usize = 0;
+            while k2 < 500 {
+                let tb = build_take_back_frames(v, &world, ActorRuntimeID(ALT_RID));
+                let pw = build_put_world_frames(v, sg);
+                tb_frames = tb_frames
+                    .saturating_add(tb.len() as u64)
+                    .saturating_add(pw.len() as u64);
+                k2 += 1;
+            }
+            let dt_tb = monotonic_now_ns().saturating_sub(t_tb0);
+            write_kv_u64("  WorldState teardown+put_world us=", dt_tb / (500 * 1000));
+            write_kv_u64(" frames=", tb_frames / 500);
+            write_stdout("\n");
+        }
+    }
+
+    if let Some(cmd_raw) = fx.first_frame(DIR_S2C, ids::AVAILABLE_COMMANDS_PACKET) {
+        let cmd_b = Bytes::from_vec(cmd_raw.clone());
+        if let Ok(rp) = RawPacket::parse(v, cmd_b) {
+            let body = rp.body();
+            let spec = InjectSpec {
+                builtin_mask: CMD_PERM_ALL,
+                server_names_sorted: {
+                    let mut sv = Vec::with_capacity(2);
+                    sv.push(String::from("hub"));
+                    sv.push(String::from("lobby"));
+                    sv
+                },
+                plugin_commands: Vec::new(),
+            };
+            let iters: usize = 20;
+            let mut read_ns: u64 = 0;
+            let mut inj_ns: u64 = 0;
+            let mut write_ns: u64 = 0;
+            let mut out_len: u64 = 0;
+            let mut k: usize = 0;
+            while k < iters {
+                let a = monotonic_now_ns();
+                let parsed = read_commands(v, body);
+                let b = monotonic_now_ns();
+                read_ns = read_ns.saturating_add(b.saturating_sub(a));
+                if let Ok(mut cmds) = parsed {
+                    let c = monotonic_now_ns();
+                    inject(&mut cmds, &spec);
+                    let d = monotonic_now_ns();
+                    inj_ns = inj_ns.saturating_add(d.saturating_sub(c));
+                    let out = write_commands(v, &cmds);
+                    let e = monotonic_now_ns();
+                    write_ns = write_ns.saturating_add(e.saturating_sub(d));
+                    out_len = out.len() as u64;
+                }
+                k += 1;
+            }
+            write_kv_u64("  AvailableCommands (", cmd_raw.len() as u64);
+            write_kv_u64("B -> ", out_len);
+            write_kv_u64("B) read_us=", read_ns / ((iters as u64) * 1000));
+            write_kv_u64(" inject_us=", inj_ns / ((iters as u64) * 1000));
+            write_kv_u64(" write_us=", write_ns / ((iters as u64) * 1000));
+            write_kv_u64(
+                " total_us=",
+                read_ns.saturating_add(inj_ns).saturating_add(write_ns) / ((iters as u64) * 1000),
+            );
+            write_stdout("\n");
+        }
+    }
+
+    write_stdout("\n[1E] Transport Crypto & SCTP CRC32C (1200B MTU chunks, 4 MiB stream)\n");
+    let gcm_key = Aes128GcmKey::new(&[0x5au8; 16]);
+    let nonce = [0x11u8; 12];
+    let aad = [0x22u8; 13];
+    let mut chunk = [0x33u8; 1200];
+    let mtu_iters: usize = 3500;
+    let total_mtu_bytes = (chunk.len() as u64).saturating_mul(mtu_iters as u64);
+
+    let t_s0 = monotonic_now_ns();
+    let mut last_tag = [0u8; 16];
+    let mut k: usize = 0;
+    while k < mtu_iters {
+        last_tag = gcm_key.seal_in_place(&nonce, &aad, &mut chunk);
+        let _ = gcm_key.open_in_place(&nonce, &aad, &mut chunk, &last_tag);
+        k += 1;
+    }
+    let dt_gcm = monotonic_now_ns().saturating_sub(t_s0);
+
+    let t_c0 = monotonic_now_ns();
+    let mut crc_sink: u32 = 0;
+    let mut kc: usize = 0;
+    while kc < mtu_iters.saturating_mul(2) {
+        crc_sink ^= crc32c(&chunk);
+        kc += 1;
+    }
+    let dt_crc = monotonic_now_ns().saturating_sub(t_c0);
+
+    write_stdout("  aes128_gcm seal+open (per direction) mib_s=");
+    write_mib_per_s(total_mtu_bytes.saturating_mul(2), dt_gcm);
+    write_kv_u64(" ns_per_1200B=", dt_gcm / (mtu_iters as u64).saturating_mul(2).max(1));
+    write_kv_u64(" tag0=", last_tag[0] as u64);
+    write_stdout("\n");
+    write_stdout("  sctp crc32c                          mib_s=");
+    write_mib_per_s(total_mtu_bytes.saturating_mul(2), dt_crc);
+    write_kv_u64(" ns_per_1200B=", dt_crc / (mtu_iters as u64).saturating_mul(2).max(1));
+    write_kv_u64(" crc0=", (crc_sink & 0xff) as u64);
+    write_stdout("\n");
+}
+
+#[partial]
+#[unconfined]
+fn run_live_flood_tier(
+    fx: &CaptureFixture,
+    n_clients: usize,
+    rounds_per_tier: usize,
+    seed_base: u8,
+) -> bool {
+    let v = ProtocolVersion::MAXIMUM_VERSION;
+    let comp = Some(Compression::new(CompressionAlgorithm::Zlib, 256, -1));
+    let Some(sk1) = make_p384_key(seed_base) else {
+        return false;
+    };
+    let Some(sk2) = make_p384_key(seed_base.wrapping_add(1)) else {
+        return false;
+    };
+    let item_reg = fx.first_frame(DIR_S2C, ids::ITEM_REGISTRY_PACKET);
+    let dim_data = fx.first_frame(DIR_S2C, ids::DIMENSION_DATA_PACKET);
+
+    let mut lobby_cfg = BackendConfig::simple("lobby", sk1, ALT_RID, ALT_UID, 0, seed_base.wrapping_add(2));
+    lobby_cfg.echo_text = false;
+    lobby_cfg.record_inbox = false;
+    lobby_cfg.start_game_raw = make_real_start_game(fx, ALT_RID, ALT_UID);
+    lobby_cfg.item_registry_raw = item_reg.clone();
+    if let Some(ref dd) = dim_data {
+        lobby_cfg.extra_join_raw.push(dd.clone());
+    }
+
+    let mut hub_cfg = BackendConfig::simple("hub", sk2, ALPHA_RID, ALPHA_UID, 0, seed_base.wrapping_add(3));
+    hub_cfg.echo_text = false;
+    hub_cfg.record_inbox = false;
+    hub_cfg.start_game_raw = make_real_start_game(fx, ALPHA_RID, ALPHA_UID);
+    hub_cfg.item_registry_raw = item_reg;
+    if let Some(dd) = dim_data {
+        hub_cfg.extra_join_raw.push(dd);
+    }
+
+    let Some(mut lobby) = TestBackend::start(lobby_cfg) else {
+        return false;
+    };
+    let Some(mut hub) = TestBackend::start(hub_cfg) else {
+        lobby.shutdown();
+        return false;
+    };
+    let Some(pcfg) = build_proxy_config(
+        "StressFlood",
+        &[("lobby", lobby.addr.port()), ("hub", hub.addr.port())],
+    ) else {
+        lobby.shutdown();
+        hub.shutdown();
+        return false;
+    };
+    let Some((proxy, log)) = start_proxy_with_capture(pcfg, seed_base.wrapping_add(4), "stress_flood") else {
+        lobby.shutdown();
+        hub.shutdown();
+        return false;
+    };
+
+    let mut clients: Vec<TestClient> = Vec::with_capacity(n_clients);
+    let mut ci: usize = 0;
+    while ci < n_clients {
+        let mut name = String::from("Bot");
+        let d = (ci as u64).saturating_add(1);
+        endgate_formats::push_u64_dec(&mut name, d);
+        let Some(mut cli) = TestClient::connect(
+            proxy.local_addr().port(),
+            name.as_str(),
+            seed_base.wrapping_add(10).wrapping_add((ci & 0xff) as u8),
+            seed_base.wrapping_add(80).wrapping_add((ci & 0xff) as u8),
+            (ci as u64).saturating_add(100),
+        ) else {
+            write_stdout("  connect failed at client ");
+            write_stdout_u64(ci as u64);
+            write_stdout("\n");
+            break;
+        };
+        if cli.switch_server("hub", &hub, "SW_OK").is_none() {
+            write_stdout("  switch failed at client ");
+            write_stdout_u64(ci as u64);
+            write_stdout("\n");
+            cli.close();
+            break;
+        }
+        clients.push(cli);
+        ci += 1;
+    }
+
+    let mut gp_s2c: Vec<Vec<u8>> = Vec::new();
+    let mut gp_c2s: Vec<Vec<u8>> = Vec::new();
+    let mut fi: usize = 0;
+    while fi < fx.frames.len() {
+        let f = &fx.frames[fi];
+        match f.dir {
+            DIR_S2C if !is_static_join_s2c(f.packet_id) => gp_s2c.push(f.raw_frame.clone()),
+            DIR_C2S if !is_skip_c2s(f.packet_id) => {
+                if !(f.packet_id == ids::COMMAND_REQUEST_PACKET
+                    && contains_bytes(f.raw_frame.as_slice(), b"server"))
+                {
+                    gp_c2s.push(f.raw_frame.clone());
+                }
+            }
+            _ => {}
+        }
+        fi += 1;
+    }
+
+    let s2c_batches_raw = chunk_frames(gp_s2c.as_slice(), 8);
+    let mut s2c_wire: Vec<Vec<u8>> = Vec::with_capacity(s2c_batches_raw.len());
+    let mut bi: usize = 0;
+    while bi < s2c_batches_raw.len() {
+        if let Ok(w) = batch::encode(s2c_batches_raw[bi].as_slice(), comp) {
+            s2c_wire.push(w);
+        }
+        bi += 1;
+    }
+    let c2s_batches_raw = chunk_frames(gp_c2s.as_slice(), 4);
+    let mut c2s_wire: Vec<Vec<u8>> = Vec::with_capacity(c2s_batches_raw.len());
+    let mut bi2: usize = 0;
+    while bi2 < c2s_batches_raw.len() {
+        if let Ok(w) = batch::encode(c2s_batches_raw[bi2].as_slice(), comp) {
+            c2s_wire.push(w);
+        }
+        bi2 += 1;
+    }
+
+    let sentinel_str = "STRESS_ROUND_DONE";
+    let sentinel_wire = match batch::encode(&[encode::encode_text(v, sentinel_str).into_vec()], comp) {
+        Ok(w) => w,
+        Err(_) => Vec::new(),
+    };
+
+    let s2c_raw_per_round = sum_bytes(gp_s2c.as_slice());
+    let c2s_raw_per_round = sum_bytes(gp_c2s.as_slice());
+    let c2s_base_rx = hub.rx_frame_count();
+
+    let mut rtt_us: Vec<u64> = Vec::with_capacity(rounds_per_tier);
+    let mut total_s2c_frames: u64 = 0;
+    let mut disconnects: u64 = 0;
+
+    let flood_start = monotonic_now_ns();
+    let mut round: usize = 0;
+    while round < rounds_per_tier {
+        let r0 = monotonic_now_ns();
+        let mut wi: usize = 0;
+        while wi < s2c_wire.len() {
+            hub.broadcast_wire_batch(s2c_wire[wi].clone());
+            wi += 1;
+        }
+        hub.broadcast_wire_batch(sentinel_wire.clone());
+
+        let mut ci2: usize = 0;
+        while ci2 < clients.len() {
+            let mut cw: usize = 0;
+            while cw < c2s_wire.len() && ci2 < clients.len() {
+                clients[ci2].send_wire_batch(c2s_wire[cw].clone());
+                cw += 1;
+            }
+            ci2 += 1;
+        }
+
+        let mut done_flags: Vec<bool> = Vec::with_capacity(clients.len());
+        let mut di: usize = 0;
+        while di < clients.len() {
+            done_flags.push(false);
+            di += 1;
+        }
+        let mut done_count: usize = 0;
+        let mut spins: usize = 0;
+        while done_count < clients.len() && spins < 10000 {
+            spins = spins.saturating_add(1);
+            let mut k: usize = 0;
+            while k < clients.len() && k < done_flags.len() {
+                let (alive, got_n, hit) = clients[k].pump_decoded_count(sentinel_str.as_bytes());
+                total_s2c_frames = total_s2c_frames.saturating_add(got_n as u64);
+                if !alive && k < done_flags.len() && !done_flags[k] {
+                    done_flags[k] = true;
+                    done_count = done_count.saturating_add(1);
+                    disconnects = disconnects.saturating_add(1);
+                } else if hit && k < done_flags.len() && !done_flags[k] {
+                    done_flags[k] = true;
+                    done_count = done_count.saturating_add(1);
+                }
+                k += 1;
+            }
+            if done_count < clients.len() {
+                let _ = thread::try_sleep(Duration::from_millis(1));
+            }
+        }
+        let r_dt = monotonic_now_ns().saturating_sub(r0) / 1000;
+        rtt_us.push(r_dt);
+        round += 1;
+    }
+    let flood_ns = monotonic_now_ns().saturating_sub(flood_start);
+    let total_c2s_frames = hub.rx_frame_count().saturating_sub(c2s_base_rx) as u64;
+    let total_frames = total_s2c_frames.saturating_add(total_c2s_frames);
+    let total_raw_bytes = s2c_raw_per_round
+        .saturating_add(c2s_raw_per_round)
+        .saturating_mul(rounds_per_tier as u64)
+        .saturating_mul(clients.len() as u64);
+    let rss_kib = read_proc_status_kib("VmRSS:");
+    let hwm_kib = read_proc_status_kib("VmHWM:");
+
+    let mut ci3: usize = 0;
+    while ci3 < clients.len() {
+        clients[ci3].close();
+        ci3 += 1;
+    }
+    proxy.shutdown();
+    lobby.shutdown();
+    hub.shutdown();
+
+    let malformed = log.has_malformed();
+    sort_u64(&mut rtt_us);
+    let p50_ms = percentile_u64(rtt_us.as_slice(), 50, 100) / 1000;
+    let p95_ms = percentile_u64(rtt_us.as_slice(), 95, 100) / 1000;
+    let p99_ms = percentile_u64(rtt_us.as_slice(), 99, 100) / 1000;
+    let fps = total_frames.saturating_mul(1_000_000_000u64) / flood_ns.max(1);
+
+    write_kv_u64("  clients=", clients.len() as u64);
+    write_kv_u64(" rounds=", rounds_per_tier as u64);
+    write_kv_u64(" s2c_frames=", total_s2c_frames);
+    write_kv_u64(" c2s_frames=", total_c2s_frames);
+    write_kv_u64(" total_fps=", fps);
+    write_stdout(" raw_mib_s=");
+    write_mib_per_s(total_raw_bytes, flood_ns);
+    write_kv_u64(" round_p50_ms=", p50_ms);
+    write_kv_u64(" p95_ms=", p95_ms);
+    write_kv_u64(" p99_ms=", p99_ms);
+    write_kv_u64(" rss_kib=", rss_kib);
+    write_kv_u64(" hwm_kib=", hwm_kib);
+    write_kv_u64(" disc=", disconnects);
+    write_stdout(if malformed { " malformed=YES\n" } else { " malformed=0\n" });
+
+    clients.len() == n_clients && disconnects == 0 && !malformed
+}
+
+#[partial]
+#[unconfined]
+fn run_live_join_switch_storm(fx: &CaptureFixture, iterations: usize) -> bool {
+    let Some(sk1) = make_p384_key(0x91) else {
+        return false;
+    };
+    let Some(sk2) = make_p384_key(0x92) else {
+        return false;
+    };
+    let item_reg = fx.first_frame(DIR_S2C, ids::ITEM_REGISTRY_PACKET);
+    let dim_data = fx.first_frame(DIR_S2C, ids::DIMENSION_DATA_PACKET);
+    let cmds = fx.first_frame(DIR_S2C, ids::AVAILABLE_COMMANDS_PACKET);
+
+    let mut lobby_cfg = BackendConfig::simple("lobby", sk1, ALT_RID, ALT_UID, 0, 0x93);
+    lobby_cfg.echo_text = false;
+    lobby_cfg.record_inbox = false;
+    lobby_cfg.start_game_raw = make_real_start_game(fx, ALT_RID, ALT_UID);
+    lobby_cfg.item_registry_raw = item_reg.clone();
+    lobby_cfg.commands_raw = cmds.clone();
+    if let Some(ref dd) = dim_data {
+        lobby_cfg.extra_join_raw.push(dd.clone());
+    }
+
+    let mut hub_cfg = BackendConfig::simple("hub", sk2, ALPHA_RID, ALPHA_UID, 0, 0x94);
+    hub_cfg.echo_text = false;
+    hub_cfg.record_inbox = false;
+    hub_cfg.start_game_raw = make_real_start_game(fx, ALPHA_RID, ALPHA_UID);
+    hub_cfg.item_registry_raw = item_reg;
+    hub_cfg.commands_raw = cmds;
+    if let Some(dd) = dim_data {
+        hub_cfg.extra_join_raw.push(dd);
+    }
+
+    let Some(mut lobby) = TestBackend::start(lobby_cfg) else {
+        return false;
+    };
+    let Some(mut hub) = TestBackend::start(hub_cfg) else {
+        lobby.shutdown();
+        return false;
+    };
+    let Some(pcfg) = build_proxy_config(
+        "StressChurn",
+        &[("lobby", lobby.addr.port()), ("hub", hub.addr.port())],
+    ) else {
+        lobby.shutdown();
+        hub.shutdown();
+        return false;
+    };
+    let Some((proxy, log)) = start_proxy_with_capture(pcfg, 0x95, "stress_churn") else {
+        lobby.shutdown();
+        hub.shutdown();
+        return false;
+    };
+
+    let mut join_us: Vec<u64> = Vec::with_capacity(iterations);
+    let mut sw_us: Vec<u64> = Vec::with_capacity(iterations);
+    let mut ok_cnt: usize = 0;
+
+    let total_t0 = monotonic_now_ns();
+    let mut i: usize = 0;
+    while i < iterations {
+        let mut name = String::from("Churn");
+        endgate_formats::push_u64_dec(&mut name, (i as u64).saturating_add(1));
+        let j0 = monotonic_now_ns();
+        let Some(mut cli) = TestClient::connect(
+            proxy.local_addr().port(),
+            name.as_str(),
+            0xa0u8.wrapping_add((i & 0xff) as u8),
+            0xc0u8.wrapping_add((i & 0xff) as u8),
+            (i as u64).saturating_add(500),
+        ) else {
+            break;
+        };
+        let j1 = monotonic_now_ns();
+        join_us.push(j1.saturating_sub(j0) / 1000);
+
+        let s0 = monotonic_now_ns();
+        if cli.switch_server("hub", &hub, "CHURN_SW").is_some() {
+            let s1 = monotonic_now_ns();
+            sw_us.push(s1.saturating_sub(s0) / 1000);
+            ok_cnt = ok_cnt.saturating_add(1);
+        }
+        cli.close();
+        i += 1;
+    }
+    let total_ns = monotonic_now_ns().saturating_sub(total_t0);
+    let rss_kib = read_proc_status_kib("VmRSS:");
+    let hwm_kib = read_proc_status_kib("VmHWM:");
+
+    proxy.shutdown();
+    lobby.shutdown();
+    hub.shutdown();
+
+    let malformed = log.has_malformed();
+    sort_u64(&mut join_us);
+    sort_u64(&mut sw_us);
+
+    write_kv_u64("  cycles=", ok_cnt as u64);
+    write_kv_u64("/", iterations as u64);
+    write_kv_u64(" total_ms=", total_ns / 1_000_000);
+    write_kv_u64(" join_p50_ms=", percentile_u64(join_us.as_slice(), 50, 100) / 1000);
+    write_kv_u64(" join_p95_ms=", percentile_u64(join_us.as_slice(), 95, 100) / 1000);
+    write_kv_u64(" sw_p50_ms=", percentile_u64(sw_us.as_slice(), 50, 100) / 1000);
+    write_kv_u64(" sw_p95_ms=", percentile_u64(sw_us.as_slice(), 95, 100) / 1000);
+    write_kv_u64(" rss_kib=", rss_kib);
+    write_kv_u64(" hwm_kib=", hwm_kib);
+    write_stdout(if malformed { " malformed=YES\n" } else { " malformed=0\n" });
+
+    ok_cnt == iterations && !malformed
+}
+
+#[partial]
+#[unconfined]
+fn run_live_giant_burst(fx: &CaptureFixture, bursts: usize) -> bool {
+    let v = ProtocolVersion::MAXIMUM_VERSION;
+    let comp = Some(Compression::new(CompressionAlgorithm::Zlib, 256, -1));
+    let Some(sk1) = make_p384_key(0x71) else {
+        return false;
+    };
+    let Some(sk2) = make_p384_key(0x72) else {
+        return false;
+    };
+    let item_reg = fx.first_frame(DIR_S2C, ids::ITEM_REGISTRY_PACKET);
+    let mut lobby_cfg = BackendConfig::simple("lobby", sk1, ALT_RID, ALT_UID, 0, 0x73);
+    lobby_cfg.echo_text = false;
+    lobby_cfg.record_inbox = false;
+    lobby_cfg.start_game_raw = make_real_start_game(fx, ALT_RID, ALT_UID);
+    lobby_cfg.item_registry_raw = item_reg.clone();
+
+    let mut hub_cfg = BackendConfig::simple("hub", sk2, ALPHA_RID, ALPHA_UID, 0, 0x74);
+    hub_cfg.echo_text = false;
+    hub_cfg.record_inbox = false;
+    hub_cfg.start_game_raw = make_real_start_game(fx, ALPHA_RID, ALPHA_UID);
+    hub_cfg.item_registry_raw = item_reg;
+
+    let Some(mut lobby) = TestBackend::start(lobby_cfg) else {
+        return false;
+    };
+    let Some(mut hub) = TestBackend::start(hub_cfg) else {
+        lobby.shutdown();
+        return false;
+    };
+    let Some(pcfg) = build_proxy_config(
+        "StressGiant",
+        &[("lobby", lobby.addr.port()), ("hub", hub.addr.port())],
+    ) else {
+        lobby.shutdown();
+        hub.shutdown();
+        return false;
+    };
+    let Some((proxy, log)) = start_proxy_with_capture(pcfg, 0x75, "stress_giant") else {
+        lobby.shutdown();
+        hub.shutdown();
+        return false;
+    };
+
+    let Some(mut cli) = TestClient::connect(proxy.local_addr().port(), "GiantBot", 0x76, 0x77, 999)
+    else {
+        proxy.shutdown();
+        lobby.shutdown();
+        hub.shutdown();
+        return false;
+    };
+    if cli.switch_server("hub", &hub, "GIANT_SW").is_none() {
+        cli.close();
+        proxy.shutdown();
+        lobby.shutdown();
+        hub.shutdown();
+        return false;
+    }
+
+    let giant_pids = [
+        CRAFTING_DATA_PACKET,
+        ids::AVAILABLE_COMMANDS_PACKET,
+        FEATURE_REGISTRY_PACKET,
+    ];
+    let mut giant_wire: Vec<Vec<u8>> = Vec::new();
+    let mut burst_raw_bytes: u64 = 0;
+    let mut gi: usize = 0;
+    while gi < giant_pids.len() {
+        if let Some(fr) = fx.first_frame(DIR_S2C, giant_pids[gi]) {
+            burst_raw_bytes = burst_raw_bytes.saturating_add(fr.len() as u64);
+            if let Ok(w) = batch::encode(&[fr], comp) {
+                giant_wire.push(w);
+            }
+        }
+        gi += 1;
+    }
+    let sentinel = "GIANT_DONE";
+    let sent_wire = match batch::encode(&[encode::encode_text(v, sentinel).into_vec()], comp) {
+        Ok(w) => w,
+        Err(_) => Vec::new(),
+    };
+
+    let mut lat_us: Vec<u64> = Vec::with_capacity(bursts);
+    let mut ok_bursts: usize = 0;
+    let t0 = monotonic_now_ns();
+    let mut bi: usize = 0;
+    while bi < bursts {
+        let b0 = monotonic_now_ns();
+        let mut wi: usize = 0;
+        while wi < giant_wire.len() {
+            hub.broadcast_wire_batch(giant_wire[wi].clone());
+            wi += 1;
+        }
+        hub.broadcast_wire_batch(sent_wire.clone());
+
+        let mut hit = false;
+        let mut spins: usize = 0;
+        while !hit && spins < 8000 {
+            spins = spins.saturating_add(1);
+            let (alive, _n, h) = cli.pump_decoded_count(sentinel.as_bytes());
+            if !alive {
+                break;
+            }
+            if h {
+                hit = true;
+            } else {
+                let _ = thread::try_sleep(Duration::from_millis(1));
+            }
+        }
+        if hit {
+            ok_bursts = ok_bursts.saturating_add(1);
+            lat_us.push(monotonic_now_ns().saturating_sub(b0) / 1000);
+        } else {
+            break;
+        }
+        bi += 1;
+    }
+    let dt_ns = monotonic_now_ns().saturating_sub(t0);
+    let rss_kib = read_proc_status_kib("VmRSS:");
+    let hwm_kib = read_proc_status_kib("VmHWM:");
+
+    cli.close();
+    proxy.shutdown();
+    lobby.shutdown();
+    hub.shutdown();
+
+    let malformed = log.has_malformed();
+    sort_u64(&mut lat_us);
+    let total_raw = burst_raw_bytes.saturating_mul(ok_bursts as u64);
+
+    write_kv_u64("  bursts=", ok_bursts as u64);
+    write_kv_u64("/", bursts as u64);
+    write_kv_u64(" burst_kib=", burst_raw_bytes / 1024);
+    write_stdout(" raw_mib_s=");
+    write_mib_per_s(total_raw, dt_ns);
+    write_kv_u64(" p50_ms=", percentile_u64(lat_us.as_slice(), 50, 100) / 1000);
+    write_kv_u64(" p95_ms=", percentile_u64(lat_us.as_slice(), 95, 100) / 1000);
+    write_kv_u64(" rss_kib=", rss_kib);
+    write_kv_u64(" hwm_kib=", hwm_kib);
+    write_stdout(if malformed { " malformed=YES\n" } else { " malformed=0\n" });
+
+    ok_bursts == bursts && !malformed
+}
+
+#[partial]
+#[unconfined]
+fn main() {
+    let Some(fx) = load_capture_fixture() else {
+        write_stdout("FAIL load_capture_fixture\n");
+        linux::exit_group(1);
+    };
+
+    run_micro_hotspot_profile(&fx);
+
+    write_stdout("\n=== PART 2: LIVE PROXY STRESS TEST (REAL BDS 1.26.71 FIXTURE) ===\n");
+    write_stdout("[2A] Multi-Client S2C+C2S Switched Flood (active EntityMap ID rewrite)\n");
+    let ok1 = run_live_flood_tier(&fx, 1, 20, 0x20);
+    let ok8 = run_live_flood_tier(&fx, 8, 12, 0x40);
+    let ok16 = run_live_flood_tier(&fx, 16, 8, 0x60);
+
+    write_stdout("\n[2B] Full Join + Real AvailableCommands + Switch Churn\n");
+    let ok_churn = run_live_join_switch_storm(&fx, 8);
+
+    write_stdout("\n[2C] Giant Packet Burst (CraftingData 1.07MiB + Commands 406KiB + FeatureReg 140KiB)\n");
+    let ok_giant = run_live_giant_burst(&fx, 6);
+
+    if !(ok1 && ok8 && ok16 && ok_churn && ok_giant) {
+        write_stdout("\nSTRESS_FAILED\n");
+        linux::exit_group(1);
+    }
+    write_stdout("\nSTRESS_ALL_PASSED\n");
+}

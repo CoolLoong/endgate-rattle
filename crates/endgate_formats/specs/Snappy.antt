@@ -1,0 +1,702 @@
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use auto, with_lists
+from Rattle.endgate_formats.specs.Varint use
+    by_bool, by_list, by_opt, decode_encode_uvarint32, decode_uvarint32, encode_uvarint32
+from Rattle.endgate_formats.types use compress_error-CompressionError as CompressionError
+pub from Rattle.format.specs.Deflate use copy_back
+from Rattle.lemmas.specs.Paste use copies, length-copy_back
+from RattleGenerated.Prelude use Err, Ok, Result
+from native.Bool use eqb, leb, ltb
+from native.List use
+    drop, drop-append_of_le, elements, get_elem?, get_or, length, lengths, take, take-append-drop,
+    take-append_of_le, take-length, take-take
+from std.Bool use cond, false, true, ◌&&◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub parse_lit_len : (high : ℕ) → List ℕ → Option (ℕ × List ℕ)
+parse_lit_len high rest =
+    cond (ltb high 60)
+      (some (high + 1, rest))
+      (cond (eqb high 60)
+        (elim rest [
+          | [] ↦ none
+          | b0 ∷ r1 ↦ some (b0 + 1, r1)
+        ])
+        (cond (eqb high 61)
+          (elim rest [
+            | [] ↦ none
+            | b0 ∷ r1 ↦
+                elim r1 [
+                  | [] ↦ none
+                  | b1 ∷ r2 ↦ some (b0 + b1 * 256 + 1, r2)
+                ]
+          ])
+          (cond (eqb high 62)
+            (elim rest [
+              | [] ↦ none
+              | b0 ∷ r1 ↦
+                  elim r1 [
+                    | [] ↦ none
+                    | b1 ∷ r2 ↦
+                        elim r2 [
+                          | [] ↦ none
+                          | b2 ∷ r3 ↦ some (b0 + b1 * 256 + b2 * 65536 + 1, r3)
+                        ]
+                  ]
+            ])
+            (cond (eqb high 63)
+              (elim rest [
+                | [] ↦ none
+                | b0 ∷ r1 ↦
+                    elim r1 [
+                      | [] ↦ none
+                      | b1 ∷ r2 ↦
+                          elim r2 [
+                            | [] ↦ none
+                            | b2 ∷ r3 ↦
+                                elim r3 [
+                                  | [] ↦ none
+                                  | b3 ∷ r4 ↦ some (b0 + b1 * 256 + b2 * 65536 + b3 * 16777216 + 1, r4)
+                                ]
+                          ]
+                    ]
+              ])
+              none))))
+
+abbrev pub parse_copy : (tag_type tag : ℕ) → List ℕ → Option ((ℕ × ℕ) × List ℕ)
+parse_copy tag_type tag rest =
+    cond (eqb tag_type 1)
+      (elim rest [
+        | [] ↦ none
+        | b0 ∷ r1 ↦ some ((((tag / 4) % 8) + 4, (tag / 32) * 256 + b0), r1)
+      ])
+      (cond (eqb tag_type 2)
+        (elim rest [
+          | [] ↦ none
+          | b0 ∷ r1 ↦
+              elim r1 [
+                | [] ↦ none
+                | b1 ∷ r2 ↦ some (((tag / 4) + 1, b0 + b1 * 256), r2)
+              ]
+        ])
+        (cond (eqb tag_type 3)
+          (elim rest [
+            | [] ↦ none
+            | b0 ∷ r1 ↦
+                elim r1 [
+                  | [] ↦ none
+                  | b1 ∷ r2 ↦
+                      elim r2 [
+                        | [] ↦ none
+                        | b2 ∷ r3 ↦
+                            elim r3 [
+                              | [] ↦ none
+                              | b3 ∷ r4 ↦ some (((tag / 4) + 1, b0 + b1 * 256 + b2 * 65536 + b3 * 16777216), r4)
+                            ]
+                      ]
+                ]
+          ])
+          none))
+
+abbrev pub snappy_step : (declared tag : ℕ) (rest out : List ℕ) → Option (List ℕ × List ℕ)
+snappy_step declared tag rest out =
+    cond (eqb (tag % 4) 0)
+      (elim (parse_lit_len (tag / 4) rest) [
+        | none ↦ none
+        | some p ↦
+            cond (leb p.0 (length p.1) && leb (length out + p.0) declared)
+              (some (out ++ take p.0 p.1, drop p.0 p.1))
+              none
+      ])
+      (elim (parse_copy (tag % 4) tag rest) [
+        | none ↦ none
+        | some p ↦
+            cond (ltb 0 p.0.1 && leb p.0.1 (length out) && leb (length out + p.0.0) declared)
+              (some (copy_back p.0.0 p.0.1 out, p.1))
+              none
+      ])
+
+unfoldable pub snappy_decode_body : (fuel declared : ℕ) (stream out : List ℕ) → Option (List ℕ)
+snappy_decode_body zero declared [] out = cond (eqb (length out) declared) (some out) none
+snappy_decode_body zero _ (_ ∷ _) _ = none
+snappy_decode_body (suc _) declared [] out = cond (eqb (length out) declared) (some out) none
+snappy_decode_body (suc fuel) declared (tag ∷ rest) out =
+    elim (snappy_step declared tag rest out) [
+      | none ↦ none
+      | some p ↦ snappy_decode_body fuel declared p.1 p.0
+    ]
+
+abbrev pub snappy_decode_stream : (declared : ℕ) (stream out : List ℕ) → Option (List ℕ)
+snappy_decode_stream declared stream out = snappy_decode_body (length stream) declared stream out
+
+abbrev pub snappy_decode : List ℕ → Option (List ℕ)
+snappy_decode input =
+    elim (decode_uvarint32 input) [
+      | none ↦ none
+      | some p ↦ snappy_decode_stream p.0 p.1 []
+    ]
+
+abbrev pub SnappyDecompressSpec :
+    (input : List ℕ) (max_decompressed : ℕ) → Result (List ℕ) CompressionError → Type 0
+SnappyDecompressSpec input max_decompressed (Ok out) =
+    (length out ≤ max_decompressed) × (snappy_decode input ≡ some out)
+SnappyDecompressSpec input max_decompressed (Err CompressionError.TooLarge) =
+    (all : List ℕ) → snappy_decode input ≡ some all → max_decompressed < length all
+SnappyDecompressSpec input _ (Err CompressionError.Corrupt) =
+    snappy_decode input ≡ none
+SnappyDecompressSpec _ _ (Err CompressionError.TooManyFrames) = ⊥
+SnappyDecompressSpec _ _ (Err CompressionError.UnsupportedAlgorithm) = ⊥
+
+abbrev pub encode_literal : List ℕ → List ℕ
+encode_literal lit =
+    let len = length lit in
+    let m = len - 1 in
+    (cond (leb len 60)
+      [ m * 4 ]
+      (cond (leb len 256)
+        [ 240, m ]
+        (cond (leb len 65536)
+          [ 244, m % 256, m / 256 ]
+          (cond (leb len 16777216)
+            [ 248, m % 256, (m / 256) % 256, m / 65536 ]
+            [ 252, m % 256, (m / 256) % 256, (m / 65536) % 256, m / 16777216 ]))))
+    ++ lit
+
+abbrev pub encode_copy : (offset copy_len : ℕ) → List ℕ
+encode_copy offset copy_len =
+    cond (leb 4 copy_len && leb copy_len 11 && leb offset 2047)
+      [ 1 + (copy_len - 4) * 4 + (offset / 256) * 32, offset % 256 ]
+      (cond (leb offset 65535)
+        [ 2 + (copy_len - 1) * 4, offset % 256, offset / 256 ]
+        [ 3 + (copy_len - 1) * 4, offset % 256, (offset / 256) % 256,
+          (offset / 65536) % 256, offset / 16777216 ])
+
+parse_lit_len_shrinks :
+    (high : ℕ) (rest : List ℕ) (p : ℕ × List ℕ)
+    → parse_lit_len high rest ≡ some p
+    → length p.1 ≤ length rest
+parse_lit_len_shrinks high rest p hit =
+    by_bool (ltb high 60) (λ h0. grind (auto, lengths)) (λ h0.
+    by_bool (eqb high 60)
+      (λ h1. by_list rest (λ e0. absurd (grind only (h0, h1, e0, hit))) (λ _ _ e0. grind (auto, lengths, e0)))
+      (λ h1.
+        by_bool (eqb high 61)
+          (λ h2.
+            by_list rest (λ e0. absurd (grind only (h0, h1, h2, e0, hit))) (λ _ r1 e0.
+              by_list r1 (λ e1. absurd (grind only (h0, h1, h2, e0, e1, hit))) (λ _ _ e1.
+                grind (auto, lengths, e0, e1))))
+          (λ h2.
+            by_bool (eqb high 62)
+              (λ h3.
+                by_list rest (λ e0. absurd (grind only (h0, h1, h2, h3, e0, hit))) (λ _ r1 e0.
+                  by_list r1 (λ e1. absurd (grind only (h0, h1, h2, h3, e0, e1, hit))) (λ _ r2 e1.
+                    by_list r2 (λ e2. absurd (grind only (h0, h1, h2, h3, e0, e1, e2, hit))) (λ _ _ e2.
+                      grind (auto, lengths, e0, e1, e2)))))
+              (λ h3.
+                by_bool (eqb high 63)
+                  (λ h4.
+                    by_list rest (λ e0. absurd (grind only (h0, h1, h2, h3, h4, e0, hit))) (λ _ r1 e0.
+                      by_list r1 (λ e1. absurd (grind only (h0, h1, h2, h3, h4, e0, e1, hit))) (λ _ r2 e1.
+                        by_list r2 (λ e2. absurd (grind only (h0, h1, h2, h3, h4, e0, e1, e2, hit))) (λ _ r3 e2.
+                          by_list r3 (λ e3. absurd (grind only (h0, h1, h2, h3, h4, e0, e1, e2, e3, hit))) (λ _ _ e3.
+                            grind (auto, lengths, e0, e1, e2, e3))))))
+                  (λ h4. absurd (grind only (h0, h1, h2, h3, h4, hit)))))))
+
+parse_copy_shrinks :
+    (tag_type tag : ℕ) (rest : List ℕ) (p : (ℕ × ℕ) × List ℕ)
+    → parse_copy tag_type tag rest ≡ some p
+    → length p.1 ≤ length rest
+parse_copy_shrinks tag_type tag rest p hit =
+    by_bool (eqb tag_type 1)
+      (λ h1. by_list rest (λ e0. absurd (grind only (h1, e0, hit))) (λ _ _ e0. grind (auto, lengths, e0)))
+      (λ h1.
+        by_bool (eqb tag_type 2)
+          (λ h2.
+            by_list rest (λ e0. absurd (grind only (h1, h2, e0, hit))) (λ _ r1 e0.
+              by_list r1 (λ e1. absurd (grind only (h1, h2, e0, e1, hit))) (λ _ _ e1.
+                grind (auto, lengths, e0, e1))))
+          (λ h2.
+            by_bool (eqb tag_type 3)
+              (λ h3.
+                by_list rest (λ e0. absurd (grind only (h1, h2, h3, e0, hit))) (λ _ r1 e0.
+                  by_list r1 (λ e1. absurd (grind only (h1, h2, h3, e0, e1, hit))) (λ _ r2 e1.
+                    by_list r2 (λ e2. absurd (grind only (h1, h2, h3, e0, e1, e2, hit))) (λ _ r3 e2.
+                      by_list r3 (λ e3. absurd (grind only (h1, h2, h3, e0, e1, e2, e3, hit))) (λ _ _ e3.
+                        grind (auto, lengths, e0, e1, e2, e3))))))
+              (λ h3. absurd (grind only (h1, h2, h3, hit)))))
+
+pub snappy_step_shrinks :
+    (declared tag : ℕ) (rest out : List ℕ) (p : List ℕ × List ℕ)
+    → snappy_step declared tag rest out ≡ some p
+    → length p.1 ≤ length rest
+snappy_step_shrinks declared tag rest out p hit =
+    by_bool (eqb (tag % 4) 0)
+      (λ h0.
+        by_opt (parse_lit_len (tag / 4) rest)
+          (λ en. absurd (grind only (h0, en, hit)))
+          (λ q eq.
+            let shr = parse_lit_len_shrinks (tag / 4) rest q eq in
+            grind (auto, lengths, shr)))
+      (λ h0.
+        by_opt (parse_copy (tag % 4) tag rest)
+          (λ en. absurd (grind only (h0, en, hit)))
+          (λ q eq.
+            let shr = parse_copy_shrinks (tag % 4) tag rest q eq in
+            grind (auto, lengths, shr)))
+
+pub snappy_decode_fuel_irrel :
+    (f1 f2 declared : ℕ) (stream out : List ℕ)
+    → length stream ≤ f1
+    → length stream ≤ f2
+    → snappy_decode_body f1 declared stream out ≡ snappy_decode_body f2 declared stream out
+unfolding snappy_decode_body
+snappy_decode_fuel_irrel zero zero _ [] _ _ _ = refl
+snappy_decode_fuel_irrel zero zero _ (_ ∷ _) _ b1 _ = absurd (omega lengths)
+snappy_decode_fuel_irrel zero (suc _) _ [] _ _ _ = refl
+snappy_decode_fuel_irrel zero (suc _) _ (_ ∷ _) _ b1 _ = absurd (omega lengths)
+snappy_decode_fuel_irrel (suc _) zero _ [] _ _ _ = refl
+snappy_decode_fuel_irrel (suc _) zero _ (_ ∷ _) _ _ b2 = absurd (omega lengths)
+snappy_decode_fuel_irrel (suc _) (suc _) _ [] _ _ _ = refl
+snappy_decode_fuel_irrel (suc f1) (suc f2) declared (tag ∷ rest) out b1 b2 =
+    by_opt (snappy_step declared tag rest out)
+      (λ en. grind only en)
+      (λ p ep.
+        let shr = snappy_step_shrinks declared tag rest out p ep in
+        let ih = snappy_decode_fuel_irrel f1 f2 declared p.1 p.0 (omega (lengths, shr)) (omega (lengths, shr)) in
+        grind only (ep, ih))
+
+pub snappy_decode_body_len :
+    (fuel declared : ℕ) (stream out all : List ℕ)
+    → snappy_decode_body fuel declared stream out ≡ some all
+    → length all ≡ declared
+unfolding snappy_decode_body
+snappy_decode_body_len zero declared [] out all hit = grind auto
+snappy_decode_body_len zero _ (_ ∷ _) _ _ hit = absurd (grind only hit)
+snappy_decode_body_len (suc _) declared [] out all hit = grind auto
+snappy_decode_body_len (suc fuel) declared (tag ∷ rest) out all hit =
+    by_opt (snappy_step declared tag rest out)
+      (λ en. absurd (grind only (en, hit)))
+      (λ p ep.
+        let sub : snappy_decode_body fuel declared p.1 p.0 ≡ some all = grind only (ep, hit) in
+        snappy_decode_body_len fuel declared p.1 p.0 all sub)
+
+abbrev pub SnappyDecodesTo : (declared : ℕ) (stream content : List ℕ) → Type 0
+SnappyDecodesTo declared stream content =
+    (rest : List ℕ) →
+    snappy_decode_stream declared (stream ++ rest) [] ≡ snappy_decode_stream declared rest content
+
+step_stream :
+    (declared tag : ℕ) (rest out out' rest' : List ℕ)
+    → snappy_step declared tag rest out ≡ some (out', rest')
+    → snappy_decode_stream declared (tag ∷ rest) out ≡ snappy_decode_stream declared rest' out'
+unfolding snappy_decode_body
+step_stream declared tag rest out out' rest' hit =
+    let shr = snappy_step_shrinks declared tag rest out (out', rest') hit in
+    ap (λ r. elim r [ none ↦ none | some p ↦ snappy_decode_body (length rest) declared p.1 p.0 ]) hit
+    ∙ snappy_decode_fuel_irrel (length rest) (length rest') declared rest' out' shr (omega)
+
+pub decode_encode_literal :
+    (declared : ℕ) (lit rest prev : List ℕ)
+    → 1 ≤ length lit
+    → length lit ≤ 67108864
+    → length prev + length lit ≤ declared
+    → snappy_decode_stream declared (encode_literal lit ++ rest) prev
+      ≡ snappy_decode_stream declared rest (prev ++ lit)
+decode_encode_literal declared lit rest prev lo hi fits =
+    let len = length lit in
+    let m = len - 1 in
+    let tk : take len (lit ++ rest) ≡ lit =
+        take-append_of_le len lit rest omega ∙ take-length lit in
+    let dr : drop len (lit ++ rest) ≡ rest =
+        drop-append_of_le len lit rest omega ∙ grind (auto, with_lists, lengths) in
+    let ok_guards : (leb len (length (lit ++ rest)) && leb (length prev + len) declared) ≡ true =
+        grind (auto, lengths) in
+    by_bool (leb len 60)
+      (λ h1.
+        let step_eq : snappy_step declared (m * 4) (lit ++ rest) prev ≡ some (prev ++ lit, rest) =
+            unfold_lit_0 declared lit rest prev lo h1 tk dr ok_guards in
+        ap (λ s. snappy_decode_stream declared s prev) (grind only (h1, append_assoc))
+        ∙ step_stream declared (m * 4) (lit ++ rest) prev (prev ++ lit) rest step_eq)
+      (λ h1.
+        by_bool (leb len 256)
+          (λ h2.
+            let step_eq : snappy_step declared 240 (m ∷ (lit ++ rest)) prev ≡ some (prev ++ lit, rest) =
+                unfold_lit_1 declared lit rest prev lo h1 h2 tk dr ok_guards in
+            ap (λ s. snappy_decode_stream declared s prev) (grind only (h1, h2, append_assoc))
+            ∙ step_stream declared 240 (m ∷ (lit ++ rest)) prev (prev ++ lit) rest step_eq)
+          (λ h2.
+            by_bool (leb len 65536)
+              (λ h3.
+                let step_eq :
+                    snappy_step declared 244 ((m % 256) ∷ (m / 256) ∷ (lit ++ rest)) prev
+                    ≡ some (prev ++ lit, rest) =
+                    unfold_lit_2 declared lit rest prev lo h1 h2 h3 tk dr ok_guards in
+                ap (λ s. snappy_decode_stream declared s prev) (grind only (h1, h2, h3, append_assoc))
+                ∙ step_stream declared 244 ((m % 256) ∷ (m / 256) ∷ (lit ++ rest)) prev (prev ++ lit) rest step_eq)
+              (λ h3.
+                by_bool (leb len 16777216)
+                  (λ h4.
+                    let step_eq :
+                        snappy_step declared 248 ((m % 256) ∷ ((m / 256) % 256) ∷ (m / 65536) ∷ (lit ++ rest)) prev
+                        ≡ some (prev ++ lit, rest) =
+                        unfold_lit_3 declared lit rest prev lo h1 h2 h3 h4 tk dr ok_guards in
+                    ap (λ s. snappy_decode_stream declared s prev) (grind only (h1, h2, h3, h4, append_assoc))
+                    ∙ step_stream declared 248 ((m % 256) ∷ ((m / 256) % 256) ∷ (m / 65536) ∷ (lit ++ rest)) prev (prev ++ lit) rest step_eq)
+                  (λ h4.
+                    let step_eq :
+                        snappy_step declared 252
+                          ((m % 256) ∷ ((m / 256) % 256) ∷ ((m / 65536) % 256) ∷ (m / 16777216) ∷ (lit ++ rest))
+                          prev
+                        ≡ some (prev ++ lit, rest) =
+                        unfold_lit_4 declared lit rest prev lo hi h1 h2 h3 h4 tk dr ok_guards in
+                    ap (λ s. snappy_decode_stream declared s prev) (grind only (h1, h2, h3, h4, append_assoc))
+                    ∙ step_stream declared 252
+                        ((m % 256) ∷ ((m / 256) % 256) ∷ ((m / 65536) % 256) ∷ (m / 16777216) ∷ (lit ++ rest))
+                        prev (prev ++ lit) rest step_eq))))
+  where
+    unfold_lit_0 :
+        (d : ℕ) (l r p : List ℕ)
+        → 1 ≤ length l
+        → leb (length l) 60 ≡ true
+        → take (length l) (l ++ r) ≡ l
+        → drop (length l) (l ++ r) ≡ r
+        → (leb (length l) (length (l ++ r)) && leb (length p + length l) d) ≡ true
+        → snappy_step d ((length l - 1) * 4) (l ++ r) p ≡ some (p ++ l, r)
+    unfold_lit_0 d l r p lo h1 tk dr ok =
+        let t0 : eqb (((length l - 1) * 4) % 4) 0 ≡ true = grind auto in
+        let t1 : ltb (((length l - 1) * 4) / 4) 60 ≡ true = grind auto in
+        let t2 : ((length l - 1) * 4) / 4 + 1 ≡ length l = omega in
+        grind only (t0, t1, t2, tk, dr, ok)
+
+    unfold_lit_1 :
+        (d : ℕ) (l r p : List ℕ)
+        → 1 ≤ length l
+        → leb (length l) 60 ≡ false
+        → leb (length l) 256 ≡ true
+        → take (length l) (l ++ r) ≡ l
+        → drop (length l) (l ++ r) ≡ r
+        → (leb (length l) (length (l ++ r)) && leb (length p + length l) d) ≡ true
+        → snappy_step d 240 ((length l - 1) ∷ (l ++ r)) p ≡ some (p ++ l, r)
+    unfold_lit_1 d l r p lo _ _ tk dr ok =
+        let t2 : (length l - 1) + 1 ≡ length l = omega in
+        grind (auto, t2, tk, dr, ok)
+
+    unfold_lit_2 :
+        (d : ℕ) (l r p : List ℕ)
+        → 1 ≤ length l
+        → leb (length l) 60 ≡ false
+        → leb (length l) 256 ≡ false
+        → leb (length l) 65536 ≡ true
+        → take (length l) (l ++ r) ≡ l
+        → drop (length l) (l ++ r) ≡ r
+        → (leb (length l) (length (l ++ r)) && leb (length p + length l) d) ≡ true
+        → snappy_step d 244 (((length l - 1) % 256) ∷ ((length l - 1) / 256) ∷ (l ++ r)) p ≡ some (p ++ l, r)
+    unfold_lit_2 d l r p lo _ _ _ tk dr ok =
+        let t2 : (length l - 1) % 256 + ((length l - 1) / 256) * 256 + 1 ≡ length l = omega in
+        grind (auto, t2, tk, dr, ok)
+
+    unfold_lit_3 :
+        (d : ℕ) (l r p : List ℕ)
+        → 1 ≤ length l
+        → leb (length l) 60 ≡ false
+        → leb (length l) 256 ≡ false
+        → leb (length l) 65536 ≡ false
+        → leb (length l) 16777216 ≡ true
+        → take (length l) (l ++ r) ≡ l
+        → drop (length l) (l ++ r) ≡ r
+        → (leb (length l) (length (l ++ r)) && leb (length p + length l) d) ≡ true
+        → snappy_step d 248 (((length l - 1) % 256) ∷ (((length l - 1) / 256) % 256) ∷ ((length l - 1) / 65536) ∷ (l ++ r)) p
+          ≡ some (p ++ l, r)
+    unfold_lit_3 d l r p lo _ _ _ _ tk dr ok =
+        let t2 :
+            (length l - 1) % 256
+            + (((length l - 1) / 256) % 256) * 256
+            + ((length l - 1) / 65536) * 65536
+            + 1
+            ≡ length l = omega in
+        grind (auto, t2, tk, dr, ok)
+
+    unfold_lit_4 :
+        (d : ℕ) (l r p : List ℕ)
+        → 1 ≤ length l
+        → length l ≤ 67108864
+        → leb (length l) 60 ≡ false
+        → leb (length l) 256 ≡ false
+        → leb (length l) 65536 ≡ false
+        → leb (length l) 16777216 ≡ false
+        → take (length l) (l ++ r) ≡ l
+        → drop (length l) (l ++ r) ≡ r
+        → (leb (length l) (length (l ++ r)) && leb (length p + length l) d) ≡ true
+        → snappy_step d 252
+            (((length l - 1) % 256) ∷ (((length l - 1) / 256) % 256) ∷ (((length l - 1) / 65536) % 256)
+              ∷ ((length l - 1) / 16777216) ∷ (l ++ r))
+            p
+          ≡ some (p ++ l, r)
+    unfold_lit_4 d l r p lo _ _ _ _ _ tk dr ok =
+        let t2 :
+            (length l - 1) % 256
+            + (((length l - 1) / 256) % 256) * 256
+            + (((length l - 1) / 65536) % 256) * 65536
+            + ((length l - 1) / 16777216) * 16777216
+            + 1
+            ≡ length l = omega in
+        grind (auto, t2, tk, dr, ok)
+
+pub decode_encode_copy :
+    (declared offset copy_len : ℕ) (rest prev : List ℕ)
+    → 1 ≤ copy_len
+    → copy_len ≤ 64
+    → 1 ≤ offset
+    → offset ≤ 67108864
+    → offset ≤ length prev
+    → length prev + copy_len ≤ declared
+    → snappy_decode_stream declared (encode_copy offset copy_len ++ rest) prev
+      ≡ snappy_decode_stream declared rest (copy_back copy_len offset prev)
+decode_encode_copy declared offset copy_len rest prev clo chi olo ohi ofits dfits =
+    let ok_guards : (ltb 0 offset && leb offset (length prev) && leb (length prev + copy_len) declared) ≡ true =
+        grind auto in
+    by_bool (leb 4 copy_len && leb copy_len 11 && leb offset 2047)
+      (λ h1.
+        let tag = 1 + (copy_len - 4) * 4 + (offset / 256) * 32 in
+        let step_eq : snappy_step declared tag ((offset % 256) ∷ rest) prev ≡ some (copy_back copy_len offset prev, rest) =
+            unfold_copy_1 declared offset copy_len rest prev h1 ok_guards in
+        ap (λ s. snappy_decode_stream declared s prev) (grind only (h1, append_assoc))
+        ∙ step_stream declared tag ((offset % 256) ∷ rest) prev (copy_back copy_len offset prev) rest step_eq)
+      (λ h1.
+        by_bool (leb offset 65535)
+          (λ h2.
+            let tag = 2 + (copy_len - 1) * 4 in
+            let step_eq :
+                snappy_step declared tag ((offset % 256) ∷ (offset / 256) ∷ rest) prev
+                ≡ some (copy_back copy_len offset prev, rest) =
+                unfold_copy_2 declared offset copy_len rest prev clo chi h2 ok_guards in
+            ap (λ s. snappy_decode_stream declared s prev) (grind only (h1, h2, append_assoc))
+            ∙ step_stream declared tag ((offset % 256) ∷ (offset / 256) ∷ rest) prev (copy_back copy_len offset prev) rest step_eq)
+          (λ h2.
+            let tag = 3 + (copy_len - 1) * 4 in
+            let step_eq :
+                snappy_step declared tag
+                  ((offset % 256) ∷ ((offset / 256) % 256) ∷ ((offset / 65536) % 256) ∷ (offset / 16777216) ∷ rest)
+                  prev
+                ≡ some (copy_back copy_len offset prev, rest) =
+                unfold_copy_4 declared offset copy_len rest prev clo chi ohi ok_guards in
+            ap (λ s. snappy_decode_stream declared s prev) (grind only (h1, h2, append_assoc))
+            ∙ step_stream declared tag
+                ((offset % 256) ∷ ((offset / 256) % 256) ∷ ((offset / 65536) % 256) ∷ (offset / 16777216) ∷ rest)
+                prev (copy_back copy_len offset prev) rest step_eq))
+  where
+    unfold_copy_1 :
+        (d off cl : ℕ) (r p : List ℕ)
+        → (leb 4 cl && leb cl 11 && leb off 2047) ≡ true
+        → (ltb 0 off && leb off (length p) && leb (length p + cl) d) ≡ true
+        → snappy_step d (1 + (cl - 4) * 4 + (off / 256) * 32) ((off % 256) ∷ r) p
+          ≡ some (copy_back cl off p, r)
+    unfold_copy_1 d off cl r p h1 ok =
+        let tag = 1 + (cl - 4) * 4 + (off / 256) * 32 in
+        let t0 : eqb (tag % 4) 0 ≡ false = grind auto in
+        let t1 : eqb (tag % 4) 1 ≡ true = grind auto in
+        let t2 : ((tag / 4) % 8) + 4 ≡ cl = grind auto in
+        let t3 : (tag / 32) * 256 + (off % 256) ≡ off = grind auto in
+        grind only (t0, t1, t2, t3, ok)
+
+    unfold_copy_2 :
+        (d off cl : ℕ) (r p : List ℕ)
+        → 1 ≤ cl
+        → cl ≤ 64
+        → leb off 65535 ≡ true
+        → (ltb 0 off && leb off (length p) && leb (length p + cl) d) ≡ true
+        → snappy_step d (2 + (cl - 1) * 4) ((off % 256) ∷ (off / 256) ∷ r) p
+          ≡ some (copy_back cl off p, r)
+    unfold_copy_2 d off cl r p clo chi _ ok =
+        let tag = 2 + (cl - 1) * 4 in
+        let t0 : eqb (tag % 4) 0 ≡ false = grind auto in
+        let t1 : eqb (tag % 4) 1 ≡ false = grind auto in
+        let t2 : eqb (tag % 4) 2 ≡ true = grind auto in
+        let t3 : (tag / 4) + 1 ≡ cl = omega in
+        let t4 : (off % 256) + (off / 256) * 256 ≡ off = omega in
+        grind only (t0, t1, t2, t3, t4, ok)
+
+    unfold_copy_4 :
+        (d off cl : ℕ) (r p : List ℕ)
+        → 1 ≤ cl
+        → cl ≤ 64
+        → off ≤ 67108864
+        → (ltb 0 off && leb off (length p) && leb (length p + cl) d) ≡ true
+        → snappy_step d (3 + (cl - 1) * 4)
+            ((off % 256) ∷ ((off / 256) % 256) ∷ ((off / 65536) % 256) ∷ (off / 16777216) ∷ r)
+            p
+          ≡ some (copy_back cl off p, r)
+    unfold_copy_4 d off cl r p clo chi ohi ok =
+        let tag = 3 + (cl - 1) * 4 in
+        let t0 : eqb (tag % 4) 0 ≡ false = grind auto in
+        let t1 : eqb (tag % 4) 1 ≡ false = grind auto in
+        let t2 : eqb (tag % 4) 2 ≡ false = grind auto in
+        let t3 : eqb (tag % 4) 3 ≡ true = grind auto in
+        let t4 : (tag / 4) + 1 ≡ cl = omega in
+        let t5 :
+            (off % 256)
+            + ((off / 256) % 256) * 256
+            + ((off / 65536) % 256) * 65536
+            + (off / 16777216) * 16777216
+            ≡ off = omega in
+        grind only (t0, t1, t2, t3, t4, t5, ok)
+
+pub snappy_append_literal :
+    (declared : ℕ) (stream prev lit : List ℕ)
+    → SnappyDecodesTo declared stream prev
+    → 1 ≤ length lit
+    → length lit ≤ 67108864
+    → length prev + length lit ≤ declared
+    → SnappyDecodesTo declared (stream ++ encode_literal lit) (prev ++ lit)
+snappy_append_literal declared stream prev lit ih lo hi fits rest =
+    ap (λ s. snappy_decode_stream declared s []) (append_assoc stream (encode_literal lit) rest)
+    ∙ ih (encode_literal lit ++ rest)
+    ∙ decode_encode_literal declared lit rest prev lo hi fits
+
+pub snappy_append_literal_slice :
+    (input stream : List ℕ) (lit_start pos : ℕ)
+    → length input ≤ 67108864
+    → lit_start < pos
+    → pos ≤ length input
+    → SnappyDecodesTo (length input) stream (take lit_start input)
+    → SnappyDecodesTo (length input)
+        (stream ++ encode_literal (drop lit_start (take pos input)))
+        (take pos input)
+snappy_append_literal_slice input stream lit_start pos ibound lt_pos le_n ih =
+    let lit = drop lit_start (take pos input) in
+    let prev = take lit_start input in
+    let min_eq : min lit_start pos ≡ lit_start = omega in
+    let tk_sub : take lit_start (take pos input) ≡ prev =
+        take-take lit_start pos input ∙ ap (λ k. take k input) min_eq in
+    let stitch : prev ++ lit ≡ take pos input =
+        ap (λ p. p ++ lit) (sym tk_sub)
+        ∙ take-append-drop lit_start (take pos input) in
+    let step = snappy_append_literal (length input) stream prev lit ih (omega lengths) (omega lengths) (omega lengths) in
+    λ rest. step rest ∙ ap (snappy_decode_stream (length input) rest) stitch
+
+pub snappy_append_tail_literal :
+    (input stream : List ℕ) (lit_start : ℕ)
+    → length input ≤ 67108864
+    → lit_start < length input
+    → SnappyDecodesTo (length input) stream (take lit_start input)
+    → SnappyDecodesTo (length input) (stream ++ encode_literal (drop lit_start input)) input
+snappy_append_tail_literal input stream lit_start ibound lt_n ih =
+    let lit = drop lit_start input in
+    let prev = take lit_start input in
+    let stitch : prev ++ lit ≡ input = take-append-drop lit_start input in
+    let step = snappy_append_literal (length input) stream prev lit ih (omega lengths) (omega lengths) (omega lengths) in
+    λ rest. step rest ∙ ap (snappy_decode_stream (length input) rest) stitch
+
+pub snappy_append_copy_slice :
+    (input stream : List ℕ) (pos offset copy_len : ℕ)
+    → length input ≤ 67108864
+    → 1 ≤ copy_len
+    → copy_len ≤ 64
+    → 1 ≤ offset
+    → offset ≤ pos
+    → pos + copy_len ≤ length input
+    → ((k : ℕ) → pos ≤ k → k < pos + copy_len → get_or input k 0 ≡ get_or input (k - offset) 0)
+    → SnappyDecodesTo (length input) stream (take pos input)
+    → SnappyDecodesTo (length input) (stream ++ encode_copy offset copy_len) (take (pos + copy_len) input)
+snappy_append_copy_slice input stream pos offset copy_len ibound clo chi olo ofits pfits matches ih rest =
+    let cp : copy_back copy_len offset (take pos input) ≡ take (pos + copy_len) input =
+        copies copy_len input offset pos olo ofits pfits matches in
+    ap (λ s. snappy_decode_stream (length input) s []) (append_assoc stream (encode_copy offset copy_len) rest)
+    ∙ ih (encode_copy offset copy_len ++ rest)
+    ∙ decode_encode_copy (length input) offset copy_len rest (take pos input) clo chi olo omega (omega lengths) (omega lengths)
+    ∙ ap (snappy_decode_stream (length input) rest) cp
+
+pub snappy_finish :
+    (input body : List ℕ)
+    → length input ≤ 67108864
+    → SnappyDecodesTo (length input) body input
+    → snappy_decode (encode_uvarint32 (length input) ++ body) ≡ some input
+unfolding snappy_decode_body
+snappy_finish input body ibound decodes =
+    let hdr = decode_encode_uvarint32 (length input) body omega in
+    let body_nil : snappy_decode_stream (length input) body [] ≡ snappy_decode_stream (length input) [] input =
+        ap (λ s. snappy_decode_stream (length input) s []) (sym (append-nil body)) ∙ decodes [] in
+    let end_eq : snappy_decode_stream (length input) [] input ≡ some input = grind auto in
+    ap (λ r. elim r [ none ↦ none | some p ↦ snappy_decode_stream p.0 p.1 [] ]) hdr
+    ∙ body_nil
+    ∙ end_eq
+
+pub snappy_decompress_of_decode :
+    (content stream : List ℕ) (max_decompressed : ℕ) (res : Result (List ℕ) CompressionError)
+    → length content ≤ max_decompressed
+    → snappy_decode stream ≡ some content
+    → SnappyDecompressSpec stream max_decompressed res
+    → res ≡ Ok content
+snappy_decompress_of_decode content stream _ (Ok out) _ dec spec =
+    grind only (dec, spec.1)
+snappy_decompress_of_decode content stream _ (Err CompressionError.TooLarge) fits dec spec =
+    let too_big = spec content dec in
+    absurd omega
+snappy_decompress_of_decode content stream _ (Err CompressionError.Corrupt) _ dec spec =
+    absurd (grind only (dec, spec))
+snappy_decompress_of_decode _ _ _ (Err CompressionError.TooManyFrames) _ _ spec = absurd spec
+snappy_decompress_of_decode _ _ _ (Err CompressionError.UnsupportedAlgorithm) _ _ spec = absurd spec
+
+pub copy_back_zero : (d : ℕ) (out : List ℕ) → copy_back 0 d out ≡ out
+unfolding copy_back
+copy_back_zero _ _ = refl
+
+get_or_of_elem : (xs : List ℕ) (i b : ℕ) → get_elem? xs i ≡ some b → get_or xs i 0 ≡ b
+get_or_of_elem [] _ _ hit = absurd (grind only hit)
+get_or_of_elem (_ ∷ _) zero _ hit = grind only hit
+get_or_of_elem (_ ∷ rest) (suc i) b hit = get_or_of_elem rest i b hit
+
+pub copy_back_step :
+    (rem k d : ℕ) (out : List ℕ) (b : ℕ)
+    → k < rem
+    → get_elem? out (length out - d) ≡ some b
+    → copy_back (rem - (k + 1)) d (out ++ [ b ]) ≡ copy_back (rem - k) d out
+unfolding copy_back
+copy_back_step rem k d out b lt_rem found =
+    let step_n : rem - k ≡ suc (rem - (k + 1)) = omega in
+    let elem_eq : get_or out (length out - d) 0 ≡ b = get_or_of_elem out (length out - d) b found in
+    ap (λ v. copy_back (rem - (k + 1)) d (out ++ [ v ])) (sym elem_eq)
+    ∙ sym (ap (λ n. copy_back n d out) step_n)
+
+pub snappy_decode_body_nil :
+    (declared : ℕ) (rem out : List ℕ)
+    → length rem < 1
+    → snappy_decode_body (length rem) declared rem out
+      ≡ cond (eqb (length out) declared) (some out) none
+unfolding snappy_decode_body
+snappy_decode_body_nil _ [] _ _ = refl
+snappy_decode_body_nil _ (_ ∷ _) _ lt1 = absurd (omega lengths)
+
+pub snappy_decode_body_step_ok :
+    (declared tag : ℕ) (rem rest next_rem out out' : List ℕ)
+    → rem ≡ tag ∷ rest
+    → snappy_step declared tag rest out ≡ some (out', next_rem)
+    → snappy_decode_body (length next_rem) declared next_rem out'
+      ≡ snappy_decode_body (length rem) declared rem out
+snappy_decode_body_step_ok declared tag rem rest next_rem out out' eq_rem hit =
+    sym (
+      ap (λ s. snappy_decode_stream declared s out) eq_rem
+      ∙ step_stream declared tag rest out out' next_rem hit)
+
+pub snappy_decode_body_step_err :
+    (declared tag : ℕ) (rem rest out : List ℕ)
+    → rem ≡ tag ∷ rest
+    → snappy_step declared tag rest out ≡ none
+    → snappy_decode_body (length rem) declared rem out ≡ none
+unfolding snappy_decode_body
+snappy_decode_body_step_err declared tag rem rest out eq_rem miss =
+    ap (λ s. snappy_decode_body (length s) declared s out) eq_rem
+    ∙ grind only (lengths, miss)
+
+pub snappy_empty_decodes : (n : ℕ) → SnappyDecodesTo n [] []
+snappy_empty_decodes _ _ = refl
+
+pub snappy_single_literal :
+    (input : List ℕ)
+    → 1 ≤ length input
+    → length input ≤ 67108864
+    → SnappyDecodesTo (length input) (encode_literal input) input
+snappy_single_literal input lo hi rest =
+    decode_encode_literal (length input) input rest [] lo hi (omega lengths)

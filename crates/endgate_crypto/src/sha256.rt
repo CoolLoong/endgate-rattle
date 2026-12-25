@@ -1,0 +1,249 @@
+use core::marker::Model;
+
+#[derive(Clone, Copy)]
+struct Sha256Regs {
+    a: u32,
+    b: u32,
+    c: u32,
+    d: u32,
+    e: u32,
+    f: u32,
+    g: u32,
+    h: u32,
+}
+
+impl Model for Sha256Regs {
+    ghost Value = { specs.Sha256Regs };
+    ghost Sha256Regs = {
+        λ a b c d e f g h. record {
+            a = a; b = b; c = c; d = d; e = e; f = f; g = g; h = h
+        }
+    };
+}
+
+#[inline]
+fn add32(a: u32, b: u32) -> u32
+    ensures { result ≡ (a + b) % 2 ^ 32 }
+{
+    a.wrapping_add(b)
+}
+
+#[inline]
+fn small_sigma0(x: u32) -> u32
+    ensures { result ≡ specs.sha256_small_sigma0 x }
+{
+    (x.rotate_right(7) ^ x.rotate_right(18)) ^ (x >> 3)
+}
+
+#[inline]
+fn small_sigma1(x: u32) -> u32
+    ensures { result ≡ specs.sha256_small_sigma1 x }
+{
+    (x.rotate_right(17) ^ x.rotate_right(19)) ^ (x >> 10)
+}
+
+#[inline]
+fn big_sigma0(x: u32) -> u32
+    ensures { result ≡ specs.sha256_big_sigma0 x }
+{
+    (x.rotate_right(2) ^ x.rotate_right(13)) ^ x.rotate_right(22)
+}
+
+#[inline]
+fn big_sigma1(x: u32) -> u32
+    ensures { result ≡ specs.sha256_big_sigma1 x }
+{
+    (x.rotate_right(6) ^ x.rotate_right(11)) ^ x.rotate_right(25)
+}
+
+#[inline]
+fn ch(x: u32, y: u32, z: u32) -> u32
+    ensures { result ≡ specs.sha256_ch x y z }
+{
+    (x & y) ^ ((x ^ 0xffff_ffff) & z)
+}
+
+#[inline]
+fn maj(x: u32, y: u32, z: u32) -> u32
+    ensures { result ≡ specs.sha256_maj x y z }
+{
+    ((x & y) ^ (x & z)) ^ (y & z)
+}
+
+#[inline]
+fn load_be_u32(bytes: &[u8], base: usize) -> u32
+    requires { base + 4 ≤ length bytes.now }
+    ensures { result ≡ specs.sha256_load_be_u32 bytes.now base }
+{
+    u32::from_be_bytes([
+        bytes[base],
+        bytes[base + 1],
+        bytes[base + 2],
+        bytes[base + 3],
+    ])
+}
+
+fn initial_words(bytes: &[u8], offset: usize) -> [u32; 16]
+    requires { offset + 64 ≤ length bytes.now }
+    ensures { result ≡ specs.sha256_initial_words bytes.now offset }
+{
+    [
+        load_be_u32(bytes, offset),
+        load_be_u32(bytes, offset + 4),
+        load_be_u32(bytes, offset + 8),
+        load_be_u32(bytes, offset + 12),
+        load_be_u32(bytes, offset + 16),
+        load_be_u32(bytes, offset + 20),
+        load_be_u32(bytes, offset + 24),
+        load_be_u32(bytes, offset + 28),
+        load_be_u32(bytes, offset + 32),
+        load_be_u32(bytes, offset + 36),
+        load_be_u32(bytes, offset + 40),
+        load_be_u32(bytes, offset + 44),
+        load_be_u32(bytes, offset + 48),
+        load_be_u32(bytes, offset + 52),
+        load_be_u32(bytes, offset + 56),
+        load_be_u32(bytes, offset + 60),
+    ]
+}
+
+#[inline]
+fn next_word(w: &[u32], t: usize) -> u32
+    requires { (16 ≤ t) × (t ≤ length w.now) }
+    ensures { result ≡ specs.sha256_next_word w.now t }
+{
+    add32(
+        add32(add32(small_sigma1(w[t - 2]), w[t - 7]), small_sigma0(w[t - 15])),
+        w[t - 16],
+    )
+}
+
+fn build_schedule(bytes: &[u8], offset: usize) -> Vec<u32>
+    requires { offset + 64 ≤ length bytes.now }
+    ensures exact { result ≡ specs.sha256_schedule bytes.now offset }
+    ensures len { length result ≡ 64 }
+{
+    let init = initial_words(bytes, offset);
+    let mut w: Vec<u32> = Vec::new();
+    w.extend_from_copies(&init);
+    let mut t: usize = 16;
+    'schedule: while t < 64 {
+        let nw = next_word(w.as_slice(), t);
+        w.push(nw);
+        t += 1;
+    }
+    w
+}
+
+#[inline]
+fn step_round(w: &[u32], t: usize, st: Sha256Regs) -> Sha256Regs
+    requires { (t < 64) × (length w.now ≡ 64) }
+    ensures { result ≡ specs.sha256_step w.now t st }
+{
+    let k_table: [u32; 64] = [
+        0x428a_2f98, 0x7137_4491, 0xb5c0_fbcf, 0xe9b5_dba5, 0x3956_c25b, 0x59f1_11f1, 0x923f_82a4, 0xab1c_5ed5,
+        0xd807_aa98, 0x1283_5b01, 0x2431_85be, 0x550c_7dc3, 0x72be_5d74, 0x80de_b1fe, 0x9bdc_06a7, 0xc19b_f174,
+        0xe49b_69c1, 0xefbe_4786, 0x0fc1_9dc6, 0x240c_a1cc, 0x2de9_2c6f, 0x4a74_84aa, 0x5cb0_a9dc, 0x76f9_88da,
+        0x983e_5152, 0xa831_c66d, 0xb003_27c8, 0xbf59_7fc7, 0xc6e0_0bf3, 0xd5a7_9147, 0x06ca_6351, 0x1429_2967,
+        0x27b7_0a85, 0x2e1b_2138, 0x4d2c_6dfc, 0x5338_0d13, 0x650a_7354, 0x766a_0abb, 0x81c2_c92e, 0x9272_2c85,
+        0xa2bf_e8a1, 0xa81a_664b, 0xc24b_8b70, 0xc76c_51a3, 0xd192_e819, 0xd699_0624, 0xf40e_3585, 0x106a_a070,
+        0x19a4_c116, 0x1e37_6c08, 0x2748_774c, 0x34b0_bcb5, 0x391c_0cb3, 0x4ed8_aa4a, 0x5b9c_ca4f, 0x682e_6ff3,
+        0x748f_82ee, 0x78a5_636f, 0x84c8_7814, 0x8cc7_0208, 0x90be_fffa, 0xa450_6ceb, 0xbef9_a3f7, 0xc671_78f2,
+    ];
+    let k_t = k_table[t];
+    let w_t = w[t];
+    let t1 = add32(
+        add32(add32(add32(st.h, big_sigma1(st.e)), ch(st.e, st.f, st.g)), k_t),
+        w_t,
+    );
+    let t2 = add32(big_sigma0(st.a), maj(st.a, st.b, st.c));
+    Sha256Regs {
+        a: add32(t1, t2),
+        b: st.a,
+        c: st.b,
+        d: st.c,
+        e: add32(st.d, t1),
+        f: st.e,
+        g: st.f,
+        h: st.g,
+    }
+}
+
+fn compress_block(st: Sha256Regs, bytes: &[u8], offset: usize) -> Sha256Regs
+    requires { offset + 64 ≤ length bytes.now }
+    ensures { result ≡ specs.sha256_compress_block st bytes.now offset }
+{
+    let w = build_schedule(bytes, offset);
+    let mut cur = st;
+    let mut t: usize = 0;
+    'rounds: while t < 64 {
+        cur = step_round(w.as_slice(), t, cur);
+        t += 1;
+    }
+    Sha256Regs {
+        a: add32(st.a, cur.a),
+        b: add32(st.b, cur.b),
+        c: add32(st.c, cur.c),
+        d: add32(st.d, cur.d),
+        e: add32(st.e, cur.e),
+        f: add32(st.f, cur.f),
+        g: add32(st.g, cur.g),
+        h: add32(st.h, cur.h),
+    }
+}
+
+fn pad_message(input: &[u8]) -> Vec<u8>
+    ensures exact { result ≡ specs.sha256_pad input.now }
+    ensures aligned { length result % 64 ≡ 0 }
+{
+    let len = input.len();
+    let zero_pad = (119 - (len % 64)) % 64;
+    let mut padded: Vec<u8> = Vec::new();
+    padded.extend_from_copies(input);
+    padded.push(0x80);
+    padded.extend_with_copies(0u8, zero_pad);
+    let len_bytes = (len as u64).wrapping_mul(8).to_be_bytes();
+    padded.extend_from_copies(&len_bytes);
+    padded
+}
+
+#[inline]
+fn encode_state(st: Sha256Regs) -> [u8; 32]
+    ensures { result ≡ specs.sha256_encode_state st }
+{
+    let [a0, a1, a2, a3] = st.a.to_be_bytes();
+    let [b0, b1, b2, b3] = st.b.to_be_bytes();
+    let [c0, c1, c2, c3] = st.c.to_be_bytes();
+    let [d0, d1, d2, d3] = st.d.to_be_bytes();
+    let [e0, e1, e2, e3] = st.e.to_be_bytes();
+    let [f0, f1, f2, f3] = st.f.to_be_bytes();
+    let [g0, g1, g2, g3] = st.g.to_be_bytes();
+    let [h0, h1, h2, h3] = st.h.to_be_bytes();
+    [
+        a0, a1, a2, a3, b0, b1, b2, b3, c0, c1, c2, c3, d0, d1, d2, d3,
+        e0, e1, e2, e3, f0, f1, f2, f3, g0, g1, g2, g3, h0, h1, h2, h3,
+    ]
+}
+
+pub fn sha256(input: &[u8]) -> [u8; 32]
+    ensures { result ≡ specs.sha256 input.now }
+{
+    let padded = pad_message(input);
+    let num_blocks = padded.len() / 64;
+    let mut st = Sha256Regs {
+        a: 0x6a09_e667,
+        b: 0xbb67_ae85,
+        c: 0x3c6e_f372,
+        d: 0xa54f_f53a,
+        e: 0x510e_527f,
+        f: 0x9b05_688c,
+        g: 0x1f83_d9ab,
+        h: 0x5be0_cd19,
+    };
+    let mut block_idx: usize = 0;
+    'blocks: while block_idx < num_blocks {
+        st = compress_block(st, padded.as_slice(), block_idx * 64);
+        block_idx += 1;
+    }
+    encode_state(st)
+}

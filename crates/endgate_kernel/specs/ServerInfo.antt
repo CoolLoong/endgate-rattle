@@ -1,0 +1,170 @@
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌
+from Rattle.core.specs.Traits.Cmp use is_eq, list_eq, nat_cmp
+from Rattle.endgate_kernel.types use config-server_info-Transport as Transport
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_or, length, take
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+abbrev pub byte_at : List ℕ → ℕ → ℕ
+byte_at xs i = get_or xs i 0
+
+abbrev pub bytes_eq : List ℕ → List ℕ → Bool
+bytes_eq a b = list_eq (λ x y. is_eq (nat_cmp x y)) a b
+
+abbrev pub transport_str : Transport → List ℕ
+transport_str Transport.RakNet = [ 82, 97, 107, 78, 101, 116 ]
+transport_str Transport.NetherNet = [ 78, 101, 116, 104, 101, 114, 78, 101, 116 ]
+
+abbrev pub starts_with_from : List ℕ → List ℕ → ℕ → ℕ → Bool
+starts_with_from _ _ _ zero = true
+starts_with_from hay pref idx (suc rem) =
+    cond (eqb (get_or hay idx 0) (get_or pref idx 0))
+      (starts_with_from hay pref (idx + 1) rem)
+      false
+
+abbrev pub starts_with : List ℕ → List ℕ → Bool
+starts_with hay pref =
+    cond (ltb (length hay) (length pref))
+      false
+      (starts_with_from hay pref 0 (length pref))
+
+abbrev pub strip_prefix_bytes : List ℕ → List ℕ → Option (List ℕ)
+strip_prefix_bytes hay pref =
+    cond (starts_with hay pref)
+      (some (drop (length pref) hay))
+      none
+
+abbrev pub has_scheme_sep_from : List ℕ → ℕ → ℕ → Bool
+has_scheme_sep_from _ _ zero = false
+has_scheme_sep_from bs idx (suc rem) =
+    cond (eqb (get_or bs idx 0) 58 && eqb (get_or bs (idx + 1) 0) 47 && eqb (get_or bs (idx + 2) 0) 47)
+      true
+      (has_scheme_sep_from bs (idx + 1) rem)
+
+abbrev pub has_scheme_sep : List ℕ → Bool
+has_scheme_sep bs =
+    cond (ltb (length bs) 3)
+      false
+      (has_scheme_sep_from bs 0 (length bs - 2))
+
+abbrev pub find_byte_rem : List ℕ → ℕ → ℕ → ℕ → Option ℕ
+find_byte_rem _ _ _ zero = none
+find_byte_rem bs target idx (suc rem) =
+    cond (eqb (get_or bs idx 0) target)
+      (some idx)
+      (find_byte_rem bs target (idx + 1) rem)
+
+abbrev pub find_byte_from : List ℕ → ℕ → ℕ → Option ℕ
+find_byte_from bs target idx =
+    find_byte_rem bs target idx (length bs - idx)
+
+abbrev pub rfind_byte_prefix : List ℕ → ℕ → ℕ → Option ℕ
+rfind_byte_prefix _ _ zero = none
+rfind_byte_prefix bs target (suc k) =
+    cond (eqb (get_or bs k 0) target)
+      (some k)
+      (rfind_byte_prefix bs target k)
+
+abbrev pub parse_port_acc : List ℕ → ℕ → ℕ → ℕ → Option ℕ
+parse_port_acc _ acc _ zero =
+    cond (eqb acc 0) none (some acc)
+parse_port_acc bs acc idx (suc rem) =
+    let b = get_or bs idx 0 in
+    cond (ltb b 48 || ltb 57 b)
+      none
+      (let next = acc * 10 + (b - 48) in
+       cond (ltb 65535 next)
+         none
+         (parse_port_acc bs next (idx + 1) rem))
+
+abbrev pub parse_port_bytes : List ℕ → Option ℕ
+parse_port_bytes bs =
+    cond (eqb (length bs) 0)
+      none
+      (parse_port_acc bs 0 0 (length bs))
+
+pub record ServerInfoSpec : Type 0 where
+  pub name : List ℕ
+  pub address : List ℕ
+  pub host : List ℕ
+  pub port : ℕ
+  pub transport : Option Transport
+
+abbrev pub nethernet_prefix : List ℕ
+nethernet_prefix = [ 110, 101, 116, 104, 101, 114, 110, 101, 116, 58, 47, 47 ]
+
+abbrev pub raknet_prefix : List ℕ
+raknet_prefix = [ 114, 97, 107, 110, 101, 116, 58, 47, 47 ]
+
+abbrev pub parse_server_info : List ℕ → List ℕ → Option ServerInfoSpec
+parse_server_info name addr =
+    let ta : Option (Option Transport × List ℕ) =
+      elim (strip_prefix_bytes addr nethernet_prefix) [
+        | some rest ↦ some (some Transport.NetherNet, rest)
+        | none ↦
+            elim (strip_prefix_bytes addr raknet_prefix) [
+              | some rest ↦ some (some Transport.RakNet, rest)
+              | none ↦ cond (has_scheme_sep addr) none (some (none, addr))
+            ]
+      ] in
+    elim ta [
+      | none ↦ none
+      | some p ↦
+          let transport = p.0 in
+          let authority = p.1 in
+          let hp : Option (List ℕ × Option (List ℕ)) =
+            elim (strip_prefix_bytes authority [ 91 ]) [
+              | some bracketed ↦
+                  elim (find_byte_from bracketed 93 0) [
+                    | none ↦ none
+                    | some close_idx ↦
+                        let h = take close_idx bracketed in
+                        let rest = drop (close_idx + 1) bracketed in
+                        cond (eqb (length rest) 0)
+                          (some (h, none))
+                          (elim (strip_prefix_bytes rest [ 58 ]) [
+                            | none ↦ none
+                            | some ps ↦ some (h, some ps)
+                          ])
+                  ]
+              | none ↦
+                  let f = find_byte_from authority 58 0 in
+                  let l = rfind_byte_prefix authority 58 (length authority) in
+                  elim f [
+                    | some fi ↦
+                        elim l [
+                          | some li ↦
+                              cond (eqb fi li)
+                                (some (take fi authority, some (drop (fi + 1) authority)))
+                                (some (authority, none))
+                          | none ↦ some (authority, none)
+                        ]
+                    | none ↦ some (authority, none)
+                  ]
+            ] in
+          elim hp [
+            | none ↦ none
+            | some hpair ↦
+                let host = hpair.0 in
+                let port_opt : Option ℕ =
+                  elim hpair.1 [
+                    | none ↦ some 19132
+                    | some digits ↦ parse_port_bytes digits
+                  ] in
+                elim port_opt [
+                  | none ↦ none
+                  | some port ↦
+                      cond (eqb (length host) 0)
+                        none
+                        (some (record {
+                          name = name;
+                          address = addr;
+                          host = host;
+                          port = port;
+                          transport = transport;
+                        }))
+                ]
+          ]
+    ]

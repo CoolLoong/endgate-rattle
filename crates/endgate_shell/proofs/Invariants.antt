@@ -1,0 +1,139 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use false, length, ℕ, ⊤, ◌-◌, ◌≡◌, ◌≤◌
+from Rattle.std.contracts use
+    collections-vec_deque-VecDeque-read-Hidden,
+    string-String-read-Hidden
+from Rattle.rattle_ds.contracts use timer_queue-TimerQueue-read-Hidden
+from Rattle.endgate_shell.crate.given use
+    addr-find_close_bracket-given,
+    addr-format_host_port-given,
+    addr-parse_bind_addr-given,
+    addr-parse_ipv4_bytes-given,
+    addr-parse_u16_dec_bytes-given,
+    cluster-impl-ClusterState-submit_console-given,
+    compute_pool-run_compute_worker-given,
+    console-trim_line-given,
+    drivers-jwks-run_jwks_worker-given,
+    io_thread-run_io_worker-given,
+    keyfile-encode_p384_sec1_pem-given,
+    keyfile-encode_p384_spki_pem-given,
+    keyfile-parent_directory-given,
+    keyfile-parse_p384_pem-given,
+    resolver-run_resolver_worker-given,
+    signaling_server-motd_for-given,
+    transport-host_contains_colon-given
+
+abbrev pub addr-find_close_bracket {𝓁} : addr-find_close_bracket-given {𝓁, _}
+addr-find_close_bracket = record {
+  fcb_l = λ now. now.i ≤ length now.args.b.now;
+  fcb_l-measure = λ now. length now.args.b - now.i;
+}
+
+abbrev pub addr-format_host_port {𝓁} : addr-format_host_port-given {𝓁, _}
+addr-format_host_port = record {
+  fh_c = λ now. now.i ≤ length now.hb.now;
+  fh_c-measure = λ now. length now.hb - now.i;
+}
+
+abbrev pub addr-parse_u16_dec_bytes {𝓁} : addr-parse_u16_dec_bytes-given {𝓁, _}
+addr-parse_u16_dec_bytes = record {
+  pu16_b = λ now. (now.i ≤ length now.args.b.now) × (now.acc ≤ 65535);
+  pu16_b-measure = λ now. length now.args.b - now.i;
+}
+
+abbrev pub addr-parse_ipv4_bytes {𝓁} : addr-parse_ipv4_bytes-given {𝓁, _}
+addr-parse_ipv4_bytes = record {
+  v4_b = λ now. (now.i ≤ length now.args.b.now) × (now.idx ≤ 3) × (now.cur ≤ 255) × (now.digits ≤ 3);
+  v4_b-measure = λ now. length now.args.b - now.i;
+}
+
+abbrev pub addr-parse_bind_addr {𝓁} : addr-parse_bind_addr-given {𝓁, _}
+addr-parse_bind_addr = record {
+  pb_r = λ now. now.i ≤ length now.b.now;
+  pb_r-measure = λ now. now.i;
+}
+
+abbrev pub console-trim_line {𝓁} : console-trim_line-given {𝓁, _}
+console-trim_line = record {
+  tl_l = λ now. now.start ≤ length now.b.now;
+  tl_l-measure = λ now. length now.b - now.start;
+  tl_r = λ now. (now.start ≤ now.end) × (now.end ≤ length now.b.now);
+  tl_r-measure = λ now. now.end - now.start;
+}
+
+abbrev pub keyfile-encode_p384_sec1_pem {𝓁} : keyfile-encode_p384_sec1_pem-given {𝓁, _}
+keyfile-encode_p384_sec1_pem = record {
+  pem_l = λ now. now.off ≤ length now.b64_bytes.now;
+  pem_l-measure = λ now. length now.b64_bytes - now.off;
+}
+
+abbrev pub keyfile-encode_p384_spki_pem {𝓁} : keyfile-encode_p384_spki_pem-given {𝓁, _}
+keyfile-encode_p384_spki_pem = record {
+  spki_l = λ now. now.off ≤ length now.b64_bytes.now;
+  spki_l-measure = λ now. length now.b64_bytes - now.off;
+}
+
+abbrev pub keyfile-parse_p384_pem {𝓁} : keyfile-parse_p384_pem-given {𝓁, _}
+keyfile-parse_p384_pem = record {
+  pp_l = λ now. now.pos ≤ length now.bytes.now;
+  pp_l-measure = λ now. length now.bytes - now.pos;
+  pp_e = λ now. (now.pos ≤ now.end) × (now.end ≤ length now.bytes.now);
+  pp_e-measure = λ now. length now.bytes - now.end;
+  pp_c = λ now. now.k ≤ length now.line.now;
+  pp_c-measure = λ now. length now.line - now.k;
+}
+
+abbrev pub keyfile-parent_directory {𝓁} : keyfile-parent_directory-given {𝓁, _}
+keyfile-parent_directory = record {
+  pd_s = λ now. now.i ≤ length now.b.now;
+  pd_s-measure = λ now. now.i;
+}
+
+abbrev pub signaling_server-motd_for {𝓁} : signaling_server-motd_for-given {𝓁, _}
+signaling_server-motd_for = record {
+  mf_l = λ now. now.i ≤ length now.args.motd.now.forced;
+  mf_l-measure = λ now. length now.args.motd.forced - now.i;
+}
+
+abbrev pub transport-host_contains_colon {𝓁} : transport-host_contains_colon-given {𝓁, _}
+transport-host_contains_colon = record {
+  hcc = λ now. now.i ≤ length now.b.now;
+  hcc-measure = λ now. length now.b - now.i;
+}
+
+abbrev pub cluster-impl-ClusterState-submit_console {𝓁} : cluster-impl-ClusterState-submit_console-given {𝓁, _}
+cluster-impl-ClusterState-submit_console = record {
+  cs_wait = λ now. now.guard.debt.is_owed ≡ false;
+  loop-i = λ _. ⊤;
+}
+
+abbrev pub compute_pool-run_compute_worker {𝓁} : compute_pool-run_compute_worker-given {𝓁, _}
+compute_pool-run_compute_worker = record {
+  loop-guard = λ _. ⊤;
+  cw_wait = λ now. now.guard.debt.is_owed ≡ false;
+}
+
+abbrev pub io_thread-run_io_worker {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
+    ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+    ⦃the-timer_queue-TimerQueue-read : timer_queue-TimerQueue-read-Hidden {𝓁}⦄
+    → (generics : _) → io_thread-run_io_worker-given {𝓁, _} generics
+io_thread-run_io_worker _ = record {
+  loop-guard = λ _. ⊤;
+  loop-wi = λ _. ⊤;
+  iw_wait = λ now. now.guard.debt.is_owed ≡ false;
+}
+
+abbrev pub resolver-run_resolver_worker {𝓁} : resolver-run_resolver_worker-given {𝓁, _}
+resolver-run_resolver_worker = record {
+  loop-guard = λ _. ⊤;
+  rw_wait = λ now. now.guard.debt.is_owed ≡ false;
+}
+
+abbrev pub drivers-jwks-run_jwks_worker {𝓁} : drivers-jwks-run_jwks_worker-given {𝓁, _}
+drivers-jwks-run_jwks_worker = record {
+  loop-guard = λ _. ⊤;
+  jw_wait = λ now. now.guard.debt.is_owed ≡ false;
+}

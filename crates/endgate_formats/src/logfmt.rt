@@ -1,0 +1,294 @@
+use crate::levels::Level;
+use crate::fmt::format_ip_port;
+use crate::time::UtcDateTime;
+
+#[total]
+pub const fn level_name(level: Level) -> &'static str
+    ensures { result.now ≡ specs.level_str level }
+{
+    level.as_str()
+}
+
+#[total]
+pub fn console_line(time: &UtcDateTime, level: Level, message: &str) -> String
+    ensures { result ≡ specs.format_console_line time.now level message.now }
+{
+    let hms = time.format_hms();
+    let mut out = String::with_capacity(14 + message.len());
+    out.push_str("[");
+    out.push_str(hms.as_str());
+    out.push_str(" ");
+    out.push_str(level_name(level));
+    out.push_str("]: ");
+    out.push_str(message);
+    out
+}
+
+#[total]
+pub fn console_line_colored(
+    time: &UtcDateTime,
+    level: Level,
+    message: &str,
+    colors: bool,
+) -> String
+    ensures { result ≡ specs.format_console_line_colored time.now level message.now colors }
+{
+    let line = console_line(time, level, message);
+    if !colors {
+        return line;
+    }
+    match level {
+        Level::Warn => {
+            let mut out = String::with_capacity(line.len() + 8);
+            out.push_str("\x1b[33m");
+            out.push_str(line.as_str());
+            out.push_str("\x1b[m");
+            out
+        }
+        Level::Error => {
+            let mut out = String::with_capacity(line.len() + 8);
+            out.push_str("\x1b[31m");
+            out.push_str(line.as_str());
+            out.push_str("\x1b[m");
+            out
+        }
+        Level::Debug => {
+            let mut out = String::with_capacity(line.len() + 8);
+            out.push_str("\x1b[36m");
+            out.push_str(line.as_str());
+            out.push_str("\x1b[m");
+            out
+        }
+        Level::Trace => {
+            let mut out = String::with_capacity(line.len() + 8);
+            out.push_str("\x1b[90m");
+            out.push_str(line.as_str());
+            out.push_str("\x1b[m");
+            out
+        }
+        _ => line,
+    }
+}
+
+#[total]
+fn mc_code_to_ansi(code: u8) -> Option<&'static [u8]> {
+    match code {
+        b'0' => Some(b"\x1b[0;30m"),
+        b'1' => Some(b"\x1b[0;34m"),
+        b'2' => Some(b"\x1b[0;32m"),
+        b'3' => Some(b"\x1b[0;36m"),
+        b'4' => Some(b"\x1b[0;31m"),
+        b'5' => Some(b"\x1b[0;35m"),
+        b'6' => Some(b"\x1b[0;33m"),
+        b'7' => Some(b"\x1b[0;37m"),
+        b'8' => Some(b"\x1b[0;90m"),
+        b'9' => Some(b"\x1b[0;94m"),
+        b'a' | b'A' => Some(b"\x1b[0;92m"),
+        b'b' | b'B' => Some(b"\x1b[0;96m"),
+        b'c' | b'C' => Some(b"\x1b[0;91m"),
+        b'd' | b'D' => Some(b"\x1b[0;95m"),
+        b'e' | b'E' => Some(b"\x1b[0;93m"),
+        b'f' | b'F' => Some(b"\x1b[0;97m"),
+        b'g' | b'G' => Some(b"\x1b[0;33m"),
+        b'k' | b'K' => Some(b"\x1b[5m"),
+        b'l' | b'L' => Some(b"\x1b[1m"),
+        b'm' | b'M' => Some(b"\x1b[9m"),
+        b'n' | b'N' => Some(b"\x1b[4m"),
+        b'o' | b'O' => Some(b"\x1b[3m"),
+        b'r' | b'R' => Some(b"\x1b[0m"),
+        _ => None,
+    }
+}
+
+#[total]
+pub fn render_mc_formatting(msg: &str, ansi: bool) -> String {
+    let b = msg.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(b.len());
+    let mut dirty = false;
+    let mut i: usize = 0;
+    'mc_lp: while i < b.len() {
+        if i + 1 < b.len() && b[i] == 0xc2 && b[i + 1] == 0xa7 {
+            i += 2;
+            if i < b.len() {
+                let first = b[i];
+                if first < 0x80 {
+                    i += 1;
+                    if ansi {
+                        if let Some(seq) = mc_code_to_ansi(first) {
+                            out.extend_from_copies(seq);
+                            dirty = first != b'r' && first != b'R';
+                        }
+                    }
+                } else if first < 0xe0 && i + 2 <= b.len() {
+                    i += 2;
+                } else if first < 0xf0 && i + 3 <= b.len() {
+                    i += 3;
+                } else if i + 4 <= b.len() {
+                    i += 4;
+                } else {
+                    i = b.len();
+                }
+            }
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    if dirty {
+        out.extend_from_copies(b"\x1b[0m");
+    }
+    match core::str::from_utf8(out.as_slice()) {
+        Ok(s) => String::from(s),
+        Err(_) => String::from(msg),
+    }
+}
+
+#[total]
+pub fn file_line(
+    time: &UtcDateTime,
+    thread: &str,
+    level: Level,
+    logger: &str,
+    message: &str,
+) -> String
+    ensures { result ≡ specs.format_file_line time.now thread.now level logger.now message.now }
+{
+    let hms = time.format_hms();
+    let cap = 24usize
+        .saturating_add(thread.len())
+        .saturating_add(logger.len())
+        .saturating_add(message.len());
+    let mut out = String::with_capacity(cap);
+    out.push_str("[");
+    out.push_str(hms.as_str());
+    out.push_str("] [");
+    out.push_str(thread);
+    out.push_str("/");
+    out.push_str(level_name(level));
+    out.push_str("] [");
+    out.push_str(logger);
+    out.push_str("]: ");
+    out.push_str(message);
+    out.push_str("\n");
+    out
+}
+
+#[total]
+fn digit_str(d: u16) -> &'static str
+    ensures { result.now ≡ [ 48 + (d % 10) ] }
+{
+    match d % 10 {
+        0 => "0",
+        1 => "1",
+        2 => "2",
+        3 => "3",
+        4 => "4",
+        5 => "5",
+        6 => "6",
+        7 => "7",
+        8 => "8",
+        _ => "9",
+    }
+}
+
+#[total]
+fn format_u16_decimal(n: u16) -> String
+    ensures { result ≡ specs.u16_decimal n }
+{
+    let mut out = String::with_capacity(5);
+    if n >= 10000 {
+        out.push_str(digit_str(n / 10000));
+    }
+    if n >= 1000 {
+        out.push_str(digit_str(n / 1000));
+    }
+    if n >= 100 {
+        out.push_str(digit_str(n / 100));
+    }
+    if n >= 10 {
+        out.push_str(digit_str(n / 10));
+    }
+    out.push_str(digit_str(n));
+    out
+}
+
+#[total]
+fn rfind_slash(bytes: &[u8]) -> Option<usize>
+    ensures exact { result ≡ specs.rfind_slash_prefix bytes.now (length bytes.now) }
+    ensures found {
+        (idx : ℕ) → result ≡ Some idx →
+        (idx < length bytes.now) × (specs.byte_at bytes.now idx ≡ 47)
+    }
+{
+    let mut i: usize = bytes.len();
+    'slash_scan: while i > 0 {
+        i -= 1;
+        if bytes[i] == 47 {
+            return Some(i);
+        }
+    }
+    None
+}
+
+#[total]
+pub fn parent_dir<'a>(path: &'a str) -> &'a str
+    ensures { result.now ≡ specs.parent_dir_bytes path.now }
+{
+    match rfind_slash(path.as_bytes()) {
+        None => "",
+        Some(idx) => {
+            let (dir, _) = path.split_at(idx);
+            dir
+        }
+    }
+}
+
+#[total]
+pub fn archive_filename(base_path: &str, time: &UtcDateTime, index: u16) -> String
+    ensures { result ≡ specs.archive_filename_spec base_path.now time.now index }
+{
+    if index == 0 {
+        return String::from(base_path);
+    }
+    let dir = parent_dir(base_path);
+    let ymd = time.format_ymd();
+    let idx_str = format_u16_decimal(index);
+    let mut out = String::with_capacity(dir.len() + 24);
+    if !dir.is_empty() {
+        out.push_str(dir);
+        out.push_str("/");
+    }
+    out.push_str(ymd.as_str());
+    out.push_str("-");
+    out.push_str(idx_str.as_str());
+    out.push_str(".log.gz");
+    out
+}
+
+pub fn player_label(name: Option<&str>, ip: &[u8], is_v6: bool, port: u16) -> String {
+    let addr = format_ip_port(ip, is_v6, port);
+    let who = match name {
+        Some(n) => n,
+        None => "unknown",
+    };
+    let mut out = String::with_capacity(24usize.saturating_add(who.len()).saturating_add(addr.len()));
+    out.push_str("[connected player] ");
+    out.push_str(who);
+    out.push_str(" (");
+    out.push_str(addr.as_str());
+    out.push_str(")");
+    out
+}
+
+pub fn server_conn_label(name: Option<&str>, server: &str) -> String {
+    let who = match name {
+        Some(n) => n,
+        None => "unknown",
+    };
+    let mut out = String::with_capacity(26usize.saturating_add(who.len()).saturating_add(server.len()));
+    out.push_str("[server connection] ");
+    out.push_str(who);
+    out.push_str(" -> ");
+    out.push_str(server);
+    out
+}

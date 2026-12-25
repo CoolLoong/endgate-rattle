@@ -1,0 +1,484 @@
+use crate::cluster::ClusterState;
+use crate::io_thread::{IoJob, IoThreadHandle};
+use crate::keyfile::fill_random_bytes;
+use crate::os::{EPOLLIN, EpollEvent, EpollPoller, EventFd, monotonic_now_ns};
+use crate::tokens::{Token, encode_token};
+use core::sync::atomic::{AtomicBool, Ordering};
+use endgate_formats::{
+    JsonValue, Level, MAX_GZIP_DECOMPRESSED, gzip_compress, push_u64_dec, to_json_string,
+};
+use endgate_kernel::PROXY_VERSION_STR;
+use endgate_net::{FetchProgress, HttpsFetch, Target, builtin_trust_anchors};
+use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, UNIX_EPOCH};
+
+pub const DEFAULT_BSTATS_URL: &str = "https://bStats.org/api/v2/data/server-implementation";
+pub const DEFAULT_BSTATS_SERVICE_ID: i32 = 30353;
+const METRICS_VERSION: &str = "3.0.1";
+const BSTATS_USER_AGENT: &str = "Metrics-Service/1";
+const SUBMIT_TIMEOUT_SECS: u64 = 10;
+const SUBMIT_TIMEOUT_MS: u64 = 10_000;
+const INITIAL_DELAY_BASE_MS: u64 = 180_000;
+const INITIAL_DELAY_JITTER_MS: u64 = 180_000;
+const SECOND_DELAY_JITTER_MS: u64 = 1_800_000;
+const SUBMIT_INTERVAL_MS: u64 = 1_800_000;
+const OVERRIDE_INITIAL_DELAY_MS: u64 = 500;
+const WAIT_CHUNK_MAX_MS: u64 = 60_000;
+
+pub struct MetricsThreadHandle {
+    stop: Arc<AtomicBool>,
+    wake: Arc<EventFd>,
+    handle: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Drop for MetricsThreadHandle {
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn drop(&mut self) {
+        self.stop_and_join();
+    }
+}
+
+#[total]
+fn make_single_line_chart(chart_id: &str, value: i64) -> JsonValue {
+    let mut data_fields = Vec::with_capacity(1);
+    data_fields.push((String::from("value"), JsonValue::Int(value)));
+    let mut chart_fields = Vec::with_capacity(2);
+    chart_fields.push((String::from("chartId"), JsonValue::Str(String::from(chart_id))));
+    chart_fields.push((String::from("data"), JsonValue::Object(data_fields)));
+    JsonValue::Object(chart_fields)
+}
+
+#[total]
+fn make_simple_pie_chart(chart_id: &str, value: &str) -> JsonValue {
+    let mut data_fields = Vec::with_capacity(1);
+    data_fields.push((String::from("value"), JsonValue::Str(String::from(value))));
+    let mut chart_fields = Vec::with_capacity(2);
+    chart_fields.push((String::from("chartId"), JsonValue::Str(String::from(chart_id))));
+    chart_fields.push((String::from("data"), JsonValue::Object(data_fields)));
+    JsonValue::Object(chart_fields)
+}
+
+#[total]
+pub fn build_bstats_payload(
+    server_uuid: &str,
+    service_id: i32,
+    os_version: &str,
+    core_count: usize,
+    players: usize,
+    managed_servers: usize,
+    online_mode: bool,
+    version: &str,
+) -> String {
+    let mut charts: Vec<JsonValue> = Vec::with_capacity(4);
+    if players > 0 {
+        let p = if players > (i64::MAX as usize) {
+            i64::MAX
+        } else {
+            players as i64
+        };
+        charts.push(make_single_line_chart("players", p));
+    }
+    if managed_servers > 0 {
+        let m = if managed_servers > (i64::MAX as usize) {
+            i64::MAX
+        } else {
+            managed_servers as i64
+        };
+        charts.push(make_single_line_chart("managed_servers", m));
+    }
+    charts.push(make_simple_pie_chart(
+        "online_mode",
+        if online_mode { "online" } else { "offline" },
+    ));
+    charts.push(make_simple_pie_chart("endgate_version", version));
+
+    let mut service_fields = Vec::with_capacity(2);
+    service_fields.push((String::from("id"), JsonValue::Int(service_id as i64)));
+    service_fields.push((String::from("customCharts"), JsonValue::Array(charts)));
+
+    let cores = if core_count > (i64::MAX as usize) {
+        i64::MAX
+    } else {
+        core_count as i64
+    };
+
+    let mut root = Vec::with_capacity(7);
+    root.push((String::from("osName"), JsonValue::Str(String::from("Linux"))));
+    root.push((String::from("osArch"), JsonValue::Str(String::from("amd64"))));
+    root.push((
+        String::from("osVersion"),
+        JsonValue::Str(String::from(os_version)),
+    ));
+    root.push((String::from("coreCount"), JsonValue::Int(cores)));
+    root.push((String::from("service"), JsonValue::Object(service_fields)));
+    root.push((
+        String::from("serverUUID"),
+        JsonValue::Str(String::from(server_uuid)),
+    ));
+    root.push((
+        String::from("metricsVersion"),
+        JsonValue::Str(String::from(METRICS_VERSION)),
+    ));
+    to_json_string(&JsonValue::Object(root))
+}
+
+#[partial]
+#[unconfined]
+fn unix_now_i64() -> i64 {
+    match UNIX_EPOCH.try_elapsed() {
+        Ok(d) => {
+            let s = d.as_secs();
+            if s <= (i64::MAX as u64) {
+                s as i64
+            } else {
+                i64::MAX
+            }
+        }
+        Err(_) => 1_750_000_000,
+    }
+}
+
+#[partial]
+#[unconfined]
+fn unix_now_u64() -> u64 {
+    match UNIX_EPOCH.try_elapsed() {
+        Ok(d) => d.as_secs(),
+        Err(_) => 0,
+    }
+}
+
+#[partial]
+#[unconfined]
+fn random_u64() -> u64 {
+    let mut b = [0u8; 8];
+    let _ = fill_random_bytes(&mut b);
+    u64::from_le_bytes(b)
+}
+
+#[partial]
+#[unconfined]
+fn read_os_version() -> String {
+    let Ok(raw) = fs::read_to_string("/proc/sys/kernel/osrelease") else {
+        return String::from("unknown");
+    };
+    let bytes = raw.as_bytes();
+    let mut end = bytes.len();
+    while end > 0 {
+        match bytes.get(end - 1) {
+            Some(b) if *b == 10 || *b == 13 || *b == 32 || *b == 9 => {
+                end -= 1;
+            }
+            _ => break,
+        }
+    }
+    if end == 0 {
+        return String::from("unknown");
+    }
+    if raw.is_char_boundary(end) {
+        let (head, _) = raw.split_at(end);
+        return String::from(head);
+    }
+    raw
+}
+
+#[partial]
+#[unconfined]
+fn submit_bstats(uri: &str, payload_json: &str) -> Result<u16, String> {
+    let Some(target) = Target::parse(uri) else {
+        return Err(String::from("invalid bStats endpoint URL"));
+    };
+    let payload_bytes = payload_json.as_bytes();
+    if payload_bytes.len() > MAX_GZIP_DECOMPRESSED {
+        return Err(String::from("bStats payload too large"));
+    }
+    let compressed = gzip_compress(payload_bytes, 6);
+    let Ok(mut tcp) = TcpStream::connect((target.host.as_str(), target.port)) else {
+        return Err(String::from("unable to connect to bStats"));
+    };
+    let timeout = Duration::from_secs(SUBMIT_TIMEOUT_SECS);
+    let _ = tcp.set_read_timeout(Some(timeout));
+    let _ = tcp.set_write_timeout(Some(timeout));
+
+    let mut entropy = [0u8; 96];
+    if !fill_random_bytes(&mut entropy) {
+        return Err(String::from("unable to gather randomness for bStats TLS"));
+    }
+    let now_unix = unix_now_i64();
+    let now_ms = monotonic_now_ns() / 1_000_000;
+    let headers = [
+        ("Content-Encoding", "gzip"),
+        ("Content-Type", "application/json"),
+        ("User-Agent", BSTATS_USER_AGENT),
+    ];
+    let Some(mut fetch) = HttpsFetch::new_post(
+        &target,
+        &headers,
+        compressed.as_slice(),
+        &entropy,
+        builtin_trust_anchors(),
+        now_unix,
+        now_ms,
+        SUBMIT_TIMEOUT_MS,
+    ) else {
+        return Err(String::from("unable to initialize bStats HTTPS request"));
+    };
+
+    let mut buf = [0u8; 4096];
+    loop {
+        let mut out_guard: usize = 0;
+        while out_guard < 64 {
+            out_guard += 1;
+            let Some(chunk) = fetch.poll_output() else {
+                break;
+            };
+            if tcp.write_all(chunk.as_slice()).is_err() {
+                return Err(String::from("unable to write bStats request"));
+            }
+        }
+        let cur_ms = monotonic_now_ns() / 1_000_000;
+        if let FetchProgress::Failed(_) = fetch.on_timeout(cur_ms) {
+            return Err(String::from("bStats request timed out"));
+        }
+        match tcp.read(&mut buf) {
+            Ok(0) => match fetch.on_eof() {
+                FetchProgress::Done(resp) => return Ok(resp.status_code()),
+                _ => return Err(String::from("unexpected EOF from bStats")),
+            },
+            Ok(n) => {
+                let lim = if n <= buf.len() { n } else { buf.len() };
+                match fetch.feed(&buf[0..lim]) {
+                    FetchProgress::Pending => {}
+                    FetchProgress::Done(resp) => {
+                        let mut fg: usize = 0;
+                        while fg < 16 {
+                            fg += 1;
+                            let Some(chunk) = fetch.poll_output() else {
+                                break;
+                            };
+                            let _ = tcp.write_all(chunk.as_slice());
+                        }
+                        return Ok(resp.status_code());
+                    }
+                    FetchProgress::Failed(_) => {
+                        return Err(String::from("bStats TLS/HTTP response failed"));
+                    }
+                }
+            }
+            Err(_) => return Err(String::from("unable to read bStats response")),
+        }
+    }
+}
+
+#[partial]
+#[unconfined]
+fn wait_interruptible(
+    poller: &EpollPoller,
+    wake: &EventFd,
+    stop: &AtomicBool,
+    delay_ms: u64,
+) -> bool {
+    let target_ms = (monotonic_now_ns() / 1_000_000).saturating_add(delay_ms);
+    let mut evs = [EpollEvent::new(0, 0); 4];
+    loop {
+        if stop.load(Ordering::Acquire) {
+            let _ = wake.drain();
+            return false;
+        }
+        let now_ms = monotonic_now_ns() / 1_000_000;
+        if now_ms >= target_ms {
+            return true;
+        }
+        let rem = target_ms - now_ms;
+        let chunk = if rem > WAIT_CHUNK_MAX_MS {
+            WAIT_CHUNK_MAX_MS
+        } else {
+            rem
+        };
+        let _ = poller.wait(&mut evs, Some(chunk as u32));
+        if stop.load(Ordering::Acquire) {
+            let _ = wake.drain();
+            return false;
+        }
+    }
+}
+
+#[partial]
+#[unconfined]
+fn log_metrics_failure(io: &IoThreadHandle, detail: &str) {
+    let mut msg = String::from("Failed to submit bStats metrics: ");
+    msg.push_str(detail);
+    io.submit(IoJob::Log {
+        unix_secs: unix_now_u64(),
+        thread: "Metrics",
+        level: Level::Warn,
+        logger: "Metrics",
+        message: msg,
+    });
+}
+
+#[partial]
+#[unconfined]
+fn submit_once(
+    uri: &str,
+    server_uuid: &str,
+    service_id: i32,
+    os_version: &str,
+    core_count: usize,
+    log_failure: bool,
+    cluster: &ClusterState,
+    io: &IoThreadHandle,
+) {
+    let (players, managed_servers, online_mode) = cluster.metrics_snapshot();
+    let payload = build_bstats_payload(
+        server_uuid,
+        service_id,
+        os_version,
+        core_count,
+        players,
+        managed_servers,
+        online_mode,
+        PROXY_VERSION_STR,
+    );
+    match submit_bstats(uri, payload.as_str()) {
+        Ok(status) => {
+            if log_failure && (status < 200 || status >= 300) {
+                let mut detail = String::from("HTTP status ");
+                push_u64_dec(&mut detail, status as u64);
+                log_metrics_failure(io, detail.as_str());
+            }
+        }
+        Err(reason) => {
+            if log_failure {
+                log_metrics_failure(io, reason.as_str());
+            }
+        }
+    }
+}
+
+#[partial]
+#[unconfined]
+fn run_metrics_worker(
+    uri: String,
+    server_uuid: String,
+    service_id: i32,
+    core_count: usize,
+    log_failure: bool,
+    is_override_url: bool,
+    cluster: Arc<ClusterState>,
+    io: Arc<IoThreadHandle>,
+    poller: EpollPoller,
+    wake: Arc<EventFd>,
+    stop: Arc<AtomicBool>,
+) {
+    let os_version = read_os_version();
+    let initial_delay_ms = if is_override_url {
+        OVERRIDE_INITIAL_DELAY_MS
+    } else {
+        INITIAL_DELAY_BASE_MS.saturating_add(random_u64() % INITIAL_DELAY_JITTER_MS)
+    };
+    if !wait_interruptible(&poller, &*wake, &*stop, initial_delay_ms) {
+        return;
+    }
+    submit_once(
+        uri.as_str(),
+        server_uuid.as_str(),
+        service_id,
+        os_version.as_str(),
+        core_count,
+        log_failure,
+        &*cluster,
+        &*io,
+    );
+    let second_delay_ms = if is_override_url {
+        SUBMIT_INTERVAL_MS
+    } else {
+        random_u64() % SECOND_DELAY_JITTER_MS
+    };
+    if !wait_interruptible(&poller, &*wake, &*stop, second_delay_ms) {
+        return;
+    }
+    loop {
+        submit_once(
+            uri.as_str(),
+            server_uuid.as_str(),
+            service_id,
+            os_version.as_str(),
+            core_count,
+            log_failure,
+            &*cluster,
+            &*io,
+        );
+        if !wait_interruptible(&poller, &*wake, &*stop, SUBMIT_INTERVAL_MS) {
+            break;
+        }
+    }
+}
+
+impl MetricsThreadHandle {
+    #[partial]
+    #[unconfined]
+    pub fn spawn(
+        uri: String,
+        server_uuid: String,
+        service_id: i32,
+        core_count: usize,
+        log_failure: bool,
+        is_override_url: bool,
+        cluster: Arc<ClusterState>,
+        io: Arc<IoThreadHandle>,
+    ) -> Option<MetricsThreadHandle> {
+        let Ok(poller) = EpollPoller::create() else {
+            return None;
+        };
+        let Ok(wake_raw) = EventFd::create() else {
+            return None;
+        };
+        let wake = Arc::new(wake_raw);
+        if poller
+            .add(wake.raw_fd(), EPOLLIN, encode_token(Token::Wake))
+            .is_err()
+        {
+            return None;
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let wake_bg = Arc::clone(&wake);
+        let handle = thread::spawn(move || {
+            run_metrics_worker(
+                uri,
+                server_uuid,
+                service_id,
+                core_count,
+                log_failure,
+                is_override_url,
+                cluster,
+                io,
+                poller,
+                wake_bg,
+                stop_bg,
+            );
+        });
+        Some(MetricsThreadHandle {
+            stop,
+            wake,
+            handle: Mutex::new(Some(handle)),
+        })
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn stop_and_join(&self) {
+        self.stop.store(true, Ordering::Release);
+        let _ = self.wake.notify();
+        let h = self.handle.lock().take();
+        if let Some(jh) = h {
+            let _ = jh.join();
+        }
+    }
+}

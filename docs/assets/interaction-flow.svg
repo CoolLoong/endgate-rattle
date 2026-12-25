@@ -1,0 +1,102 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="4 -14 1256 664" width="1256" height="664">
+  <defs>
+    <filter id="softShadow" x="-4%" y="-4%" width="108%" height="112%">
+      <feDropShadow dx="0" dy="1.4" stdDeviation="1.5" flood-color="#0f172a" flood-opacity="0.06"/>
+    </filter>
+  </defs>
+  <rect x="4" y="-14" width="1256" height="664" fill="#ffffff"/>
+  <rect x="280" y="92" width="650" height="294" rx="12" ry="12" fill="#f8fbff" stroke="#74c0fc" stroke-width="1.5" stroke-dasharray="7 5"/>
+  <rect x="280" y="422" width="650" height="196" rx="12" ry="12" fill="#faf8ff" stroke="#b197fc" stroke-width="1.5" stroke-dasharray="7 5"/>
+  <rect x="988" y="92" width="240" height="526" rx="12" ry="12" fill="#fffaf5" stroke="#ffc078" stroke-width="1.5" stroke-dasharray="7 5"/>
+  <rect x="36" y="182" width="186" height="108" rx="10" ry="10" fill="#f8f9fa" stroke="#495057" stroke-width="2.0" filter="url(#softShadow)"/>
+  <rect x="304" y="188" width="170" height="96" rx="10" ry="10" fill="#e7f5ff" stroke="#1971c2" stroke-width="2.0" filter="url(#softShadow)"/>
+  <rect x="554" y="134" width="344" height="68" rx="10" ry="10" fill="#e6fcf5" stroke="#099268" stroke-width="2.0" filter="url(#softShadow)"/>
+  <polygon points="630.0,250.0 706.0,302.0 630.0,354.0 554.0,302.0" fill="#fff9db" stroke="#e67700" stroke-width="2.0" stroke-linejoin="round" filter="url(#softShadow)"/>
+  <rect x="764" y="260" width="142" height="84" rx="10" ry="10" fill="#e7f5ff" stroke="#1971c2" stroke-width="2.0" filter="url(#softShadow)"/>
+  <rect x="304" y="476" width="200" height="86" rx="10" ry="10" fill="#f3f0ff" stroke="#6741d9" stroke-width="2.0" filter="url(#softShadow)"/>
+  <rect x="554" y="476" width="210" height="86" rx="10" ry="10" fill="#f3f0ff" stroke="#6741d9" stroke-width="2.0" filter="url(#softShadow)"/>
+  <rect x="1014" y="178" width="188" height="128" rx="10" ry="10" fill="#fff4e6" stroke="#d9480f" stroke-width="2.0" filter="url(#softShadow)"/>
+  <rect x="1014" y="476" width="188" height="86" rx="10" ry="10" fill="#f3f0ff" stroke="#6741d9" stroke-width="2.0" filter="url(#softShadow)"/>
+  <path d="M 222.0 236.0 L 304.0 236.0" fill="none" stroke="#1971c2" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round"/>
+  <polygon points="304.0,236.0 295.0,240.3 295.0,231.7" fill="#1971c2"/>
+  <polygon points="222.0,236.0 231.0,231.7 231.0,240.3" fill="#1971c2"/>
+  <path d="M 474.0 212.0 L 502.0 212.0 Q 512.0 212.0 512.0 202.0 L 512.0 178.0 Q 512.0 168.0 522.0 168.0 L 554.0 168.0" fill="none" stroke="#099268" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round"/>
+  <polygon points="554.0,168.0 545.0,172.3 545.0,163.7" fill="#099268"/>
+  <polygon points="474.0,212.0 483.0,207.7 483.0,216.3" fill="#099268"/>
+  <path d="M 898.0 168.0 L 948.0 168.0 Q 958.0 168.0 958.0 178.0 L 958.0 204.0 Q 958.0 214.0 968.0 214.0 L 1014.0 214.0" fill="none" stroke="#099268" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round"/>
+  <polygon points="1014.0,214.0 1005.0,218.3 1005.0,209.7" fill="#099268"/>
+  <polygon points="898.0,168.0 907.0,163.7 907.0,172.3" fill="#099268"/>
+  <path d="M 474.0 260.0 L 502.0 260.0 Q 512.0 260.0 512.0 270.0 L 512.0 292.0 Q 512.0 302.0 522.0 302.0 L 554.0 302.0" fill="none" stroke="#1971c2" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round"/>
+  <polygon points="554.0,302.0 545.0,306.3 545.0,297.7" fill="#1971c2"/>
+  <path d="M 706.0 302.0 L 764.0 302.0" fill="none" stroke="#099268" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round"/>
+  <polygon points="764.0,302.0 755.0,306.3 755.0,297.7" fill="#099268"/>
+  <path d="M 630.0 354.0 L 630.0 394.0 Q 630.0 404.0 620.0 404.0 L 484.0 404.0 Q 474.0 404.0 474.0 414.0 L 474.0 476.0" fill="none" stroke="#6741d9" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round"/>
+  <polygon points="474.0,476.0 469.7,467.0 478.3,467.0" fill="#6741d9"/>
+  <path d="M 504.0 519.0 L 554.0 519.0" fill="none" stroke="#6741d9" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round"/>
+  <polygon points="554.0,519.0 545.0,523.3 545.0,514.7" fill="#6741d9"/>
+  <polygon points="504.0,519.0 513.0,514.7 513.0,523.3" fill="#6741d9"/>
+  <path d="M 764.0 503.0 L 825.0 503.0 Q 835.0 503.0 835.0 493.0 L 835.0 344.0" fill="none" stroke="#6741d9" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round"/>
+  <polygon points="835.0,344.0 839.3,353.0 830.7,353.0" fill="#6741d9"/>
+  <path d="M 906.0 302.0 L 948.0 302.0 Q 958.0 302.0 958.0 292.0 L 958.0 284.0 Q 958.0 274.0 968.0 274.0 L 1014.0 274.0" fill="none" stroke="#d9480f" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round"/>
+  <polygon points="1014.0,274.0 1005.0,278.3 1005.0,269.7" fill="#d9480f"/>
+  <polygon points="906.0,302.0 915.0,297.7 915.0,306.3" fill="#d9480f"/>
+  <path d="M 404.0 562.0 L 404.0 582.0 Q 404.0 592.0 414.0 592.0 L 950.0 592.0 Q 960.0 592.0 960.0 582.0 L 960.0 542.0 Q 960.0 532.0 970.0 532.0 L 1014.0 532.0" fill="none" stroke="#6741d9" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round"/>
+  <polygon points="1014.0,532.0 1005.0,536.3 1005.0,527.7" fill="#6741d9"/>
+  <polygon points="404.0,562.0 408.3,571.0 399.7,571.0" fill="#6741d9"/>
+  <path d="M 1108.0 476.0 L 1108.0 306.0" fill="none" stroke="#d9480f" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round"/>
+  <polygon points="1108.0,306.0 1112.3,315.0 1103.7,315.0" fill="#d9480f"/>
+  <polygon points="1108.0,476.0 1103.7,467.0 1112.3,467.0" fill="#d9480f"/>
+  <text x="129.0" y="217.5" font-family='"DejaVu Sans", "Liberation Sans", sans-serif' font-size="14" font-weight="600" fill="#1e1e1e" text-anchor="middle" dominant-baseline="central">Bedrock Client</text>
+  <text x="129.0" y="236.0" font-family='"DejaVu Sans", "Liberation Sans", sans-serif' font-size="12.5" font-weight="500" fill="#495057" text-anchor="middle" dominant-baseline="central">Minecraft Bedrock</text>
+  <text x="129.0" y="254.5" font-family='"DejaVu Sans", "Liberation Sans", sans-serif' font-size="12.5" font-weight="500" fill="#495057" text-anchor="middle" dominant-baseline="central">(1.26.40 to 1.26.71)</text>
+  <text x="389.0" y="218.2" font-family='"DejaVu Sans", "Liberation Sans", sans-serif' font-size="13.5" font-weight="600" fill="#1e1e1e" text-anchor="middle" dominant-baseline="central">Proxy Ingress</text>
+  <text x="389.0" y="236.0" font-family='"DejaVu Sans", "Liberation Sans", sans-serif' font-size="12.0" font-weight="500" fill="#495057" text-anchor="middle" dominant-baseline="central">NetherNet Decode</text>
+  <text x="389.0" y="253.8" font-family='"DejaVu Sans", "Liberation Sans", sans-serif' font-size="12.0" font-weight="500" fill="#495057" text-anchor="middle" dominant-baseline="central">Classify Packet</text>
+  <text x="726.0" y="159.1" font-family='"DejaVu Sans", "Liberation Sans", sans-serif' font-size="13.5" font-weight="600" fill="#1e1e1e" text-anchor="middle" dominant-baseline="central">Fast-Path Forwarding (No Plugins)</text>
+  <text x="726.0" y="176.9" font-family='"DejaVu Sans", "Liberation Sans", sans-serif' font-size="12.0" font-weight="500" fill="#495057" text-anchor="middle" dominant-baseline="central">Batch Pass-Through / Scan-Splice Entity ID Rewrite</text>
+  <text x="630.0" y="293.4" font-family='"DejaVu Sans", "Liberation Sans", sans-serif' font-size="13" font-weight="600" fill="#1e1e1e" text-anchor="middle" dominant-baseline="central">Hook</text>
+  <text x="630.0" y="310.6" font-family='"DejaVu Sans", "Liberation Sans", sans-serif' font-size="11.5" font-weight="600" fill="#1e1e1e" text-anchor="middle" dominant-baseline="central">Subscribed?</text>
+  <text x="835.0" y="284.8" font-family='"DejaVu Sans", "Liberation Sans", sans-serif' font-size="13" font-weight="600" fill="#1e1e1e" text-anchor="middle" dominant-baseline="central">Auth / Switch</text>
+  <text x="835.0" y="302.0" font-family='"DejaVu Sans", "Liberation Sans", sans-serif' font-size="11.5" font-weight="500" fill="#495057" text-anchor="middle" dominant-baseline="central">Server Transfer &amp;</text>
+  <text x="835.0" y="319.2" font-family='"DejaVu Sans", "Liberation Sans", sans-serif' font-size="11.5" font-weight="500" fill="#495057" text-anchor="middle" dominant-baseline="central">World Cleanup</text>
+  <text x="404.0" y="501.2" font-family='"DejaVu Sans", "Liberation Sans", sans-serif' font-size="13.5" font-weight="600" fill="#1e1e1e" text-anchor="middle" dominant-baseline="central">Proxy Control Plane</text>
+  <text x="404.0" y="519.0" font-family='"DejaVu Sans", "Liberation Sans", sans-serif' font-size="12.0" font-weight="500" fill="#495057" text-anchor="middle" dominant-baseline="central">EGCP v1 (0600 Unix)</text>
+  <text x="404.0" y="536.8" font-family='"DejaVu Sans", "Liberation Sans", sans-serif' font-size="12.0" font-weight="500" fill="#495057" text-anchor="middle" dominant-baseline="central">Local Auth · Cluster State</text>
+  <text x="659.0" y="501.2" font-family='"DejaVu Sans", "Liberation Sans", sans-serif' font-size="13.5" font-weight="600" fill="#1e1e1e" text-anchor="middle" dominant-baseline="central">Python Plugin</text>
+  <text x="659.0" y="519.0" font-family='"DejaVu Sans", "Liberation Sans", sans-serif' font-size="12.0" font-weight="500" fill="#495057" text-anchor="middle" dominant-baseline="central">Velocity 3.4 SDK</text>
+  <text x="659.0" y="536.8" font-family='"DejaVu Sans", "Liberation Sans", sans-serif' font-size="12.0" font-weight="500" fill="#495057" text-anchor="middle" dominant-baseline="central">Allow / Rewrite / Route / Deny</text>
+  <text x="1108.0" y="214.3" font-family='"DejaVu Sans", "Liberation Sans", sans-serif' font-size="14" font-weight="600" fill="#1e1e1e" text-anchor="middle" dominant-baseline="central">Endstone / BDS</text>
+  <text x="1108.0" y="232.8" font-family='"DejaVu Sans", "Liberation Sans", sans-serif' font-size="12.5" font-weight="500" fill="#495057" text-anchor="middle" dominant-baseline="central">Backend Servers</text>
+  <text x="1108.0" y="251.2" font-family='"DejaVu Sans", "Liberation Sans", sans-serif' font-size="12.5" font-weight="500" fill="#495057" text-anchor="middle" dominant-baseline="central">Lobby · Survival · Mini</text>
+  <text x="1108.0" y="269.7" font-family='"DejaVu Sans", "Liberation Sans", sans-serif' font-size="12.5" font-weight="500" fill="#495057" text-anchor="middle" dominant-baseline="central">Game World Runtime</text>
+  <text x="1108.0" y="501.2" font-family='"DejaVu Sans", "Liberation Sans", sans-serif' font-size="13.5" font-weight="600" fill="#1e1e1e" text-anchor="middle" dominant-baseline="central">Endstone Bridge</text>
+  <text x="1108.0" y="519.0" font-family='"DejaVu Sans", "Liberation Sans", sans-serif' font-size="12.0" font-weight="500" fill="#495057" text-anchor="middle" dominant-baseline="central">packet_id = 1023 Library</text>
+  <text x="1108.0" y="536.8" font-family='"DejaVu Sans", "Liberation Sans", sans-serif' font-size="12.0" font-weight="500" fill="#495057" text-anchor="middle" dominant-baseline="central">endgate:register · Channels</text>
+  <text x="36.0" y="33.6" font-family='"DejaVu Sans", "Liberation Sans", sans-serif' font-size="24" font-weight="600" fill="#1e1e1e" text-anchor="start" dominant-baseline="central">Client / Proxy / Server / Plugin Interaction Flow</text>
+  <text x="36.0" y="60.8" font-family='"DejaVu Sans", "Liberation Sans", sans-serif' font-size="13.5" font-weight="400" fill="#5c6370" text-anchor="start" dominant-baseline="central">Clients connect on the left; the proxy splits fast-path forwarding from control hooks and links backends on the right.</text>
+  <text x="294.0" y="110.5" font-family='"DejaVu Sans", "Liberation Sans", sans-serif' font-size="13" font-weight="600" fill="#1971c2" text-anchor="start" dominant-baseline="central">Proxy Data Plane (Multicore Shards · Fast Path &amp; Session Control)</text>
+  <text x="294.0" y="440.4" font-family='"DejaVu Sans", "Liberation Sans", sans-serif' font-size="13" font-weight="600" fill="#5f3dc4" text-anchor="start" dominant-baseline="central">Control Plane &amp; Plugins (EGCP v1 · Unix Socket)</text>
+  <text x="1002.0" y="110.5" font-family='"DejaVu Sans", "Liberation Sans", sans-serif' font-size="13" font-weight="600" fill="#c2410c" text-anchor="start" dominant-baseline="central">Backend Servers</text>
+  <rect x="223.6" y="206.0" width="78.8" height="20.6" rx="5" fill="#ffffff" fill-opacity="0.96" stroke="#e9ecef" stroke-width="0.9"/>
+  <text x="263.0" y="216.3" font-family='"DejaVu Sans", "Liberation Sans", sans-serif' font-size="12" font-weight="400" fill="#1971c2" text-anchor="middle" dominant-baseline="central">NetherNet</text>
+  <rect x="466.0" y="136.0" width="80.0" height="20.6" rx="5" fill="#ffffff" fill-opacity="0.96" stroke="#e9ecef" stroke-width="0.9"/>
+  <text x="506.0" y="146.3" font-family='"DejaVu Sans", "Liberation Sans", sans-serif' font-size="12" font-weight="400" fill="#099268" text-anchor="middle" dominant-baseline="central">Game Data</text>
+  <rect x="919.0" y="138.0" width="78.0" height="20.6" rx="5" fill="#ffffff" fill-opacity="0.96" stroke="#e9ecef" stroke-width="0.9"/>
+  <text x="958.0" y="148.3" font-family='"DejaVu Sans", "Liberation Sans", sans-serif' font-size="12" font-weight="400" fill="#099268" text-anchor="middle" dominant-baseline="central">Zero-Copy</text>
+  <rect x="438.0" y="326.0" width="136.0" height="20.6" rx="5" fill="#ffffff" fill-opacity="0.96" stroke="#e9ecef" stroke-width="0.9"/>
+  <text x="506.0" y="336.3" font-family='"DejaVu Sans", "Liberation Sans", sans-serif' font-size="12" font-weight="400" fill="#1971c2" text-anchor="middle" dominant-baseline="central">Login / Cmd / Switch</text>
+  <rect x="717.1" y="272.0" width="36.0" height="20.6" rx="5" fill="#ffffff" fill-opacity="0.96" stroke="#e9ecef" stroke-width="0.9"/>
+  <text x="735.1" y="282.3" font-family='"DejaVu Sans", "Liberation Sans", sans-serif' font-size="12" font-weight="400" fill="#099268" text-anchor="middle" dominant-baseline="central">No</text>
+  <rect x="500.0" y="394.0" width="104.0" height="20.6" rx="5" fill="#ffffff" fill-opacity="0.96" stroke="#e9ecef" stroke-width="0.9"/>
+  <text x="552.0" y="404.3" font-family='"DejaVu Sans", "Liberation Sans", sans-serif' font-size="12" font-weight="400" fill="#6741d9" text-anchor="middle" dominant-baseline="central">Yes (Suspend)</text>
+  <rect x="512.6" y="492.0" width="32.7" height="20.6" rx="5" fill="#ffffff" fill-opacity="0.96" stroke="#e9ecef" stroke-width="0.9"/>
+  <text x="529.0" y="502.3" font-family='"DejaVu Sans", "Liberation Sans", sans-serif' font-size="12" font-weight="400" fill="#6741d9" text-anchor="middle" dominant-baseline="central">IPC</text>
+  <rect x="800.0" y="394.0" width="70.0" height="20.6" rx="5" fill="#ffffff" fill-opacity="0.96" stroke="#e9ecef" stroke-width="0.9"/>
+  <text x="835.0" y="404.3" font-family='"DejaVu Sans", "Liberation Sans", sans-serif' font-size="12" font-weight="400" fill="#6741d9" text-anchor="middle" dominant-baseline="central">Decision</text>
+  <rect x="913.0" y="316.0" width="90.0" height="20.6" rx="5" fill="#ffffff" fill-opacity="0.96" stroke="#e9ecef" stroke-width="0.9"/>
+  <text x="958.0" y="326.3" font-family='"DejaVu Sans", "Liberation Sans", sans-serif' font-size="12" font-weight="400" fill="#d9480f" text-anchor="middle" dominant-baseline="central">Switch / Join</text>
+  <rect x="478.0" y="582.0" width="408.0" height="20.6" rx="5" fill="#ffffff" fill-opacity="0.96" stroke="#e9ecef" stroke-width="0.9"/>
+  <text x="682.0" y="592.3" font-family='"DejaVu Sans", "Liberation Sans", sans-serif' font-size="12" font-weight="400" fill="#6741d9" text-anchor="middle" dominant-baseline="central">Player-Channel Plugin Messages (packet_id = 1023, via active leg)</text>
+  <rect x="1038.0" y="381.0" width="140.0" height="20.6" rx="5" fill="#ffffff" fill-opacity="0.96" stroke="#e9ecef" stroke-width="0.9"/>
+  <text x="1108.0" y="391.3" font-family='"DejaVu Sans", "Liberation Sans", sans-serif' font-size="12" font-weight="400" fill="#d9480f" text-anchor="middle" dominant-baseline="central">Endstone Event Loop</text>
+</svg>

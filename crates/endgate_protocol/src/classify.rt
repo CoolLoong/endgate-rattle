@@ -1,0 +1,27 @@
+use endgate_protocol_gen::{ID_MASK, PacketClass, ProtocolVersion, classify};
+use endgate_wire::{Bytes, Reader, Result, read_uvarint32_at};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FramePlan {
+    pub class: PacketClass,
+    pub id: u32,
+}
+
+pub fn plan_frame_slice(v: ProtocolVersion, frame: &[u8]) -> Result<FramePlan> {
+    let (header, _) = read_uvarint32_at(frame, 0)?;
+    let id = header & ID_MASK;
+    Ok(FramePlan {
+        class: classify(v, id),
+        id,
+    })
+}
+
+pub fn plan_frame(v: ProtocolVersion, frame: &Bytes) -> Result<FramePlan> {
+    let mut r = Reader::new(frame);
+    let header = r.uvarint32()?;
+    let id = header & ID_MASK;
+    Ok(FramePlan {
+        class: classify(v, id),
+        id,
+    })
+}

@@ -1,0 +1,85 @@
+pub use endgate_formats::push_i64_dec;
+
+pub const RED: &str = "§c";
+pub const YELLOW: &str = "§e";
+pub const GREEN: &str = "§a";
+pub const GRAY: &str = "§7";
+pub const AQUA: &str = "§b";
+pub const DARK_AQUA: &str = "§3";
+pub const BOLD: &str = "§l";
+pub const RESET: &str = "§r";
+
+pub const MSG_ALREADY_CONNECTED: &str = "You are already connected to this server!";
+pub const MSG_IN_PROGRESS: &str = "You are already trying to connect to a server!";
+pub const MSG_INTERNAL_SERVER_ERROR: &str = "An internal server connection error occurred.";
+pub const MSG_ALREADY_CONNECTED_PROXY: &str = "You are already connected to this proxy!";
+pub const MSG_DUPLICATE_LOGIN: &str = "You logged in from another location";
+pub const MSG_LOGGING_IN_TOO_FAST: &str = "You are logging in too fast, try again later.";
+pub const MSG_COMMAND_RATE_LIMIT: &str = "You are sending too many commands too quickly.";
+pub const MSG_NO_AVAILABLE_SERVERS: &str =
+    "There are no available servers to connect you to. Try again later or contact an admin.";
+pub const MSG_EVACUATION_FAILED: &str =
+    "Your server has been changed, but we could not move you to any fallback servers.";
+pub const MSG_RELOAD_SUCCESS: &str = "§aEndgate configuration successfully reloaded.";
+pub const MSG_RELOAD_FAILED: &str =
+    "§cUnable to reload your Endgate configuration. Check the console for more details.";
+pub const MSG_RESTART_ONLY_WARN: &str =
+    "The bind address, online mode and the TLS certificate change once Endgate restarts.";
+pub const MSG_UNKNOWN_COMMAND: &str = "This command does not exist.";
+pub const MSG_RAKNET_UNSUPPORTED: &str = "RakNet servers aren't supported yet";
+
+pub fn already_connected_msg() -> String {
+    String::from(MSG_ALREADY_CONNECTED)
+}
+
+pub fn players_only_msg() -> String {
+    let mut s = String::from(RED);
+    s.push_str("Only players can run this command.");
+    s
+}
+
+pub fn server_does_not_exist_msg(server: &str) -> String {
+    let mut s = String::from(RED);
+    s.push_str("The specified server ");
+    s.push_str(server);
+    s.push_str(" does not exist.");
+    s
+}
+
+pub fn player_not_found_msg(player: &str) -> String {
+    let mut s = String::from(RED);
+    s.push_str("The specified player ");
+    s.push_str(player);
+    s.push_str(" does not exist.");
+    s
+}
+
+pub fn connected_server_error_msg(server: &str) -> String {
+    let mut s = String::from("Your connection to ");
+    s.push_str(server);
+    s.push_str(" encountered a problem.");
+    s
+}
+
+pub fn connecting_server_error_msg(server: &str) -> String {
+    let mut s = String::from("Unable to connect you to ");
+    s.push_str(server);
+    s.push_str(". Please try again later.");
+    s
+}
+
+pub fn moved_to_new_server_msg(server: &str, reason: &str) -> String {
+    let mut s = String::from("You were kicked from ");
+    s.push_str(server);
+    s.push_str(": ");
+    s.push_str(reason);
+    s
+}
+
+pub fn cant_connect_msg(server: &str, reason: &str) -> String {
+    let mut s = String::from("Unable to connect to ");
+    s.push_str(server);
+    s.push_str(": ");
+    s.push_str(reason);
+    s
+}

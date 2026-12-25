@@ -1,0 +1,1821 @@
+use core::marker::Model;
+
+ghost { from native.Bool use eqb, leb, ltb };
+ghost { from native.List use get_or };
+ghost { from std.Bool use cond };
+
+#[inline]
+fn load_be_u64(bytes: &[u8], off: usize) -> u64
+    requires { off + 8 ≤ length bytes.now }
+    ensures { result ≡ specs.of_big_endian (take 8 (drop off bytes.now)) }
+{
+    u64::from_be_bytes([
+        bytes[off],
+        bytes[off + 1],
+        bytes[off + 2],
+        bytes[off + 3],
+        bytes[off + 4],
+        bytes[off + 5],
+        bytes[off + 6],
+        bytes[off + 7],
+    ])
+}
+
+#[inline]
+fn store_be_u64(out: &mut [u8], off: usize, val: u64)
+    requires { off + 8 ≤ length out.old }
+    ensures {
+        out.new ≡ take off out.old ++ specs.big_endian 8 val ++ drop (off + 8) out.old
+    }
+{
+    let b = val.to_be_bytes();
+    out[off..off + 8].copy_from_slice(&b);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct U256 {
+    pub limbs: [u64; 4],
+}
+
+#[inline]
+fn ct_select_u256(a: U256, b: U256, take_a: bool) -> U256
+    ensures { result ≡ cond take_a a b }
+{
+    U256 {
+        limbs: [
+            if take_a { a.limbs[0] } else { b.limbs[0] },
+            if take_a { a.limbs[1] } else { b.limbs[1] },
+            if take_a { a.limbs[2] } else { b.limbs[2] },
+            if take_a { a.limbs[3] } else { b.limbs[3] },
+        ],
+    }
+}
+
+#[inline]
+fn p256_p_u256() -> U256
+    ensures { specs.u256_val result.limbs ≡ specs.p256_p_nat }
+{
+    U256::from_limbs([
+        0xffff_ffff_ffff_ffff,
+        0x0000_0000_ffff_ffff,
+        0x0000_0000_0000_0000,
+        0xffff_ffff_0000_0001,
+    ])
+}
+
+#[inline]
+fn p256_mont_q(s0: u64) -> [u64; 4]
+    ensures { specs.u256_val result * 2 ^ 64 ≡ s0 + s0 * specs.p256_p_nat }
+{
+    let u_lo = s0 << 32;
+    let u_hi = s0 >> 32;
+    let (q2, b2) = s0.borrowing_sub(u_lo, false);
+    let (q3, _) = s0.borrowing_sub(u_hi, b2);
+    [u_lo, u_hi, q2, q3]
+}
+
+#[inline]
+fn p256_mont_step(acc: [u64; 5], ai: u64, b: U256) -> [u64; 5]
+    requires {
+        (specs.u320_val acc < 2 * specs.p256_p_nat)
+        × (specs.u256_val b.limbs < specs.p256_p_nat)
+    }
+    ensures {
+        ((specs.u320_val result * 2 ^ 64) % specs.p256_p_nat
+            ≡ (specs.u320_val acc + ai * specs.u256_val b.limbs) % specs.p256_p_nat)
+        × (specs.u320_val result < 2 * specs.p256_p_nat)
+    }
+{
+    let (s0, c0) = ai.carrying_mul(b.limbs[0], acc[0]);
+    let (s1, c1) = ai.carrying_mul_add(b.limbs[1], c0, acc[1]);
+    let (s2, c2) = ai.carrying_mul_add(b.limbs[2], c1, acc[2]);
+    let (s3, c3) = ai.carrying_mul_add(b.limbs[3], c2, acc[3]);
+    let (s4, s5_b) = acc[4].carrying_add(c3, false);
+    let q = p256_mont_q(s0);
+    let (r0, d0) = s1.carrying_add(q[0], false);
+    let (r1, d1) = s2.carrying_add(q[1], d0);
+    let (r2, d2) = s3.carrying_add(q[2], d1);
+    let (r3, d3) = s4.carrying_add(q[3], d2);
+    let r4: u64 = (if s5_b { 1 } else { 0 }) + (if d3 { 1 } else { 0 });
+    [r0, r1, r2, r3, r4]
+}
+
+#[inline]
+fn p256_mont_mul(a: U256, b: U256) -> U256
+    requires {
+        (specs.u256_val a.limbs < specs.p256_p_nat)
+        × (specs.u256_val b.limbs < specs.p256_p_nat)
+    }
+    ensures {
+        ((specs.u256_val result.limbs * 2 ^ 256) % specs.p256_p_nat
+            ≡ (specs.u256_val a.limbs * specs.u256_val b.limbs) % specs.p256_p_nat)
+        × (specs.u256_val result.limbs < specs.p256_p_nat)
+    }
+{
+    let r = p256_mont_step([0, 0, 0, 0, 0], a.limbs[0], b);
+    let r = p256_mont_step(r, a.limbs[1], b);
+    let r = p256_mont_step(r, a.limbs[2], b);
+    let r = p256_mont_step(r, a.limbs[3], b);
+    let low = U256 { limbs: [r[0], r[1], r[2], r[3]] };
+    let (diff, borrow) = low.sub_with_borrow(p256_p_u256());
+    ct_select_u256(low, diff, r[4] == 0 && borrow != 0)
+}
+
+#[inline]
+fn u256_sqr_wide(a: U256) -> [u64; 8]
+    ensures { specs.u512_val result ≡ specs.u256_val a.limbs * specs.u256_val a.limbs }
+{
+    let a0 = a.limbs[0];
+    let a1 = a.limbs[1];
+    let a2 = a.limbs[2];
+    let a3 = a.limbs[3];
+    let (r1, c1) = a0.carrying_mul(a1, 0);
+    let (r2, c2) = a0.carrying_mul(a2, c1);
+    let (r3, r4) = a0.carrying_mul(a3, c2);
+    let (r3, c3) = a1.carrying_mul_add(a2, 0, r3);
+    let (r4, r5) = a1.carrying_mul_add(a3, c3, r4);
+    let (r5, r6) = a2.carrying_mul_add(a3, 0, r5);
+    let (r1, d1) = r1.carrying_add(r1, false);
+    let (r2, d2) = r2.carrying_add(r2, d1);
+    let (r3, d3) = r3.carrying_add(r3, d2);
+    let (r4, d4) = r4.carrying_add(r4, d3);
+    let (r5, d5) = r5.carrying_add(r5, d4);
+    let (r6, d6) = r6.carrying_add(r6, d5);
+    let r7: u64 = if d6 { 1 } else { 0 };
+    let (t0, s0) = a0.carrying_mul(a0, 0);
+    let (t1, e1) = r1.carrying_add(s0, false);
+    let (sq1, s1) = a1.carrying_mul(a1, 0);
+    let (t2, e2) = r2.carrying_add(sq1, e1);
+    let (t3, e3) = r3.carrying_add(s1, e2);
+    let (sq2, s2) = a2.carrying_mul(a2, 0);
+    let (t4, e4) = r4.carrying_add(sq2, e3);
+    let (t5, e5) = r5.carrying_add(s2, e4);
+    let (sq3, s3) = a3.carrying_mul(a3, 0);
+    let (t6, e6) = r6.carrying_add(sq3, e5);
+    let (t7, _) = r7.carrying_add(s3, e6);
+    [t0, t1, t2, t3, t4, t5, t6, t7]
+}
+
+#[inline]
+fn p256_reduce_push(acc: [u64; 5], hi: u64) -> ([u64; 5], u64)
+    requires { get_or acc 4 0 ≤ 2 }
+    ensures {
+        (specs.u320_val result.0 * 2 ^ 64
+            ≡ specs.u320_val acc + hi * 2 ^ 256 + result.1 * specs.p256_p_nat)
+        × (get_or result.0 4 0 ≤ 2)
+    }
+{
+    let u = acc[0];
+    let q = p256_mont_q(u);
+    let (n0, c0) = acc[1].carrying_add(q[0], false);
+    let (n1, c1) = acc[2].carrying_add(q[1], c0);
+    let (n2, c2) = acc[3].carrying_add(q[2], c1);
+    let (n3a, c3a) = acc[4].carrying_add(q[3], c2);
+    let (n3, c3b) = n3a.carrying_add(hi, false);
+    let n4: u64 = (if c3a { 1 } else { 0 }) + (if c3b { 1 } else { 0 });
+    ([n0, n1, n2, n3, n4], u)
+}
+
+#[inline]
+fn p256_mont_sqr(a: U256) -> U256
+    requires { specs.u256_val a.limbs < specs.p256_p_nat }
+    ensures {
+        ((specs.u256_val result.limbs * 2 ^ 256) % specs.p256_p_nat
+            ≡ (specs.u256_val a.limbs * specs.u256_val a.limbs) % specs.p256_p_nat)
+        × (specs.u256_val result.limbs < specs.p256_p_nat)
+    }
+{
+    let t = u256_sqr_wide(a);
+    let (r, _) = p256_reduce_push([t[0], t[1], t[2], t[3], 0], t[4]);
+    let (r, _) = p256_reduce_push(r, t[5]);
+    let (r, _) = p256_reduce_push(r, t[6]);
+    let (r, _) = p256_reduce_push(r, t[7]);
+    let low = U256 { limbs: [r[0], r[1], r[2], r[3]] };
+    let (diff, borrow) = low.sub_with_borrow(p256_p_u256());
+    ct_select_u256(low, diff, r[4] == 0 && borrow != 0)
+}
+
+impl U256 {
+    pub const fn zero() -> U256
+        ensures { (result.limbs ≡ [ 0, 0, 0, 0 ]) × (specs.u256_val result.limbs ≡ 0) }
+    {
+        U256 { limbs: [0, 0, 0, 0] }
+    }
+
+    pub const fn one() -> U256
+        ensures { (result.limbs ≡ [ 1, 0, 0, 0 ]) × (specs.u256_val result.limbs ≡ 1) }
+    {
+        U256 { limbs: [1, 0, 0, 0] }
+    }
+
+    pub const fn from_limbs(limbs: [u64; 4]) -> U256
+        ensures { result.limbs ≡ limbs }
+    {
+        U256 { limbs }
+    }
+
+    pub fn is_zero(self) -> bool
+        ensures { result ≡ eqb (specs.u256_val self.limbs) 0 }
+    {
+        self.limbs[0] == 0 && self.limbs[1] == 0 && self.limbs[2] == 0 && self.limbs[3] == 0
+    }
+
+    pub fn eq_val(self, other: U256) -> bool
+        ensures { result ≡ eqb (specs.u256_val self.limbs) (specs.u256_val other.limbs) }
+    {
+        self.limbs[0] == other.limbs[0]
+            && self.limbs[1] == other.limbs[1]
+            && self.limbs[2] == other.limbs[2]
+            && self.limbs[3] == other.limbs[3]
+    }
+
+    pub fn lt(self, other: U256) -> bool
+        ensures { result ≡ ltb (specs.u256_val self.limbs) (specs.u256_val other.limbs) }
+    {
+        if self.limbs[3] != other.limbs[3] {
+            self.limbs[3] < other.limbs[3]
+        } else if self.limbs[2] != other.limbs[2] {
+            self.limbs[2] < other.limbs[2]
+        } else if self.limbs[1] != other.limbs[1] {
+            self.limbs[1] < other.limbs[1]
+        } else {
+            self.limbs[0] < other.limbs[0]
+        }
+    }
+
+    pub fn le(self, other: U256) -> bool
+        ensures { result ≡ leb (specs.u256_val self.limbs) (specs.u256_val other.limbs) }
+    {
+        !other.lt(self)
+    }
+
+    pub fn from_be_bytes(bytes: &[u8; 32]) -> U256
+        ensures limbs_eq { result.limbs ≡ specs.u256_limbs_of_be bytes.now }
+        ensures val_eq { specs.u256_val result.limbs ≡ specs.of_big_endian bytes.now }
+    {
+        let s = bytes.as_slice();
+        U256 {
+            limbs: [
+                load_be_u64(s, 24),
+                load_be_u64(s, 16),
+                load_be_u64(s, 8),
+                load_be_u64(s, 0),
+            ],
+        }
+    }
+
+    pub fn to_be_bytes(self) -> [u8; 32]
+        ensures exact { result ≡ specs.u256_to_be_bytes self.limbs }
+        ensures val_eq { specs.of_big_endian result ≡ specs.u256_val self.limbs }
+        ensures canonical { result ≡ specs.u256_to_be_bytes (specs.u256_limbs_of_nat (specs.u256_val self.limbs)) }
+    {
+        let mut out = [0u8; 32];
+        store_be_u64(&mut out, 0, self.limbs[3]);
+        store_be_u64(&mut out, 8, self.limbs[2]);
+        store_be_u64(&mut out, 16, self.limbs[1]);
+        store_be_u64(&mut out, 24, self.limbs[0]);
+        out
+    }
+
+    #[inline]
+    pub fn add_with_carry(self, other: U256) -> (U256, u64)
+        ensures {
+            (specs.u256_val result.0.limbs + result.1 * 2 ^ 256
+                ≡ specs.u256_val self.limbs + specs.u256_val other.limbs)
+            × (result.1 ≤ 1)
+        }
+    {
+        let (r0, c0) = self.limbs[0].carrying_add(other.limbs[0], false);
+        let (r1, c1) = self.limbs[1].carrying_add(other.limbs[1], c0);
+        let (r2, c2) = self.limbs[2].carrying_add(other.limbs[2], c1);
+        let (r3, c3) = self.limbs[3].carrying_add(other.limbs[3], c2);
+        (U256 { limbs: [r0, r1, r2, r3] }, if c3 { 1 } else { 0 })
+    }
+
+    #[inline]
+    pub fn sub_with_borrow(self, other: U256) -> (U256, u64)
+        ensures {
+            (specs.u256_val result.0.limbs + specs.u256_val other.limbs
+                ≡ specs.u256_val self.limbs + result.1 * 2 ^ 256)
+            × (result.1 ≤ 1)
+        }
+    {
+        let (r0, b0) = self.limbs[0].borrowing_sub(other.limbs[0], false);
+        let (r1, b1) = self.limbs[1].borrowing_sub(other.limbs[1], b0);
+        let (r2, b2) = self.limbs[2].borrowing_sub(other.limbs[2], b1);
+        let (r3, b3) = self.limbs[3].borrowing_sub(other.limbs[3], b2);
+        (U256 { limbs: [r0, r1, r2, r3] }, if b3 { 1 } else { 0 })
+    }
+
+    pub fn reduce_once(self, m: U256) -> U256
+        requires { (0 < specs.u256_val m.limbs) × (specs.u256_val self.limbs < 2 * specs.u256_val m.limbs) }
+        ensures {
+            (specs.u256_val result.limbs ≡ specs.u256_val self.limbs % specs.u256_val m.limbs)
+            × (specs.u256_val result.limbs < specs.u256_val m.limbs)
+            × (result.limbs ≡ specs.u256_limbs_of_nat (specs.u256_val self.limbs % specs.u256_val m.limbs))
+        }
+    {
+        if self.lt(m) {
+            self
+        } else {
+            let (diff, _) = self.sub_with_borrow(m);
+            diff
+        }
+    }
+
+    #[inline]
+    pub fn add_mod(self, other: U256, m: U256) -> U256
+        requires {
+            (specs.u256_val self.limbs < specs.u256_val m.limbs)
+            × (specs.u256_val other.limbs < specs.u256_val m.limbs)
+        }
+        ensures {
+            (specs.u256_val result.limbs ≡ (specs.u256_val self.limbs + specs.u256_val other.limbs) % specs.u256_val m.limbs)
+            × (specs.u256_val result.limbs < specs.u256_val m.limbs)
+        }
+    {
+        let (sum, carry) = self.add_with_carry(other);
+        let (diff, borrow) = sum.sub_with_borrow(m);
+        ct_select_u256(sum, diff, carry == 0 && borrow != 0)
+    }
+
+    #[inline]
+    pub fn sub_mod(self, other: U256, m: U256) -> U256
+        requires {
+            (specs.u256_val self.limbs < specs.u256_val m.limbs)
+            × (specs.u256_val other.limbs < specs.u256_val m.limbs)
+        }
+        ensures {
+            (specs.u256_val result.limbs ≡ (specs.u256_val self.limbs + specs.u256_val m.limbs - specs.u256_val other.limbs) % specs.u256_val m.limbs)
+            × (specs.u256_val result.limbs < specs.u256_val m.limbs)
+        }
+    {
+        let (diff, borrow) = self.sub_with_borrow(other);
+        let (fixed, _) = diff.add_with_carry(m);
+        ct_select_u256(fixed, diff, borrow != 0)
+    }
+
+    fn mul_mod_limb(mut acc: U256, limb: u64, b: U256, m: U256) -> U256
+        requires {
+            (specs.u256_val acc.limbs < specs.u256_val m.limbs)
+            × (specs.u256_val b.limbs < specs.u256_val m.limbs)
+        }
+        ensures {
+            (specs.u256_val result.limbs ≡ (specs.u256_val acc.limbs * 2 ^ 64 + limb * specs.u256_val b.limbs) % specs.u256_val m.limbs)
+            × (specs.u256_val result.limbs < specs.u256_val m.limbs)
+        }
+    {
+        let mut r: u32 = 64;
+        'bits: while r > 0 {
+            r -= 1;
+            acc = acc.add_mod(acc, m);
+            if ((limb >> r) & 1) != 0 {
+                acc = acc.add_mod(b, m);
+            }
+        }
+        acc
+    }
+
+    #[inline]
+    fn mont_step(acc: [u64; 5], ai: u64, b: U256, m: U256, mu: u64) -> [u64; 5]
+        requires {
+            (0 < specs.u256_val m.limbs)
+            × (specs.u320_val acc < 2 * specs.u256_val m.limbs)
+            × (specs.u256_val b.limbs < specs.u256_val m.limbs)
+            × specs.mont_mu_ok m.limbs mu
+        }
+        ensures {
+            ((specs.u320_val result * 2 ^ 64) % specs.u256_val m.limbs
+                ≡ (specs.u320_val acc + ai * specs.u256_val b.limbs) % specs.u256_val m.limbs)
+            × (specs.u320_val result < 2 * specs.u256_val m.limbs)
+        }
+    {
+        let (s0, c0) = ai.carrying_mul(b.limbs[0], acc[0]);
+        let (s1, c1) = ai.carrying_mul_add(b.limbs[1], c0, acc[1]);
+        let (s2, c2) = ai.carrying_mul_add(b.limbs[2], c1, acc[2]);
+        let (s3, c3) = ai.carrying_mul_add(b.limbs[3], c2, acc[3]);
+        let (s4, s5_b) = acc[4].carrying_add(c3, false);
+        let u = s0.wrapping_mul(mu);
+        let (_, d0) = u.carrying_mul(m.limbs[0], s0);
+        let (r0, d1) = u.carrying_mul_add(m.limbs[1], d0, s1);
+        let (r1, d2) = u.carrying_mul_add(m.limbs[2], d1, s2);
+        let (r2, d3) = u.carrying_mul_add(m.limbs[3], d2, s3);
+        let (r3, c4_b) = s4.carrying_add(d3, false);
+        let r4: u64 = (if s5_b { 1 } else { 0 }) + (if c4_b { 1 } else { 0 });
+        [r0, r1, r2, r3, r4]
+    }
+
+    #[inline]
+    fn mont_mul(a: U256, b: U256, m: U256, mu: u64) -> U256
+        requires {
+            (0 < specs.u256_val m.limbs)
+            × (specs.u256_val a.limbs < specs.u256_val m.limbs)
+            × (specs.u256_val b.limbs < specs.u256_val m.limbs)
+            × specs.mont_mu_ok m.limbs mu
+        }
+        ensures {
+            ((specs.u256_val result.limbs * 2 ^ 256) % specs.u256_val m.limbs
+                ≡ (specs.u256_val a.limbs * specs.u256_val b.limbs) % specs.u256_val m.limbs)
+            × (specs.u256_val result.limbs < specs.u256_val m.limbs)
+        }
+    {
+        let r = U256::mont_step([0, 0, 0, 0, 0], a.limbs[0], b, m, mu);
+        let r = U256::mont_step(r, a.limbs[1], b, m, mu);
+        let r = U256::mont_step(r, a.limbs[2], b, m, mu);
+        let r = U256::mont_step(r, a.limbs[3], b, m, mu);
+        let low = U256 { limbs: [r[0], r[1], r[2], r[3]] };
+        let (diff, borrow) = low.sub_with_borrow(m);
+        ct_select_u256(low, diff, r[4] == 0 && borrow != 0)
+    }
+
+    fn mont_mul_mod(a: U256, b: U256, m: U256, mu: u64, r2: U256) -> U256
+        requires {
+            (0 < specs.u256_val m.limbs)
+            × (specs.u256_val a.limbs < specs.u256_val m.limbs)
+            × (specs.u256_val b.limbs < specs.u256_val m.limbs)
+            × (specs.u256_val r2.limbs < specs.u256_val m.limbs)
+            × specs.mont_mu_ok m.limbs mu
+            × (specs.u256_val r2.limbs ≡ (2 ^ 512) % specs.u256_val m.limbs)
+            × (specs.u256_val m.limbs % 2 ≡ 1)
+        }
+        ensures {
+            (specs.u256_val result.limbs ≡ (specs.u256_val a.limbs * specs.u256_val b.limbs) % specs.u256_val m.limbs)
+            × (specs.u256_val result.limbs < specs.u256_val m.limbs)
+            × (result.limbs ≡ specs.u256_limbs_of_nat ((specs.u256_val a.limbs * specs.u256_val b.limbs) % specs.u256_val m.limbs))
+        }
+    {
+        let c = U256::mont_mul(a, b, m, mu);
+        U256::mont_mul(c, r2, m, mu)
+    }
+
+    fn p256_mul_mod_fast(a: U256, b: U256) -> U256
+        requires {
+            (specs.u256_val a.limbs < specs.p256_p_nat)
+            × (specs.u256_val b.limbs < specs.p256_p_nat)
+        }
+        ensures {
+            (specs.u256_val result.limbs ≡ (specs.u256_val a.limbs * specs.u256_val b.limbs) % specs.p256_p_nat)
+            × (specs.u256_val result.limbs < specs.p256_p_nat)
+            × (result.limbs ≡ specs.u256_limbs_of_nat ((specs.u256_val a.limbs * specs.u256_val b.limbs) % specs.p256_p_nat))
+        }
+    {
+        let r2 = U256::from_limbs([
+            0x0000_0000_0000_0003,
+            0xffff_fffb_ffff_ffff,
+            0xffff_ffff_ffff_fffe,
+            0x0000_0004_ffff_fffd,
+        ]);
+        let c = p256_mont_mul(a, b);
+        p256_mont_mul(c, r2)
+    }
+
+    pub fn mul_mod(self, other: U256, m: U256) -> U256
+        requires {
+            (specs.u256_val self.limbs < specs.u256_val m.limbs)
+            × (specs.u256_val other.limbs < specs.u256_val m.limbs)
+        }
+        ensures {
+            (specs.u256_val result.limbs ≡ (specs.u256_val self.limbs * specs.u256_val other.limbs) % specs.u256_val m.limbs)
+            × (specs.u256_val result.limbs < specs.u256_val m.limbs)
+            × (result.limbs ≡ specs.u256_limbs_of_nat ((specs.u256_val self.limbs * specs.u256_val other.limbs) % specs.u256_val m.limbs))
+        }
+    {
+        if m.eq_val(p256_p_u256()) {
+            return U256::p256_mul_mod_fast(self, other);
+        }
+        let p256_n = U256::from_limbs([
+            0xf3b9_cac2_fc63_2551,
+            0xbce6_faad_a717_9e84,
+            0xffff_ffff_ffff_ffff,
+            0xffff_ffff_0000_0000,
+        ]);
+        if m.eq_val(p256_n) {
+            let r2 = U256::from_limbs([
+                0x8324_4c95_be79_eea2,
+                0x4699_799c_49bd_6fa6,
+                0x2845_b239_2b6b_ec59,
+                0x66e1_2d94_f3d9_5620,
+            ]);
+            return U256::mont_mul_mod(self, other, p256_n, 0xccd1_c8aa_ee00_bc4f, r2);
+        }
+        let mut acc = U256::zero();
+        acc = U256::mul_mod_limb(acc, self.limbs[3], other, m);
+        acc = U256::mul_mod_limb(acc, self.limbs[2], other, m);
+        acc = U256::mul_mod_limb(acc, self.limbs[1], other, m);
+        acc = U256::mul_mod_limb(acc, self.limbs[0], other, m);
+        acc
+    }
+
+    fn mont_pow_limb(mut acc: U256, limb: u64, tbl: &[[u64; 4]; 16], m: U256, mu: u64) -> U256
+        requires {
+            (1 < specs.u256_val m.limbs)
+            × (specs.u256_val acc.limbs < specs.u256_val m.limbs)
+            × specs.mont_mu_ok m.limbs mu
+            × ((2 ^ 256 * specs.mont_rinv_256 (specs.u256_val m.limbs)) % specs.u256_val m.limbs ≡ 1)
+            × specs.pow_tbl_256_ok
+                (specs.u256_val m.limbs)
+                (specs.mont_val (specs.u256_val m.limbs) (specs.mont_rinv_256 (specs.u256_val m.limbs)) (specs.u256_val (get_or tbl.now 1 [])))
+                tbl.now
+        }
+        ensures {
+            (specs.u256_val result.limbs < specs.u256_val m.limbs)
+            × (specs.mont_val (specs.u256_val m.limbs) (specs.mont_rinv_256 (specs.u256_val m.limbs)) (specs.u256_val result.limbs)
+                ≡ ((specs.mont_val (specs.u256_val m.limbs) (specs.mont_rinv_256 (specs.u256_val m.limbs)) (specs.u256_val acc.limbs)) ^ (2 ^ 64)
+                    * (specs.mont_val (specs.u256_val m.limbs) (specs.mont_rinv_256 (specs.u256_val m.limbs)) (specs.u256_val (get_or tbl.now 1 []))) ^ limb)
+                  % specs.u256_val m.limbs)
+        }
+    {
+        let mut r: u32 = 16;
+        'nibbles: while r > 0 {
+            r -= 1;
+            acc = U256::mont_mul(acc, acc, m, mu);
+            acc = U256::mont_mul(acc, acc, m, mu);
+            acc = U256::mont_mul(acc, acc, m, mu);
+            acc = U256::mont_mul(acc, acc, m, mu);
+            let nib = ((limb >> (r * 4)) & 0xf) as usize;
+            if nib != 0 {
+                acc = U256::mont_mul(acc, U256::from_limbs(tbl[nib]), m, mu);
+            }
+        }
+        acc
+    }
+
+    fn build_pow_tbl(self, m: U256, mu: u64, r1: U256, r2: U256) -> [[u64; 4]; 16]
+        requires {
+            (1 < specs.u256_val m.limbs)
+            × (specs.u256_val self.limbs < specs.u256_val m.limbs)
+            × (specs.u256_val r1.limbs < specs.u256_val m.limbs)
+            × (specs.u256_val r2.limbs < specs.u256_val m.limbs)
+            × specs.mont_mu_ok m.limbs mu
+            × (specs.u256_val r1.limbs ≡ (2 ^ 256) % specs.u256_val m.limbs)
+            × (specs.u256_val r2.limbs ≡ (2 ^ 512) % specs.u256_val m.limbs)
+            × ((2 ^ 256 * specs.mont_rinv_256 (specs.u256_val m.limbs)) % specs.u256_val m.limbs ≡ 1)
+        }
+        ensures {
+            specs.pow_tbl_256_ok (specs.u256_val m.limbs) (specs.u256_val self.limbs) result
+            × (specs.mont_val (specs.u256_val m.limbs) (specs.mont_rinv_256 (specs.u256_val m.limbs)) (specs.u256_val (get_or result 1 []))
+                ≡ specs.u256_val self.limbs)
+        }
+    {
+        let t0 = r1;
+        let t1 = U256::mont_mul(self, r2, m, mu);
+        let t2 = U256::mont_mul(t1, t1, m, mu);
+        let t3 = U256::mont_mul(t2, t1, m, mu);
+        let t4 = U256::mont_mul(t2, t2, m, mu);
+        let t5 = U256::mont_mul(t4, t1, m, mu);
+        let t6 = U256::mont_mul(t3, t3, m, mu);
+        let t7 = U256::mont_mul(t6, t1, m, mu);
+        let t8 = U256::mont_mul(t4, t4, m, mu);
+        let t9 = U256::mont_mul(t8, t1, m, mu);
+        let t10 = U256::mont_mul(t5, t5, m, mu);
+        let t11 = U256::mont_mul(t10, t1, m, mu);
+        let t12 = U256::mont_mul(t6, t6, m, mu);
+        let t13 = U256::mont_mul(t12, t1, m, mu);
+        let t14 = U256::mont_mul(t7, t7, m, mu);
+        let t15 = U256::mont_mul(t14, t1, m, mu);
+        [
+            t0.limbs, t1.limbs, t2.limbs, t3.limbs,
+            t4.limbs, t5.limbs, t6.limbs, t7.limbs,
+            t8.limbs, t9.limbs, t10.limbs, t11.limbs,
+            t12.limbs, t13.limbs, t14.limbs, t15.limbs,
+        ]
+    }
+
+    fn mont_pow_mod(self, exp: U256, m: U256, mu: u64, r1: U256, r2: U256) -> U256
+        requires {
+            (1 < specs.u256_val m.limbs)
+            × (specs.u256_val self.limbs < specs.u256_val m.limbs)
+            × (specs.u256_val r1.limbs < specs.u256_val m.limbs)
+            × (specs.u256_val r2.limbs < specs.u256_val m.limbs)
+            × specs.mont_mu_ok m.limbs mu
+            × (specs.u256_val r1.limbs ≡ (2 ^ 256) % specs.u256_val m.limbs)
+            × (specs.u256_val r2.limbs ≡ (2 ^ 512) % specs.u256_val m.limbs)
+            × ((2 ^ 256 * specs.mont_rinv_256 (specs.u256_val m.limbs)) % specs.u256_val m.limbs ≡ 1)
+        }
+        ensures {
+            (specs.u256_val result.limbs ≡ (specs.u256_val self.limbs ^ specs.u256_val exp.limbs) % specs.u256_val m.limbs)
+            × (specs.u256_val result.limbs < specs.u256_val m.limbs)
+        }
+    {
+        let tbl = self.build_pow_tbl(m, mu, r1, r2);
+        let mut acc = r1;
+        acc = U256::mont_pow_limb(acc, exp.limbs[3], &tbl, m, mu);
+        acc = U256::mont_pow_limb(acc, exp.limbs[2], &tbl, m, mu);
+        acc = U256::mont_pow_limb(acc, exp.limbs[1], &tbl, m, mu);
+        acc = U256::mont_pow_limb(acc, exp.limbs[0], &tbl, m, mu);
+        U256::mont_mul(acc, U256::one(), m, mu)
+    }
+
+    fn pow_mod_limb(mut acc: U256, limb: u64, base: U256, m: U256) -> U256
+        requires {
+            (1 < specs.u256_val m.limbs)
+            × (specs.u256_val acc.limbs < specs.u256_val m.limbs)
+            × (specs.u256_val base.limbs < specs.u256_val m.limbs)
+        }
+        ensures {
+            (specs.u256_val result.limbs ≡ (specs.u256_val acc.limbs ^ (2 ^ 64) * specs.u256_val base.limbs ^ limb) % specs.u256_val m.limbs)
+            × (specs.u256_val result.limbs < specs.u256_val m.limbs)
+        }
+    {
+        let mut r: u32 = 64;
+        'bits: while r > 0 {
+            r -= 1;
+            acc = acc.mul_mod(acc, m);
+            if ((limb >> r) & 1) != 0 {
+                acc = acc.mul_mod(base, m);
+            }
+        }
+        acc
+    }
+
+    pub fn pow_mod(self, exp: U256, m: U256) -> U256
+        requires {
+            (1 < specs.u256_val m.limbs)
+            × (specs.u256_val self.limbs < specs.u256_val m.limbs)
+        }
+        ensures {
+            (specs.u256_val result.limbs ≡ (specs.u256_val self.limbs ^ specs.u256_val exp.limbs) % specs.u256_val m.limbs)
+            × (specs.u256_val result.limbs < specs.u256_val m.limbs)
+        }
+    {
+        let p256_p = p256_p_u256();
+        if m.eq_val(p256_p) {
+            let pm2 = U256::from_limbs([
+                0xffff_ffff_ffff_fffd,
+                0x0000_0000_ffff_ffff,
+                0x0000_0000_0000_0000,
+                0xffff_ffff_0000_0001,
+            ]);
+            if exp.eq_val(pm2) {
+                return Fe256::from_u256(self).inv().to_u256();
+            }
+            let r1 = U256::from_limbs([
+                0x0000_0000_0000_0001,
+                0xffff_ffff_0000_0000,
+                0xffff_ffff_ffff_ffff,
+                0x0000_0000_ffff_fffe,
+            ]);
+            let r2 = U256::from_limbs([
+                0x0000_0000_0000_0003,
+                0xffff_fffb_ffff_ffff,
+                0xffff_ffff_ffff_fffe,
+                0x0000_0004_ffff_fffd,
+            ]);
+            return self.mont_pow_mod(exp, p256_p, 1, r1, r2);
+        }
+        let p256_n = U256::from_limbs([
+            0xf3b9_cac2_fc63_2551,
+            0xbce6_faad_a717_9e84,
+            0xffff_ffff_ffff_ffff,
+            0xffff_ffff_0000_0000,
+        ]);
+        if m.eq_val(p256_n) {
+            let r1 = U256::from_limbs([
+                0x0c46_353d_039c_daaf,
+                0x4319_0552_58e8_617b,
+                0x0000_0000_0000_0000,
+                0x0000_0000_ffff_ffff,
+            ]);
+            let r2 = U256::from_limbs([
+                0x8324_4c95_be79_eea2,
+                0x4699_799c_49bd_6fa6,
+                0x2845_b239_2b6b_ec59,
+                0x66e1_2d94_f3d9_5620,
+            ]);
+            return self.mont_pow_mod(exp, p256_n, 0xccd1_c8aa_ee00_bc4f, r1, r2);
+        }
+        let mut acc = U256::one();
+        acc = U256::pow_mod_limb(acc, exp.limbs[3], self, m);
+        acc = U256::pow_mod_limb(acc, exp.limbs[2], self, m);
+        acc = U256::pow_mod_limb(acc, exp.limbs[1], self, m);
+        acc = U256::pow_mod_limb(acc, exp.limbs[0], self, m);
+        acc
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Fe256 {
+    raw: U256,
+    ghost valid: { specs.u256_val raw.limbs < specs.p256_p_nat },
+}
+
+impl Model for Fe256 {
+    ghost Value = { ℕ };
+    ghost Fe256 = { λ raw. specs.fe256_val raw.limbs };
+}
+
+impl Fe256 {
+    #[inline]
+    pub const fn zero() -> Fe256
+        ensures { (result ≡ 0) × (result < specs.p256_p_nat) }
+    {
+        Fe256 { raw: U256::zero() }
+    }
+
+    #[inline]
+    pub const fn one() -> Fe256
+        ensures { (result ≡ 1) × (result < specs.p256_p_nat) }
+    {
+        Fe256 {
+            raw: U256::from_limbs([
+                0x0000_0000_0000_0001,
+                0xffff_ffff_0000_0000,
+                0xffff_ffff_ffff_ffff,
+                0x0000_0000_ffff_fffe,
+            ]),
+        }
+    }
+
+    #[inline]
+    pub fn from_mont_limbs(limbs: [u64; 4]) -> Fe256
+        requires { specs.u256_val limbs < specs.p256_p_nat }
+        ensures { (result ≡ specs.fe256_val limbs) × (result < specs.p256_p_nat) }
+    {
+        Fe256 { raw: U256::from_limbs(limbs) }
+    }
+
+    #[inline]
+    pub fn raw_limbs(self) -> [u64; 4]
+        ensures { (specs.u256_val result < specs.p256_p_nat) × (specs.fe256_val result ≡ self) }
+    {
+        self.raw.limbs
+    }
+
+    #[inline]
+    pub fn from_u256(x: U256) -> Fe256
+        requires { specs.u256_val x.limbs < specs.p256_p_nat }
+        ensures { (result ≡ specs.u256_val x.limbs) × (result < specs.p256_p_nat) }
+    {
+        let r2 = U256::from_limbs([
+            0x0000_0000_0000_0003,
+            0xffff_fffb_ffff_ffff,
+            0xffff_ffff_ffff_fffe,
+            0x0000_0004_ffff_fffd,
+        ]);
+        Fe256 { raw: p256_mont_mul(x, r2) }
+    }
+
+    #[inline]
+    pub fn to_u256(self) -> U256
+        ensures {
+            (specs.u256_val result.limbs ≡ self)
+            × (specs.u256_val result.limbs < specs.p256_p_nat)
+        }
+    {
+        p256_mont_mul(self.raw, U256::one())
+    }
+
+    #[inline]
+    pub fn is_zero(self) -> bool
+        ensures { result ≡ eqb self 0 }
+    {
+        self.raw.is_zero()
+    }
+
+    #[inline]
+    pub fn eq_fe(self, other: Fe256) -> bool
+        ensures { result ≡ eqb self other }
+    {
+        self.raw.eq_val(other.raw)
+    }
+
+    #[inline]
+    pub fn add(self, other: Fe256) -> Fe256
+        ensures {
+            (result ≡ (self + other) % specs.p256_p_nat)
+            × (result < specs.p256_p_nat)
+        }
+    {
+        Fe256 { raw: self.raw.add_mod(other.raw, p256_p_u256()) }
+    }
+
+    #[inline]
+    pub fn double(self) -> Fe256
+        ensures {
+            (result ≡ (self + self) % specs.p256_p_nat)
+            × (result < specs.p256_p_nat)
+        }
+    {
+        self.add(self)
+    }
+
+    #[inline]
+    pub fn sub(self, other: Fe256) -> Fe256
+        ensures {
+            (result ≡ (self + specs.p256_p_nat - other) % specs.p256_p_nat)
+            × (result < specs.p256_p_nat)
+        }
+    {
+        Fe256 { raw: self.raw.sub_mod(other.raw, p256_p_u256()) }
+    }
+
+    #[inline]
+    pub fn mul(self, other: Fe256) -> Fe256
+        ensures {
+            (result ≡ (self * other) % specs.p256_p_nat)
+            × (result < specs.p256_p_nat)
+        }
+    {
+        Fe256 { raw: p256_mont_mul(self.raw, other.raw) }
+    }
+
+    #[inline]
+    pub fn sqr(self) -> Fe256
+        ensures {
+            (result ≡ (self * self) % specs.p256_p_nat)
+            × (result < specs.p256_p_nat)
+        }
+    {
+        Fe256 { raw: p256_mont_sqr(self.raw) }
+    }
+
+    #[inline]
+    pub fn ct_select(a: Fe256, b: Fe256, take_a: bool) -> Fe256
+        ensures { (result ≡ cond take_a a b) × (result < specs.p256_p_nat) }
+    {
+        Fe256 { raw: ct_select_u256(a.raw, b.raw, take_a) }
+    }
+
+    #[inline]
+    pub fn sqr_n(self, n: u32) -> Fe256
+        requires { (1 ≤ n) × (n ≤ 256) }
+        ensures {
+            (result ≡ (self ^ (2 ^ n)) % specs.p256_p_nat)
+            × (result < specs.p256_p_nat)
+        }
+    {
+        let mut acc = self.sqr();
+        let mut i: u32 = 1;
+        'sq: while i < n {
+            acc = acc.sqr();
+            i += 1;
+        }
+        acc
+    }
+
+    pub fn inv(self) -> Fe256
+        ensures {
+            (result ≡ (self ^ (specs.p256_p_nat - 2)) % specs.p256_p_nat)
+            × (result < specs.p256_p_nat)
+        }
+    {
+        let e2 = self.sqr();
+        let e3 = self.mul(e2);
+        let e6 = e3.sqr();
+        let e7 = self.mul(e6);
+        let f6 = e7.sqr_n(3).mul(e7);
+        let x12 = f6.sqr_n(6).mul(f6);
+        let x15 = x12.sqr_n(3).mul(e7);
+        let x16 = x15.sqr().mul(self);
+        let x32 = x16.sqr_n(16).mul(x16);
+        let i53 = x32.sqr_n(15);
+        let x47 = x15.mul(i53);
+        let t1 = i53.sqr_n(17).mul(self);
+        let t2 = t1.sqr_n(143).mul(x47);
+        let i263 = t2.sqr_n(47);
+        x47.mul(i263).sqr_n(2).mul(self)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct U384 {
+    pub limbs: [u64; 6],
+}
+
+#[inline]
+fn ct_select_u384(a: U384, b: U384, take_a: bool) -> U384
+    ensures { result ≡ cond take_a a b }
+{
+    U384 {
+        limbs: [
+            if take_a { a.limbs[0] } else { b.limbs[0] },
+            if take_a { a.limbs[1] } else { b.limbs[1] },
+            if take_a { a.limbs[2] } else { b.limbs[2] },
+            if take_a { a.limbs[3] } else { b.limbs[3] },
+            if take_a { a.limbs[4] } else { b.limbs[4] },
+            if take_a { a.limbs[5] } else { b.limbs[5] },
+        ],
+    }
+}
+
+#[inline]
+fn p384_p_u384() -> U384
+    ensures { specs.u384_val result.limbs ≡ specs.p384_p_nat }
+{
+    U384::from_limbs([
+        0x0000_0000_ffff_ffff,
+        0xffff_ffff_0000_0000,
+        0xffff_ffff_ffff_fffe,
+        0xffff_ffff_ffff_ffff,
+        0xffff_ffff_ffff_ffff,
+        0xffff_ffff_ffff_ffff,
+    ])
+}
+
+#[inline]
+fn p384_mont_q(s0: u64) -> ([u64; 6], u64)
+    ensures { specs.u384_val result.0 * 2 ^ 64 ≡ s0 + result.1 * specs.p384_p_nat }
+{
+    let (u, _) = s0.carrying_add(s0 << 32, false);
+    let u_lo = u << 32;
+    let u_hi = u >> 32;
+    let (_, c0) = s0.carrying_add(u_lo, false);
+    let d0 = u_hi + (if c0 { 1 } else { 0 });
+    let (q0, br0) = d0.borrowing_sub(u_lo, false);
+    let (t1, br1a) = 0u64.borrowing_sub(u, br0);
+    let (q1, br1b) = t1.borrowing_sub(u_hi, false);
+    let br1: u64 = (if br1a { 1 } else { 0 }) + (if br1b { 1 } else { 0 });
+    let (q2, br2) = 0u64.borrowing_sub(br1, false);
+    let (q3, br3) = 0u64.borrowing_sub(0, br2);
+    let (q4, br4) = 0u64.borrowing_sub(0, br3);
+    let (q5, _) = u.borrowing_sub(0, br4);
+    ([q0, q1, q2, q3, q4, q5], u)
+}
+
+#[inline]
+fn p384_mont_step(acc: [u64; 7], ai: u64, b: U384) -> [u64; 7]
+    requires {
+        (specs.u448_val acc < 2 * specs.p384_p_nat)
+        × (specs.u384_val b.limbs < specs.p384_p_nat)
+    }
+    ensures {
+        ((specs.u448_val result * 2 ^ 64) % specs.p384_p_nat
+            ≡ (specs.u448_val acc + ai * specs.u384_val b.limbs) % specs.p384_p_nat)
+        × (specs.u448_val result < 2 * specs.p384_p_nat)
+    }
+{
+    let (s0, c0) = ai.carrying_mul(b.limbs[0], acc[0]);
+    let (s1, c1) = ai.carrying_mul_add(b.limbs[1], c0, acc[1]);
+    let (s2, c2) = ai.carrying_mul_add(b.limbs[2], c1, acc[2]);
+    let (s3, c3) = ai.carrying_mul_add(b.limbs[3], c2, acc[3]);
+    let (s4, c4) = ai.carrying_mul_add(b.limbs[4], c3, acc[4]);
+    let (s5, c5) = ai.carrying_mul_add(b.limbs[5], c4, acc[5]);
+    let (s6, s7_b) = acc[6].carrying_add(c5, false);
+    let (q, _) = p384_mont_q(s0);
+    let (r0, d0) = s1.carrying_add(q[0], false);
+    let (r1, d1) = s2.carrying_add(q[1], d0);
+    let (r2, d2) = s3.carrying_add(q[2], d1);
+    let (r3, d3) = s4.carrying_add(q[3], d2);
+    let (r4, d4) = s5.carrying_add(q[4], d3);
+    let (r5, d5) = s6.carrying_add(q[5], d4);
+    let r6: u64 = (if s7_b { 1 } else { 0 }) + (if d5 { 1 } else { 0 });
+    [r0, r1, r2, r3, r4, r5, r6]
+}
+
+#[inline]
+fn p384_mont_mul(a: U384, b: U384) -> U384
+    requires {
+        (specs.u384_val a.limbs < specs.p384_p_nat)
+        × (specs.u384_val b.limbs < specs.p384_p_nat)
+    }
+    ensures {
+        ((specs.u384_val result.limbs * 2 ^ 384) % specs.p384_p_nat
+            ≡ (specs.u384_val a.limbs * specs.u384_val b.limbs) % specs.p384_p_nat)
+        × (specs.u384_val result.limbs < specs.p384_p_nat)
+    }
+{
+    let r = p384_mont_step([0, 0, 0, 0, 0, 0, 0], a.limbs[0], b);
+    let r = p384_mont_step(r, a.limbs[1], b);
+    let r = p384_mont_step(r, a.limbs[2], b);
+    let r = p384_mont_step(r, a.limbs[3], b);
+    let r = p384_mont_step(r, a.limbs[4], b);
+    let r = p384_mont_step(r, a.limbs[5], b);
+    let low = U384 { limbs: [r[0], r[1], r[2], r[3], r[4], r[5]] };
+    let (diff, borrow) = low.sub_with_borrow(p384_p_u384());
+    ct_select_u384(low, diff, r[6] == 0 && borrow != 0)
+}
+
+#[inline]
+fn u384_sqr_wide(a: U384) -> [u64; 12]
+    ensures { specs.u768_val result ≡ specs.u384_val a.limbs * specs.u384_val a.limbs }
+{
+    let a0 = a.limbs[0];
+    let a1 = a.limbs[1];
+    let a2 = a.limbs[2];
+    let a3 = a.limbs[3];
+    let a4 = a.limbs[4];
+    let a5 = a.limbs[5];
+    let (r1, c) = a0.carrying_mul(a1, 0);
+    let (r2, c) = a0.carrying_mul(a2, c);
+    let (r3, c) = a0.carrying_mul(a3, c);
+    let (r4, c) = a0.carrying_mul(a4, c);
+    let (r5, r6) = a0.carrying_mul(a5, c);
+    let (r3, c) = a1.carrying_mul_add(a2, 0, r3);
+    let (r4, c) = a1.carrying_mul_add(a3, c, r4);
+    let (r5, c) = a1.carrying_mul_add(a4, c, r5);
+    let (r6, r7) = a1.carrying_mul_add(a5, c, r6);
+    let (r5, c) = a2.carrying_mul_add(a3, 0, r5);
+    let (r6, c) = a2.carrying_mul_add(a4, c, r6);
+    let (r7, r8) = a2.carrying_mul_add(a5, c, r7);
+    let (r7, c) = a3.carrying_mul_add(a4, 0, r7);
+    let (r8, r9) = a3.carrying_mul_add(a5, c, r8);
+    let (r9, r10) = a4.carrying_mul_add(a5, 0, r9);
+    let (r1, d) = r1.carrying_add(r1, false);
+    let (r2, d) = r2.carrying_add(r2, d);
+    let (r3, d) = r3.carrying_add(r3, d);
+    let (r4, d) = r4.carrying_add(r4, d);
+    let (r5, d) = r5.carrying_add(r5, d);
+    let (r6, d) = r6.carrying_add(r6, d);
+    let (r7, d) = r7.carrying_add(r7, d);
+    let (r8, d) = r8.carrying_add(r8, d);
+    let (r9, d) = r9.carrying_add(r9, d);
+    let (r10, d) = r10.carrying_add(r10, d);
+    let r11: u64 = if d { 1 } else { 0 };
+    let (t0, s) = a0.carrying_mul(a0, 0);
+    let (t1, e) = r1.carrying_add(s, false);
+    let (sq, s) = a1.carrying_mul(a1, 0);
+    let (t2, e) = r2.carrying_add(sq, e);
+    let (t3, e) = r3.carrying_add(s, e);
+    let (sq, s) = a2.carrying_mul(a2, 0);
+    let (t4, e) = r4.carrying_add(sq, e);
+    let (t5, e) = r5.carrying_add(s, e);
+    let (sq, s) = a3.carrying_mul(a3, 0);
+    let (t6, e) = r6.carrying_add(sq, e);
+    let (t7, e) = r7.carrying_add(s, e);
+    let (sq, s) = a4.carrying_mul(a4, 0);
+    let (t8, e) = r8.carrying_add(sq, e);
+    let (t9, e) = r9.carrying_add(s, e);
+    let (sq, s) = a5.carrying_mul(a5, 0);
+    let (t10, e) = r10.carrying_add(sq, e);
+    let (t11, _) = r11.carrying_add(s, e);
+    [t0, t1, t2, t3, t4, t5, t6, t7, t8, t9, t10, t11]
+}
+
+#[inline]
+fn p384_reduce_push(acc: [u64; 7], hi: u64) -> ([u64; 7], u64)
+    requires { get_or acc 6 0 ≤ 2 }
+    ensures {
+        (specs.u448_val result.0 * 2 ^ 64
+            ≡ specs.u448_val acc + hi * 2 ^ 384 + result.1 * specs.p384_p_nat)
+        × (get_or result.0 6 0 ≤ 2)
+    }
+{
+    let (q, u) = p384_mont_q(acc[0]);
+    let (n0, c0) = acc[1].carrying_add(q[0], false);
+    let (n1, c1) = acc[2].carrying_add(q[1], c0);
+    let (n2, c2) = acc[3].carrying_add(q[2], c1);
+    let (n3, c3) = acc[4].carrying_add(q[3], c2);
+    let (n4, c4) = acc[5].carrying_add(q[4], c3);
+    let (n5a, c5a) = acc[6].carrying_add(q[5], c4);
+    let (n5, c5b) = n5a.carrying_add(hi, false);
+    let n6: u64 = (if c5a { 1 } else { 0 }) + (if c5b { 1 } else { 0 });
+    ([n0, n1, n2, n3, n4, n5, n6], u)
+}
+
+#[inline]
+fn p384_mont_sqr(a: U384) -> U384
+    requires { specs.u384_val a.limbs < specs.p384_p_nat }
+    ensures {
+        ((specs.u384_val result.limbs * 2 ^ 384) % specs.p384_p_nat
+            ≡ (specs.u384_val a.limbs * specs.u384_val a.limbs) % specs.p384_p_nat)
+        × (specs.u384_val result.limbs < specs.p384_p_nat)
+    }
+{
+    let t = u384_sqr_wide(a);
+    let (r, _) = p384_reduce_push([t[0], t[1], t[2], t[3], t[4], t[5], 0], t[6]);
+    let (r, _) = p384_reduce_push(r, t[7]);
+    let (r, _) = p384_reduce_push(r, t[8]);
+    let (r, _) = p384_reduce_push(r, t[9]);
+    let (r, _) = p384_reduce_push(r, t[10]);
+    let (r, _) = p384_reduce_push(r, t[11]);
+    let low = U384 { limbs: [r[0], r[1], r[2], r[3], r[4], r[5]] };
+    let (diff, borrow) = low.sub_with_borrow(p384_p_u384());
+    ct_select_u384(low, diff, r[6] == 0 && borrow != 0)
+}
+
+impl U384 {
+    pub const fn zero() -> U384
+        ensures { (result.limbs ≡ [ 0, 0, 0, 0, 0, 0 ]) × (specs.u384_val result.limbs ≡ 0) }
+    {
+        U384 { limbs: [0, 0, 0, 0, 0, 0] }
+    }
+
+    pub const fn one() -> U384
+        ensures { (result.limbs ≡ [ 1, 0, 0, 0, 0, 0 ]) × (specs.u384_val result.limbs ≡ 1) }
+    {
+        U384 { limbs: [1, 0, 0, 0, 0, 0] }
+    }
+
+    pub const fn from_limbs(limbs: [u64; 6]) -> U384
+        ensures { result.limbs ≡ limbs }
+    {
+        U384 { limbs }
+    }
+
+    pub fn is_zero(self) -> bool
+        ensures { result ≡ eqb (specs.u384_val self.limbs) 0 }
+    {
+        self.limbs[0] == 0
+            && self.limbs[1] == 0
+            && self.limbs[2] == 0
+            && self.limbs[3] == 0
+            && self.limbs[4] == 0
+            && self.limbs[5] == 0
+    }
+
+    pub fn eq_val(self, other: U384) -> bool
+        ensures { result ≡ eqb (specs.u384_val self.limbs) (specs.u384_val other.limbs) }
+    {
+        self.limbs[0] == other.limbs[0]
+            && self.limbs[1] == other.limbs[1]
+            && self.limbs[2] == other.limbs[2]
+            && self.limbs[3] == other.limbs[3]
+            && self.limbs[4] == other.limbs[4]
+            && self.limbs[5] == other.limbs[5]
+    }
+
+    pub fn lt(self, other: U384) -> bool
+        ensures { result ≡ ltb (specs.u384_val self.limbs) (specs.u384_val other.limbs) }
+    {
+        if self.limbs[5] != other.limbs[5] {
+            self.limbs[5] < other.limbs[5]
+        } else if self.limbs[4] != other.limbs[4] {
+            self.limbs[4] < other.limbs[4]
+        } else if self.limbs[3] != other.limbs[3] {
+            self.limbs[3] < other.limbs[3]
+        } else if self.limbs[2] != other.limbs[2] {
+            self.limbs[2] < other.limbs[2]
+        } else if self.limbs[1] != other.limbs[1] {
+            self.limbs[1] < other.limbs[1]
+        } else {
+            self.limbs[0] < other.limbs[0]
+        }
+    }
+
+    pub fn le(self, other: U384) -> bool
+        ensures { result ≡ leb (specs.u384_val self.limbs) (specs.u384_val other.limbs) }
+    {
+        !other.lt(self)
+    }
+
+    pub fn from_be_bytes(bytes: &[u8; 48]) -> U384
+        ensures limbs_eq { result.limbs ≡ specs.u384_limbs_of_be bytes.now }
+        ensures val_eq { specs.u384_val result.limbs ≡ specs.of_big_endian bytes.now }
+    {
+        let s = bytes.as_slice();
+        U384 {
+            limbs: [
+                load_be_u64(s, 40),
+                load_be_u64(s, 32),
+                load_be_u64(s, 24),
+                load_be_u64(s, 16),
+                load_be_u64(s, 8),
+                load_be_u64(s, 0),
+            ],
+        }
+    }
+
+    pub fn to_be_bytes(self) -> [u8; 48]
+        ensures exact { result ≡ specs.u384_to_be_bytes self.limbs }
+        ensures val_eq { specs.of_big_endian result ≡ specs.u384_val self.limbs }
+        ensures canonical { result ≡ specs.u384_to_be_bytes (specs.u384_limbs_of_nat (specs.u384_val self.limbs)) }
+    {
+        let mut out = [0u8; 48];
+        store_be_u64(&mut out, 0, self.limbs[5]);
+        store_be_u64(&mut out, 8, self.limbs[4]);
+        store_be_u64(&mut out, 16, self.limbs[3]);
+        store_be_u64(&mut out, 24, self.limbs[2]);
+        store_be_u64(&mut out, 32, self.limbs[1]);
+        store_be_u64(&mut out, 40, self.limbs[0]);
+        out
+    }
+
+    #[inline]
+    pub fn add_with_carry(self, other: U384) -> (U384, u64)
+        ensures {
+            (specs.u384_val result.0.limbs + result.1 * 2 ^ 384
+                ≡ specs.u384_val self.limbs + specs.u384_val other.limbs)
+            × (result.1 ≤ 1)
+        }
+    {
+        let (r0, c0) = self.limbs[0].carrying_add(other.limbs[0], false);
+        let (r1, c1) = self.limbs[1].carrying_add(other.limbs[1], c0);
+        let (r2, c2) = self.limbs[2].carrying_add(other.limbs[2], c1);
+        let (r3, c3) = self.limbs[3].carrying_add(other.limbs[3], c2);
+        let (r4, c4) = self.limbs[4].carrying_add(other.limbs[4], c3);
+        let (r5, c5) = self.limbs[5].carrying_add(other.limbs[5], c4);
+        (U384 { limbs: [r0, r1, r2, r3, r4, r5] }, if c5 { 1 } else { 0 })
+    }
+
+    #[inline]
+    pub fn sub_with_borrow(self, other: U384) -> (U384, u64)
+        ensures {
+            (specs.u384_val result.0.limbs + specs.u384_val other.limbs
+                ≡ specs.u384_val self.limbs + result.1 * 2 ^ 384)
+            × (result.1 ≤ 1)
+        }
+    {
+        let (r0, b0) = self.limbs[0].borrowing_sub(other.limbs[0], false);
+        let (r1, b1) = self.limbs[1].borrowing_sub(other.limbs[1], b0);
+        let (r2, b2) = self.limbs[2].borrowing_sub(other.limbs[2], b1);
+        let (r3, b3) = self.limbs[3].borrowing_sub(other.limbs[3], b2);
+        let (r4, b4) = self.limbs[4].borrowing_sub(other.limbs[4], b3);
+        let (r5, b5) = self.limbs[5].borrowing_sub(other.limbs[5], b4);
+        (U384 { limbs: [r0, r1, r2, r3, r4, r5] }, if b5 { 1 } else { 0 })
+    }
+
+    pub fn reduce_once(self, m: U384) -> U384
+        requires { (0 < specs.u384_val m.limbs) × (specs.u384_val self.limbs < 2 * specs.u384_val m.limbs) }
+        ensures {
+            (specs.u384_val result.limbs ≡ specs.u384_val self.limbs % specs.u384_val m.limbs)
+            × (specs.u384_val result.limbs < specs.u384_val m.limbs)
+            × (result.limbs ≡ specs.u384_limbs_of_nat (specs.u384_val self.limbs % specs.u384_val m.limbs))
+        }
+    {
+        if self.lt(m) {
+            self
+        } else {
+            let (diff, _) = self.sub_with_borrow(m);
+            diff
+        }
+    }
+
+    #[inline]
+    pub fn add_mod(self, other: U384, m: U384) -> U384
+        requires {
+            (specs.u384_val self.limbs < specs.u384_val m.limbs)
+            × (specs.u384_val other.limbs < specs.u384_val m.limbs)
+        }
+        ensures {
+            (specs.u384_val result.limbs ≡ (specs.u384_val self.limbs + specs.u384_val other.limbs) % specs.u384_val m.limbs)
+            × (specs.u384_val result.limbs < specs.u384_val m.limbs)
+        }
+    {
+        let (sum, carry) = self.add_with_carry(other);
+        let (diff, borrow) = sum.sub_with_borrow(m);
+        ct_select_u384(sum, diff, carry == 0 && borrow != 0)
+    }
+
+    #[inline]
+    pub fn sub_mod(self, other: U384, m: U384) -> U384
+        requires {
+            (specs.u384_val self.limbs < specs.u384_val m.limbs)
+            × (specs.u384_val other.limbs < specs.u384_val m.limbs)
+        }
+        ensures {
+            (specs.u384_val result.limbs ≡ (specs.u384_val self.limbs + specs.u384_val m.limbs - specs.u384_val other.limbs) % specs.u384_val m.limbs)
+            × (specs.u384_val result.limbs < specs.u384_val m.limbs)
+        }
+    {
+        let (diff, borrow) = self.sub_with_borrow(other);
+        let (fixed, _) = diff.add_with_carry(m);
+        ct_select_u384(fixed, diff, borrow != 0)
+    }
+
+    fn mul_mod_limb(mut acc: U384, limb: u64, b: U384, m: U384) -> U384
+        requires {
+            (specs.u384_val acc.limbs < specs.u384_val m.limbs)
+            × (specs.u384_val b.limbs < specs.u384_val m.limbs)
+        }
+        ensures {
+            (specs.u384_val result.limbs ≡ (specs.u384_val acc.limbs * 2 ^ 64 + limb * specs.u384_val b.limbs) % specs.u384_val m.limbs)
+            × (specs.u384_val result.limbs < specs.u384_val m.limbs)
+        }
+    {
+        let mut r: u32 = 64;
+        'bits: while r > 0 {
+            r -= 1;
+            acc = acc.add_mod(acc, m);
+            if ((limb >> r) & 1) != 0 {
+                acc = acc.add_mod(b, m);
+            }
+        }
+        acc
+    }
+
+    #[inline]
+    fn mont_step(acc: [u64; 7], ai: u64, b: U384, m: U384, mu: u64) -> [u64; 7]
+        requires {
+            (0 < specs.u384_val m.limbs)
+            × (specs.u448_val acc < 2 * specs.u384_val m.limbs)
+            × (specs.u384_val b.limbs < specs.u384_val m.limbs)
+            × specs.mont_mu_ok m.limbs mu
+        }
+        ensures {
+            ((specs.u448_val result * 2 ^ 64) % specs.u384_val m.limbs
+                ≡ (specs.u448_val acc + ai * specs.u384_val b.limbs) % specs.u384_val m.limbs)
+            × (specs.u448_val result < 2 * specs.u384_val m.limbs)
+        }
+    {
+        let (s0, c0) = ai.carrying_mul(b.limbs[0], acc[0]);
+        let (s1, c1) = ai.carrying_mul_add(b.limbs[1], c0, acc[1]);
+        let (s2, c2) = ai.carrying_mul_add(b.limbs[2], c1, acc[2]);
+        let (s3, c3) = ai.carrying_mul_add(b.limbs[3], c2, acc[3]);
+        let (s4, c4) = ai.carrying_mul_add(b.limbs[4], c3, acc[4]);
+        let (s5, c5) = ai.carrying_mul_add(b.limbs[5], c4, acc[5]);
+        let (s6, s7_b) = acc[6].carrying_add(c5, false);
+        let u = s0.wrapping_mul(mu);
+        let (_, d0) = u.carrying_mul(m.limbs[0], s0);
+        let (r0, d1) = u.carrying_mul_add(m.limbs[1], d0, s1);
+        let (r1, d2) = u.carrying_mul_add(m.limbs[2], d1, s2);
+        let (r2, d3) = u.carrying_mul_add(m.limbs[3], d2, s3);
+        let (r3, d4) = u.carrying_mul_add(m.limbs[4], d3, s4);
+        let (r4, d5) = u.carrying_mul_add(m.limbs[5], d4, s5);
+        let (r5, c6_b) = s6.carrying_add(d5, false);
+        let r6: u64 = (if s7_b { 1 } else { 0 }) + (if c6_b { 1 } else { 0 });
+        [r0, r1, r2, r3, r4, r5, r6]
+    }
+
+    #[inline]
+    fn mont_mul(a: U384, b: U384, m: U384, mu: u64) -> U384
+        requires {
+            (0 < specs.u384_val m.limbs)
+            × (specs.u384_val a.limbs < specs.u384_val m.limbs)
+            × (specs.u384_val b.limbs < specs.u384_val m.limbs)
+            × specs.mont_mu_ok m.limbs mu
+        }
+        ensures {
+            ((specs.u384_val result.limbs * 2 ^ 384) % specs.u384_val m.limbs
+                ≡ (specs.u384_val a.limbs * specs.u384_val b.limbs) % specs.u384_val m.limbs)
+            × (specs.u384_val result.limbs < specs.u384_val m.limbs)
+        }
+    {
+        let r = U384::mont_step([0, 0, 0, 0, 0, 0, 0], a.limbs[0], b, m, mu);
+        let r = U384::mont_step(r, a.limbs[1], b, m, mu);
+        let r = U384::mont_step(r, a.limbs[2], b, m, mu);
+        let r = U384::mont_step(r, a.limbs[3], b, m, mu);
+        let r = U384::mont_step(r, a.limbs[4], b, m, mu);
+        let r = U384::mont_step(r, a.limbs[5], b, m, mu);
+        let low = U384 { limbs: [r[0], r[1], r[2], r[3], r[4], r[5]] };
+        let (diff, borrow) = low.sub_with_borrow(m);
+        ct_select_u384(low, diff, r[6] == 0 && borrow != 0)
+    }
+
+    fn mont_mul_mod(a: U384, b: U384, m: U384, mu: u64, r2: U384) -> U384
+        requires {
+            (0 < specs.u384_val m.limbs)
+            × (specs.u384_val a.limbs < specs.u384_val m.limbs)
+            × (specs.u384_val b.limbs < specs.u384_val m.limbs)
+            × (specs.u384_val r2.limbs < specs.u384_val m.limbs)
+            × specs.mont_mu_ok m.limbs mu
+            × (specs.u384_val r2.limbs ≡ (2 ^ 768) % specs.u384_val m.limbs)
+            × (specs.u384_val m.limbs % 2 ≡ 1)
+        }
+        ensures {
+            (specs.u384_val result.limbs ≡ (specs.u384_val a.limbs * specs.u384_val b.limbs) % specs.u384_val m.limbs)
+            × (specs.u384_val result.limbs < specs.u384_val m.limbs)
+            × (result.limbs ≡ specs.u384_limbs_of_nat ((specs.u384_val a.limbs * specs.u384_val b.limbs) % specs.u384_val m.limbs))
+        }
+    {
+        let c = U384::mont_mul(a, b, m, mu);
+        U384::mont_mul(c, r2, m, mu)
+    }
+
+    fn p384_mul_mod_fast(a: U384, b: U384) -> U384
+        requires {
+            (specs.u384_val a.limbs < specs.p384_p_nat)
+            × (specs.u384_val b.limbs < specs.p384_p_nat)
+        }
+        ensures {
+            (specs.u384_val result.limbs ≡ (specs.u384_val a.limbs * specs.u384_val b.limbs) % specs.p384_p_nat)
+            × (specs.u384_val result.limbs < specs.p384_p_nat)
+            × (result.limbs ≡ specs.u384_limbs_of_nat ((specs.u384_val a.limbs * specs.u384_val b.limbs) % specs.p384_p_nat))
+        }
+    {
+        let r2 = U384::from_limbs([
+            0xffff_fffe_0000_0001,
+            0x0000_0002_0000_0000,
+            0xffff_fffe_0000_0000,
+            0x0000_0002_0000_0000,
+            0x0000_0000_0000_0001,
+            0x0000_0000_0000_0000,
+        ]);
+        let c = p384_mont_mul(a, b);
+        p384_mont_mul(c, r2)
+    }
+
+    pub fn mul_mod(self, other: U384, m: U384) -> U384
+        requires {
+            (specs.u384_val self.limbs < specs.u384_val m.limbs)
+            × (specs.u384_val other.limbs < specs.u384_val m.limbs)
+        }
+        ensures {
+            (specs.u384_val result.limbs ≡ (specs.u384_val self.limbs * specs.u384_val other.limbs) % specs.u384_val m.limbs)
+            × (specs.u384_val result.limbs < specs.u384_val m.limbs)
+            × (result.limbs ≡ specs.u384_limbs_of_nat ((specs.u384_val self.limbs * specs.u384_val other.limbs) % specs.u384_val m.limbs))
+        }
+    {
+        if m.eq_val(p384_p_u384()) {
+            return U384::p384_mul_mod_fast(self, other);
+        }
+        let p384_n = U384::from_limbs([
+            0xecec_196a_ccc5_2973,
+            0x581a_0db2_48b0_a77a,
+            0xc763_4d81_f437_2ddf,
+            0xffff_ffff_ffff_ffff,
+            0xffff_ffff_ffff_ffff,
+            0xffff_ffff_ffff_ffff,
+        ]);
+        if m.eq_val(p384_n) {
+            let r2 = U384::from_limbs([
+                0x2d31_9b24_19b4_09a9,
+                0xff3d_81e5_df1a_a419,
+                0xbc3e_483a_fcb8_2947,
+                0xd40d_4917_4aab_1cc5,
+                0x3fb0_5b7a_2826_6895,
+                0x0c84_ee01_2b39_bf21,
+            ]);
+            return U384::mont_mul_mod(self, other, p384_n, 0x6ed4_6089_e88f_dc45, r2);
+        }
+        let mut acc = U384::zero();
+        acc = U384::mul_mod_limb(acc, self.limbs[5], other, m);
+        acc = U384::mul_mod_limb(acc, self.limbs[4], other, m);
+        acc = U384::mul_mod_limb(acc, self.limbs[3], other, m);
+        acc = U384::mul_mod_limb(acc, self.limbs[2], other, m);
+        acc = U384::mul_mod_limb(acc, self.limbs[1], other, m);
+        acc = U384::mul_mod_limb(acc, self.limbs[0], other, m);
+        acc
+    }
+
+    fn mont_pow_limb(mut acc: U384, limb: u64, tbl: &[[u64; 6]; 16], m: U384, mu: u64) -> U384
+        requires {
+            (1 < specs.u384_val m.limbs)
+            × (specs.u384_val acc.limbs < specs.u384_val m.limbs)
+            × specs.mont_mu_ok m.limbs mu
+            × ((2 ^ 384 * specs.mont_rinv_384 (specs.u384_val m.limbs)) % specs.u384_val m.limbs ≡ 1)
+            × specs.pow_tbl_384_ok
+                (specs.u384_val m.limbs)
+                (specs.mont_val (specs.u384_val m.limbs) (specs.mont_rinv_384 (specs.u384_val m.limbs)) (specs.u384_val (get_or tbl.now 1 [])))
+                tbl.now
+        }
+        ensures {
+            (specs.u384_val result.limbs < specs.u384_val m.limbs)
+            × (specs.mont_val (specs.u384_val m.limbs) (specs.mont_rinv_384 (specs.u384_val m.limbs)) (specs.u384_val result.limbs)
+                ≡ ((specs.mont_val (specs.u384_val m.limbs) (specs.mont_rinv_384 (specs.u384_val m.limbs)) (specs.u384_val acc.limbs)) ^ (2 ^ 64)
+                    * (specs.mont_val (specs.u384_val m.limbs) (specs.mont_rinv_384 (specs.u384_val m.limbs)) (specs.u384_val (get_or tbl.now 1 []))) ^ limb)
+                  % specs.u384_val m.limbs)
+        }
+    {
+        let mut r: u32 = 16;
+        'nibbles: while r > 0 {
+            r -= 1;
+            acc = U384::mont_mul(acc, acc, m, mu);
+            acc = U384::mont_mul(acc, acc, m, mu);
+            acc = U384::mont_mul(acc, acc, m, mu);
+            acc = U384::mont_mul(acc, acc, m, mu);
+            let nib = ((limb >> (r * 4)) & 0xf) as usize;
+            if nib != 0 {
+                acc = U384::mont_mul(acc, U384::from_limbs(tbl[nib]), m, mu);
+            }
+        }
+        acc
+    }
+
+    fn build_pow_tbl(self, m: U384, mu: u64, r1: U384, r2: U384) -> [[u64; 6]; 16]
+        requires {
+            (1 < specs.u384_val m.limbs)
+            × (specs.u384_val self.limbs < specs.u384_val m.limbs)
+            × (specs.u384_val r1.limbs < specs.u384_val m.limbs)
+            × (specs.u384_val r2.limbs < specs.u384_val m.limbs)
+            × specs.mont_mu_ok m.limbs mu
+            × (specs.u384_val r1.limbs ≡ (2 ^ 384) % specs.u384_val m.limbs)
+            × (specs.u384_val r2.limbs ≡ (2 ^ 768) % specs.u384_val m.limbs)
+            × ((2 ^ 384 * specs.mont_rinv_384 (specs.u384_val m.limbs)) % specs.u384_val m.limbs ≡ 1)
+        }
+        ensures {
+            specs.pow_tbl_384_ok (specs.u384_val m.limbs) (specs.u384_val self.limbs) result
+            × (specs.mont_val (specs.u384_val m.limbs) (specs.mont_rinv_384 (specs.u384_val m.limbs)) (specs.u384_val (get_or result 1 []))
+                ≡ specs.u384_val self.limbs)
+        }
+    {
+        let t0 = r1;
+        let t1 = U384::mont_mul(self, r2, m, mu);
+        let t2 = U384::mont_mul(t1, t1, m, mu);
+        let t3 = U384::mont_mul(t2, t1, m, mu);
+        let t4 = U384::mont_mul(t2, t2, m, mu);
+        let t5 = U384::mont_mul(t4, t1, m, mu);
+        let t6 = U384::mont_mul(t3, t3, m, mu);
+        let t7 = U384::mont_mul(t6, t1, m, mu);
+        let t8 = U384::mont_mul(t4, t4, m, mu);
+        let t9 = U384::mont_mul(t8, t1, m, mu);
+        let t10 = U384::mont_mul(t5, t5, m, mu);
+        let t11 = U384::mont_mul(t10, t1, m, mu);
+        let t12 = U384::mont_mul(t6, t6, m, mu);
+        let t13 = U384::mont_mul(t12, t1, m, mu);
+        let t14 = U384::mont_mul(t7, t7, m, mu);
+        let t15 = U384::mont_mul(t14, t1, m, mu);
+        [
+            t0.limbs, t1.limbs, t2.limbs, t3.limbs,
+            t4.limbs, t5.limbs, t6.limbs, t7.limbs,
+            t8.limbs, t9.limbs, t10.limbs, t11.limbs,
+            t12.limbs, t13.limbs, t14.limbs, t15.limbs,
+        ]
+    }
+
+    fn mont_pow_mod(self, exp: U384, m: U384, mu: u64, r1: U384, r2: U384) -> U384
+        requires {
+            (1 < specs.u384_val m.limbs)
+            × (specs.u384_val self.limbs < specs.u384_val m.limbs)
+            × (specs.u384_val r1.limbs < specs.u384_val m.limbs)
+            × (specs.u384_val r2.limbs < specs.u384_val m.limbs)
+            × specs.mont_mu_ok m.limbs mu
+            × (specs.u384_val r1.limbs ≡ (2 ^ 384) % specs.u384_val m.limbs)
+            × (specs.u384_val r2.limbs ≡ (2 ^ 768) % specs.u384_val m.limbs)
+            × ((2 ^ 384 * specs.mont_rinv_384 (specs.u384_val m.limbs)) % specs.u384_val m.limbs ≡ 1)
+        }
+        ensures {
+            (specs.u384_val result.limbs ≡ (specs.u384_val self.limbs ^ specs.u384_val exp.limbs) % specs.u384_val m.limbs)
+            × (specs.u384_val result.limbs < specs.u384_val m.limbs)
+        }
+    {
+        let tbl = self.build_pow_tbl(m, mu, r1, r2);
+        let mut acc = r1;
+        acc = U384::mont_pow_limb(acc, exp.limbs[5], &tbl, m, mu);
+        acc = U384::mont_pow_limb(acc, exp.limbs[4], &tbl, m, mu);
+        acc = U384::mont_pow_limb(acc, exp.limbs[3], &tbl, m, mu);
+        acc = U384::mont_pow_limb(acc, exp.limbs[2], &tbl, m, mu);
+        acc = U384::mont_pow_limb(acc, exp.limbs[1], &tbl, m, mu);
+        acc = U384::mont_pow_limb(acc, exp.limbs[0], &tbl, m, mu);
+        U384::mont_mul(acc, U384::one(), m, mu)
+    }
+
+    fn pow_mod_limb(mut acc: U384, limb: u64, base: U384, m: U384) -> U384
+        requires {
+            (1 < specs.u384_val m.limbs)
+            × (specs.u384_val acc.limbs < specs.u384_val m.limbs)
+            × (specs.u384_val base.limbs < specs.u384_val m.limbs)
+        }
+        ensures {
+            (specs.u384_val result.limbs ≡ (specs.u384_val acc.limbs ^ (2 ^ 64) * specs.u384_val base.limbs ^ limb) % specs.u384_val m.limbs)
+            × (specs.u384_val result.limbs < specs.u384_val m.limbs)
+        }
+    {
+        let mut r: u32 = 64;
+        'bits: while r > 0 {
+            r -= 1;
+            acc = acc.mul_mod(acc, m);
+            if ((limb >> r) & 1) != 0 {
+                acc = acc.mul_mod(base, m);
+            }
+        }
+        acc
+    }
+
+    pub fn pow_mod(self, exp: U384, m: U384) -> U384
+        requires {
+            (1 < specs.u384_val m.limbs)
+            × (specs.u384_val self.limbs < specs.u384_val m.limbs)
+        }
+        ensures {
+            (specs.u384_val result.limbs ≡ (specs.u384_val self.limbs ^ specs.u384_val exp.limbs) % specs.u384_val m.limbs)
+            × (specs.u384_val result.limbs < specs.u384_val m.limbs)
+        }
+    {
+        let p384_p = p384_p_u384();
+        if m.eq_val(p384_p) {
+            let pm2 = U384::from_limbs([
+                0x0000_0000_ffff_fffd,
+                0xffff_ffff_0000_0000,
+                0xffff_ffff_ffff_fffe,
+                0xffff_ffff_ffff_ffff,
+                0xffff_ffff_ffff_ffff,
+                0xffff_ffff_ffff_ffff,
+            ]);
+            if exp.eq_val(pm2) {
+                return Fe384::from_u384(self).inv().to_u384();
+            }
+            let r1 = U384::from_limbs([
+                0xffff_ffff_0000_0001,
+                0x0000_0000_ffff_ffff,
+                0x0000_0000_0000_0001,
+                0x0000_0000_0000_0000,
+                0x0000_0000_0000_0000,
+                0x0000_0000_0000_0000,
+            ]);
+            let r2 = U384::from_limbs([
+                0xffff_fffe_0000_0001,
+                0x0000_0002_0000_0000,
+                0xffff_fffe_0000_0000,
+                0x0000_0002_0000_0000,
+                0x0000_0000_0000_0001,
+                0x0000_0000_0000_0000,
+            ]);
+            return self.mont_pow_mod(exp, p384_p, 0x0000_0001_0000_0001, r1, r2);
+        }
+        let p384_n = U384::from_limbs([
+            0xecec_196a_ccc5_2973,
+            0x581a_0db2_48b0_a77a,
+            0xc763_4d81_f437_2ddf,
+            0xffff_ffff_ffff_ffff,
+            0xffff_ffff_ffff_ffff,
+            0xffff_ffff_ffff_ffff,
+        ]);
+        if m.eq_val(p384_n) {
+            let r1 = U384::from_limbs([
+                0x1313_e695_333a_d68d,
+                0xa7e5_f24d_b74f_5885,
+                0x389c_b27e_0bc8_d220,
+                0x0000_0000_0000_0000,
+                0x0000_0000_0000_0000,
+                0x0000_0000_0000_0000,
+            ]);
+            let r2 = U384::from_limbs([
+                0x2d31_9b24_19b4_09a9,
+                0xff3d_81e5_df1a_a419,
+                0xbc3e_483a_fcb8_2947,
+                0xd40d_4917_4aab_1cc5,
+                0x3fb0_5b7a_2826_6895,
+                0x0c84_ee01_2b39_bf21,
+            ]);
+            return self.mont_pow_mod(exp, p384_n, 0x6ed4_6089_e88f_dc45, r1, r2);
+        }
+        let mut acc = U384::one();
+        acc = U384::pow_mod_limb(acc, exp.limbs[5], self, m);
+        acc = U384::pow_mod_limb(acc, exp.limbs[4], self, m);
+        acc = U384::pow_mod_limb(acc, exp.limbs[3], self, m);
+        acc = U384::pow_mod_limb(acc, exp.limbs[2], self, m);
+        acc = U384::pow_mod_limb(acc, exp.limbs[1], self, m);
+        acc = U384::pow_mod_limb(acc, exp.limbs[0], self, m);
+        acc
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Fe384 {
+    raw: U384,
+    ghost valid: { specs.u384_val raw.limbs < specs.p384_p_nat },
+}
+
+impl Model for Fe384 {
+    ghost Value = { ℕ };
+    ghost Fe384 = { λ raw. specs.fe384_val raw.limbs };
+}
+
+impl Fe384 {
+    #[inline]
+    pub const fn zero() -> Fe384
+        ensures { (result ≡ 0) × (result < specs.p384_p_nat) }
+    {
+        Fe384 { raw: U384::zero() }
+    }
+
+    #[inline]
+    pub const fn one() -> Fe384
+        ensures { (result ≡ 1) × (result < specs.p384_p_nat) }
+    {
+        Fe384 {
+            raw: U384::from_limbs([
+                0xffff_ffff_0000_0001,
+                0x0000_0000_ffff_ffff,
+                0x0000_0000_0000_0001,
+                0x0000_0000_0000_0000,
+                0x0000_0000_0000_0000,
+                0x0000_0000_0000_0000,
+            ]),
+        }
+    }
+
+    #[inline]
+    pub fn from_mont_limbs(limbs: [u64; 6]) -> Fe384
+        requires { specs.u384_val limbs < specs.p384_p_nat }
+        ensures { (result ≡ specs.fe384_val limbs) × (result < specs.p384_p_nat) }
+    {
+        Fe384 { raw: U384::from_limbs(limbs) }
+    }
+
+    #[inline]
+    pub fn raw_limbs(self) -> [u64; 6]
+        ensures { (specs.u384_val result < specs.p384_p_nat) × (specs.fe384_val result ≡ self) }
+    {
+        self.raw.limbs
+    }
+
+    #[inline]
+    pub fn from_u384(x: U384) -> Fe384
+        requires { specs.u384_val x.limbs < specs.p384_p_nat }
+        ensures { (result ≡ specs.u384_val x.limbs) × (result < specs.p384_p_nat) }
+    {
+        let r2 = U384::from_limbs([
+            0xffff_fffe_0000_0001,
+            0x0000_0002_0000_0000,
+            0xffff_fffe_0000_0000,
+            0x0000_0002_0000_0000,
+            0x0000_0000_0000_0001,
+            0x0000_0000_0000_0000,
+        ]);
+        Fe384 { raw: p384_mont_mul(x, r2) }
+    }
+
+    #[inline]
+    pub fn to_u384(self) -> U384
+        ensures {
+            (specs.u384_val result.limbs ≡ self)
+            × (specs.u384_val result.limbs < specs.p384_p_nat)
+        }
+    {
+        p384_mont_mul(self.raw, U384::one())
+    }
+
+    #[inline]
+    pub fn is_zero(self) -> bool
+        ensures { result ≡ eqb self 0 }
+    {
+        self.raw.is_zero()
+    }
+
+    #[inline]
+    pub fn eq_fe(self, other: Fe384) -> bool
+        ensures { result ≡ eqb self other }
+    {
+        self.raw.eq_val(other.raw)
+    }
+
+    #[inline]
+    pub fn add(self, other: Fe384) -> Fe384
+        ensures {
+            (result ≡ (self + other) % specs.p384_p_nat)
+            × (result < specs.p384_p_nat)
+        }
+    {
+        Fe384 { raw: self.raw.add_mod(other.raw, p384_p_u384()) }
+    }
+
+    #[inline]
+    pub fn double(self) -> Fe384
+        ensures {
+            (result ≡ (self + self) % specs.p384_p_nat)
+            × (result < specs.p384_p_nat)
+        }
+    {
+        self.add(self)
+    }
+
+    #[inline]
+    pub fn sub(self, other: Fe384) -> Fe384
+        ensures {
+            (result ≡ (self + specs.p384_p_nat - other) % specs.p384_p_nat)
+            × (result < specs.p384_p_nat)
+        }
+    {
+        Fe384 { raw: self.raw.sub_mod(other.raw, p384_p_u384()) }
+    }
+
+    #[inline]
+    pub fn mul(self, other: Fe384) -> Fe384
+        ensures {
+            (result ≡ (self * other) % specs.p384_p_nat)
+            × (result < specs.p384_p_nat)
+        }
+    {
+        Fe384 { raw: p384_mont_mul(self.raw, other.raw) }
+    }
+
+    #[inline]
+    pub fn sqr(self) -> Fe384
+        ensures {
+            (result ≡ (self * self) % specs.p384_p_nat)
+            × (result < specs.p384_p_nat)
+        }
+    {
+        Fe384 { raw: p384_mont_sqr(self.raw) }
+    }
+
+    #[inline]
+    pub fn ct_select(a: Fe384, b: Fe384, take_a: bool) -> Fe384
+        ensures { (result ≡ cond take_a a b) × (result < specs.p384_p_nat) }
+    {
+        Fe384 { raw: ct_select_u384(a.raw, b.raw, take_a) }
+    }
+
+    #[inline]
+    pub fn sqr_n(self, n: u32) -> Fe384
+        requires { (1 ≤ n) × (n ≤ 384) }
+        ensures {
+            (result ≡ (self ^ (2 ^ n)) % specs.p384_p_nat)
+            × (result < specs.p384_p_nat)
+        }
+    {
+        let mut acc = self.sqr();
+        let mut i: u32 = 1;
+        'sq: while i < n {
+            acc = acc.sqr();
+            i += 1;
+        }
+        acc
+    }
+
+    pub fn inv(self) -> Fe384
+        ensures {
+            (result ≡ (self ^ (specs.p384_p_nat - 2)) % specs.p384_p_nat)
+            × (result < specs.p384_p_nat)
+        }
+    {
+        let e2 = self.sqr();
+        let e3 = self.mul(e2);
+        let e6 = e3.sqr();
+        let e7 = self.mul(e6);
+        let f6 = e7.sqr_n(3).mul(e7);
+        let x12 = f6.sqr_n(6).mul(f6);
+        let x24 = x12.sqr_n(12).mul(x12);
+        let x30 = x24.sqr_n(6).mul(f6);
+        let x31 = x30.sqr().mul(self);
+        let x32 = x31.sqr().mul(self);
+        let x63 = x32.sqr_n(31).mul(x31);
+        let x126 = x63.sqr_n(63).mul(x63);
+        let x252 = x126.sqr_n(126).mul(x126);
+        let x255 = x252.sqr_n(3).mul(e7);
+        let t1 = x255.sqr_n(33).mul(x32);
+        let t2 = t1.sqr_n(94).mul(x30);
+        t2.sqr_n(2).mul(self)
+    }
+}

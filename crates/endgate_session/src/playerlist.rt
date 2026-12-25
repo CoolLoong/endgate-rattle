@@ -1,0 +1,90 @@
+use endgate_protocol::{Bytes, PlayerListDelta, ProtocolVersion, Uuid, encode};
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct PlayerList {
+    entries: Vec<Uuid>,
+}
+
+impl PlayerList {
+    pub fn new() -> PlayerList
+        ensures { length result.entries ≡ 0 }
+    {
+        PlayerList {
+            entries: Vec::new(),
+        }
+    }
+
+    pub fn len(&self) -> usize
+        ensures { result ≡ length self.now.entries }
+    {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool
+        ensures { result ≡ eqb (length self.now.entries) 0 }
+    {
+        self.entries.is_empty()
+    }
+
+    pub fn contains(&self, uuid: &Uuid) -> bool {
+        let mut i: usize = 0;
+        'pl_c: while i < self.entries.len() {
+            if self.entries[i] == *uuid {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    fn add_uuids(&mut self, uuids: &[Uuid]) {
+        for u in uuids {
+            if !self.contains(u) && self.entries.len() < 4096 {
+                self.entries.push(*u);
+            }
+        }
+    }
+
+    fn remove_one(&mut self, target: &Uuid) {
+        let mut j: usize = 0;
+        'pl_r2: while j < self.entries.len() {
+            if self.entries[j] == *target {
+                let _ = self.entries.remove(j);
+                break;
+            }
+            j += 1;
+        }
+    }
+
+    fn remove_uuids(&mut self, uuids: &[Uuid]) {
+        for target in uuids {
+            self.remove_one(target);
+        }
+    }
+
+    pub fn process(&mut self, delta: &PlayerListDelta) {
+        match delta {
+            PlayerListDelta::Add(uuids) => {
+                self.add_uuids(uuids.as_slice());
+            }
+            PlayerListDelta::Remove(uuids) => {
+                self.remove_uuids(uuids.as_slice());
+            }
+            PlayerListDelta::Mixed { add, remove } => {
+                self.add_uuids(add.as_slice());
+                self.remove_uuids(remove.as_slice());
+            }
+        }
+    }
+
+    pub fn clear_all_frame(&mut self, v: ProtocolVersion) -> Option<Bytes>
+        ensures { length self.new.entries ≡ 0 }
+    {
+        if self.entries.is_empty() {
+            return None;
+        }
+        let frame = encode::encode_player_list_remove(v, self.entries.as_slice());
+        self.entries.clear();
+        Some(frame)
+    }
+}

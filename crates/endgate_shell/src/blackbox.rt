@@ -1,0 +1,991 @@
+use crate::appender::LocalTimezone;
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use endgate_formats::{UtcDateTime, push_u64_dec};
+use endgate_kernel::str_lt;
+use endgate_session::Clock;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::sync::Mutex;
+
+pub const SHARD_RING_CAP: usize = 2048;
+pub const CONTROL_RING_CAP: usize = 1024;
+pub const MAX_EVENT_DETAIL: usize = 192;
+pub const AUTO_DUMP_COOLDOWN_MS: u64 = 60_000;
+pub const MAX_BLACKBOX_FILES: usize = 10;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum BlackboxKind {
+    System,
+    Lifecycle,
+    Signaling,
+    Transport,
+    Auth,
+    Session,
+    Control,
+}
+
+impl BlackboxKind {
+    #[total]
+    pub const fn tag(self) -> &'static str {
+        match self {
+            BlackboxKind::System => "SYS",
+            BlackboxKind::Lifecycle => "LIFE",
+            BlackboxKind::Signaling => "SIG",
+            BlackboxKind::Transport => "NET",
+            BlackboxKind::Auth => "AUTH",
+            BlackboxKind::Session => "SESS",
+            BlackboxKind::Control => "CTRL",
+        }
+    }
+}
+
+#[derive(Clone, Drop)]
+pub struct BlackboxRecord {
+    pub seq: u64,
+    pub unix_secs: u64,
+    pub mono_ms: u64,
+    pub shard: i16,
+    pub kind: BlackboxKind,
+    pub code: &'static str,
+    pub detail: String,
+}
+
+#[derive(Drop)]
+struct RingBuf {
+    cap: usize,
+    entries: Vec<BlackboxRecord>,
+    write_pos: usize,
+    wrapped: bool,
+}
+
+impl RingBuf {
+    #[total]
+    fn new(cap: usize) -> RingBuf {
+        RingBuf {
+            cap,
+            entries: Vec::new(),
+            write_pos: 0,
+            wrapped: false,
+        }
+    }
+
+    #[partial]
+    fn push(&mut self, rec: BlackboxRecord) {
+        if self.cap == 0 {
+            return;
+        }
+        if self.entries.len() < self.cap {
+            self.entries.push(rec);
+            if self.entries.len() == self.cap {
+                self.write_pos = 0;
+            }
+        } else {
+            let pos = self.write_pos % self.entries.len();
+            self.entries[pos] = rec;
+            let next = pos.saturating_add(1);
+            self.write_pos = if next >= self.entries.len() { 0 } else { next };
+            self.wrapped = true;
+        }
+    }
+
+    #[partial]
+    fn snapshot(&self) -> Vec<BlackboxRecord> {
+        let n = self.entries.len();
+        let mut out = Vec::with_capacity(n);
+        if n == 0 {
+            return out;
+        }
+        if !self.wrapped {
+            let mut i: usize = 0;
+            while i < n {
+                out.push(self.entries[i].clone());
+                i += 1;
+            }
+            return out;
+        }
+        let start = self.write_pos % n;
+        let mut i: usize = start;
+        while i < n {
+            out.push(self.entries[i].clone());
+            i += 1;
+        }
+        let mut j: usize = 0;
+        while j < start {
+            out.push(self.entries[j].clone());
+            j += 1;
+        }
+        out
+    }
+}
+
+#[derive(Clone, Drop)]
+pub struct BlackboxServerSummary {
+    pub name: String,
+    pub players: usize,
+    pub ping: Option<(i32, i32)>,
+}
+
+#[derive(Clone, Drop)]
+pub struct BlackboxSummary {
+    pub version: &'static str,
+    pub bind: String,
+    pub online_mode: bool,
+    pub shards: usize,
+    pub online_players: usize,
+    pub pending_peers: usize,
+    pub subscribed_events: u64,
+    pub servers: Vec<BlackboxServerSummary>,
+    pub connected_backends: Vec<String>,
+    pub plugins: Vec<String>,
+    pub shard_inboxes: Vec<(usize, usize)>,
+    pub active_sessions: Vec<String>,
+}
+
+#[derive(Drop)]
+struct BlackboxCounters {
+    total_recorded: AtomicU64,
+    lifecycle_events: AtomicU64,
+    signaling_rejects: AtomicU64,
+    transport_errors: AtomicU64,
+    auth_errors: AtomicU64,
+    session_warnings: AtomicU64,
+    control_errors: AtomicU64,
+    hook_timeouts: AtomicU64,
+    handshake_timeouts: AtomicU64,
+    udp_backpressure: AtomicU64,
+    send_drops: AtomicU64,
+    rate_limit_kicks: AtomicU64,
+    io_queue_depth: AtomicUsize,
+    io_queue_peak: AtomicUsize,
+    io_dropped: AtomicU64,
+    auto_dumps: AtomicU64,
+    manual_dumps: AtomicU64,
+    suppressed_auto_dumps: AtomicU64,
+}
+
+impl BlackboxCounters {
+    #[total]
+    fn new() -> BlackboxCounters {
+        BlackboxCounters {
+            total_recorded: AtomicU64::new(0),
+            lifecycle_events: AtomicU64::new(0),
+            signaling_rejects: AtomicU64::new(0),
+            transport_errors: AtomicU64::new(0),
+            auth_errors: AtomicU64::new(0),
+            session_warnings: AtomicU64::new(0),
+            control_errors: AtomicU64::new(0),
+            hook_timeouts: AtomicU64::new(0),
+            handshake_timeouts: AtomicU64::new(0),
+            udp_backpressure: AtomicU64::new(0),
+            send_drops: AtomicU64::new(0),
+            rate_limit_kicks: AtomicU64::new(0),
+            io_queue_depth: AtomicUsize::new(0),
+            io_queue_peak: AtomicUsize::new(0),
+            io_dropped: AtomicU64::new(0),
+            auto_dumps: AtomicU64::new(0),
+            manual_dumps: AtomicU64::new(0),
+            suppressed_auto_dumps: AtomicU64::new(0),
+        }
+    }
+}
+
+pub struct Blackbox {
+    started_mono_ms: u64,
+    next_seq: AtomicU64,
+    last_auto_dump_ms: AtomicU64,
+    shard_rings: Vec<Mutex<RingBuf>>,
+    global_ring: Mutex<RingBuf>,
+    counters: BlackboxCounters,
+    tz: LocalTimezone,
+    dump_dir: String,
+    dump_lock: Mutex<u8>,
+}
+
+impl Drop for Blackbox {
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn drop(&mut self) {}
+}
+
+#[partial]
+fn sanitize_detail(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut lim = if bytes.len() <= MAX_EVENT_DETAIL {
+        bytes.len()
+    } else {
+        MAX_EVENT_DETAIL
+    };
+    while lim > 0 && !raw.is_char_boundary(lim) {
+        lim -= 1;
+    }
+    let slice = if raw.is_char_boundary(lim) {
+        raw.split_at(lim).0
+    } else {
+        ""
+    };
+    let sb = slice.as_bytes();
+    let mut clean: Vec<u8> = Vec::with_capacity(sb.len());
+    let mut i: usize = 0;
+    while i < sb.len() {
+        let ch = sb[i];
+        if ch == b'\n' || ch == b'\r' || ch == b'\t' {
+            clean.push(b' ');
+        } else {
+            clean.push(ch);
+        }
+        i += 1;
+    }
+    match String::from_utf8(clean) {
+        Ok(s) => s,
+        Err(_) => String::from(slice),
+    }
+}
+
+#[partial]
+fn sanitize_reason_filename(reason: &str) -> String {
+    let b = reason.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(b.len());
+    let mut i: usize = 0;
+    while i < b.len() && out.len() < 32 {
+        let ch = b[i];
+        let ok = (ch >= b'a' && ch <= b'z')
+            || (ch >= b'A' && ch <= b'Z')
+            || (ch >= b'0' && ch <= b'9')
+            || ch == b'-'
+            || ch == b'_';
+        if ok {
+            out.push(ch);
+        } else {
+            out.push(b'_');
+        }
+        i += 1;
+    }
+    if out.is_empty() {
+        return String::from("manual");
+    }
+    match String::from_utf8(out) {
+        Ok(s) => s,
+        Err(_) => String::from("manual"),
+    }
+}
+
+#[partial]
+fn push_2digit(out: &mut String, v: u64) {
+    if v < 10 {
+        out.push_str("0");
+    }
+    push_u64_dec(out, v);
+}
+
+#[partial]
+fn push_4digit(out: &mut String, v: u64) {
+    if v < 1000 {
+        out.push_str("0");
+    }
+    if v < 100 {
+        out.push_str("0");
+    }
+    if v < 10 {
+        out.push_str("0");
+    }
+    push_u64_dec(out, v);
+}
+
+#[partial]
+fn push_u64_hex(out: &mut String, v: u64) {
+    let hex: &[u8] = b"0123456789abcdef";
+    let mut started = false;
+    let mut step: usize = 0;
+    while step < 16 {
+        let shift = ((15 - step) * 4) as u32;
+        let nib = ((v >> shift) & 0x0f) as usize;
+        if nib != 0 || started || step == 15 {
+            started = true;
+            if let Some(ch) = hex.get(nib) {
+                let arr = [*ch];
+                if let Ok(s) = core::str::from_utf8(&arr) {
+                    out.push_str(s);
+                }
+            }
+        }
+        step += 1;
+    }
+}
+
+#[partial]
+fn push_i32_dec(out: &mut String, v: i32) {
+    if v < 0 {
+        out.push_str("-");
+        let mag = (0i64.saturating_sub(v as i64)) as u64;
+        push_u64_dec(out, mag);
+    } else {
+        push_u64_dec(out, v as u64);
+    }
+}
+
+#[partial]
+fn push_datetime(out: &mut String, dt: &UtcDateTime) {
+    let yr = if dt.year > 0 { dt.year as u64 } else { 0 };
+    push_4digit(out, yr);
+    out.push_str("-");
+    push_2digit(out, dt.month as u64);
+    out.push_str("-");
+    push_2digit(out, dt.day as u64);
+    out.push_str(" ");
+    push_2digit(out, dt.hour as u64);
+    out.push_str(":");
+    push_2digit(out, dt.minute as u64);
+    out.push_str(":");
+    push_2digit(out, dt.second as u64);
+}
+
+#[partial]
+fn push_tz_offset(out: &mut String, off_secs: i32) {
+    out.push_str("UTC");
+    let abs = if off_secs < 0 {
+        out.push_str("-");
+        (0i64.saturating_sub(off_secs as i64)) as u64
+    } else {
+        out.push_str("+");
+        off_secs as u64
+    };
+    let hours = abs / 3600;
+    let mins = (abs % 3600) / 60;
+    push_2digit(out, hours);
+    out.push_str(":");
+    push_2digit(out, mins);
+}
+
+#[partial]
+fn merge_sorted_rings(rings: Vec<Vec<BlackboxRecord>>) -> Vec<BlackboxRecord> {
+    let mut total: usize = 0;
+    let mut i: usize = 0;
+    while i < rings.len() {
+        total = total.saturating_add(rings[i].len());
+        i += 1;
+    }
+    let mut cursors: Vec<usize> = Vec::with_capacity(rings.len());
+    let mut ci: usize = 0;
+    while ci < rings.len() {
+        cursors.push(0);
+        ci += 1;
+    }
+    let mut out: Vec<BlackboxRecord> = Vec::with_capacity(total);
+    let mut taken: usize = 0;
+    while taken < total {
+        let mut best_ring: Option<usize> = None;
+        let mut best_seq: u64 = u64::MAX;
+        let mut r: usize = 0;
+        while r < rings.len() && r < cursors.len() {
+            let pos = cursors[r];
+            if pos < rings[r].len() {
+                let s = rings[r][pos].seq;
+                if best_ring.is_none() || s < best_seq {
+                    best_seq = s;
+                    best_ring = Some(r);
+                }
+            }
+            r += 1;
+        }
+        let Some(br) = best_ring else {
+            break;
+        };
+        if br < rings.len() && br < cursors.len() {
+            let pos = cursors[br];
+            if pos < rings[br].len() {
+                out.push(rings[br][pos].clone());
+                cursors[br] = pos.saturating_add(1);
+            }
+        }
+        taken = taken.saturating_add(1);
+    }
+    out
+}
+
+#[partial]
+fn is_blackbox_filename(name: &str) -> bool {
+    let b = name.as_bytes();
+    let pref = b"blackbox-";
+    let suff = b".log";
+    if b.len() <= pref.len().saturating_add(suff.len()) {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < pref.len() {
+        if b[i] != pref[i] {
+            return false;
+        }
+        i += 1;
+    }
+    let base = b.len() - suff.len();
+    let mut j: usize = 0;
+    while j < suff.len() {
+        if b[base + j] != suff[j] {
+            return false;
+        }
+        j += 1;
+    }
+    true
+}
+
+#[partial]
+fn sort_strings_asc(items: &mut Vec<String>) {
+    let mut i: usize = 1;
+    while i < items.len() {
+        let mut j = i;
+        while j > 0 && j < items.len() && str_lt(items[j].as_str(), items[j - 1].as_str()) {
+            items.swap(j, j - 1);
+            j -= 1;
+        }
+        i += 1;
+    }
+}
+
+#[partial]
+#[unconfined]
+fn prune_old_dumps(dir: &str, max_files: usize) {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut names: Vec<String> = Vec::new();
+    for entry_res in rd {
+        if let Ok(entry) = entry_res {
+            if let Ok(name) = entry.file_name().into_string() {
+                if is_blackbox_filename(name.as_str()) {
+                    names.push(name);
+                }
+            }
+        }
+    }
+    if names.len() <= max_files {
+        return;
+    }
+    sort_strings_asc(&mut names);
+    let to_remove = names.len().saturating_sub(max_files);
+    let mut i: usize = 0;
+    while i < to_remove && i < names.len() {
+        let mut path = String::from(dir);
+        path.push_str("/");
+        path.push_str(names[i].as_str());
+        let _ = fs::remove_file(path.as_str());
+        i += 1;
+    }
+}
+
+#[partial]
+fn parse_status_field_u64(text: &str, key: &[u8]) -> u64 {
+    let b = text.as_bytes();
+    let mut pos: usize = 0;
+    while pos < b.len() {
+        let line_start = pos;
+        while pos < b.len() && b[pos] != b'\n' {
+            pos += 1;
+        }
+        let line_end = pos;
+        if pos < b.len() {
+            pos += 1;
+        }
+        if line_end.saturating_sub(line_start) >= key.len() {
+            let mut matched = true;
+            let mut k: usize = 0;
+            while k < key.len() {
+                let idx = line_start.saturating_add(k);
+                if idx >= line_end || b.get(idx) != Some(&key[k]) {
+                    matched = false;
+                    break;
+                }
+                k += 1;
+            }
+            if matched {
+                let mut cur = line_start.saturating_add(key.len());
+                while cur < line_end && cur < b.len() && (b[cur] == b' ' || b[cur] == b'\t') {
+                    cur += 1;
+                }
+                let mut val: u64 = 0;
+                while cur < line_end && cur < b.len() && b[cur] >= b'0' && b[cur] <= b'9' {
+                    val = val.saturating_mul(10).saturating_add((b[cur] - b'0') as u64);
+                    cur += 1;
+                }
+                return val;
+            }
+        }
+    }
+    0
+}
+
+#[partial]
+#[unconfined]
+fn read_proc_metrics() -> (u64, u64, u64, u64) {
+    let (rss_kib, hwm_kib, threads) = match fs::read_to_string("/proc/self/status") {
+        Ok(text) => (
+            parse_status_field_u64(text.as_str(), b"VmRSS:"),
+            parse_status_field_u64(text.as_str(), b"VmHWM:"),
+            parse_status_field_u64(text.as_str(), b"Threads:"),
+        ),
+        Err(_) => (0, 0, 0),
+    };
+    let mut open_fds: u64 = 0;
+    if let Ok(rd) = fs::read_dir("/proc/self/fd") {
+        for entry_res in rd {
+            if entry_res.is_ok() {
+                open_fds = open_fds.saturating_add(1);
+            }
+        }
+    }
+    (rss_kib, hwm_kib, threads, open_fds)
+}
+
+#[partial]
+fn clock_unix_u64(clock: Clock) -> u64 {
+    if clock.unix_s > 0 {
+        clock.unix_s as u64
+    } else {
+        0
+    }
+}
+
+impl Blackbox {
+    #[partial]
+    #[unconfined]
+    pub fn new(shard_count: usize, clock: Clock) -> Blackbox {
+        let mut shard_rings: Vec<Mutex<RingBuf>> = Vec::with_capacity(shard_count);
+        let mut i: usize = 0;
+        while i < shard_count {
+            shard_rings.push(Mutex::new(RingBuf::new(SHARD_RING_CAP)));
+            i += 1;
+        }
+        Blackbox {
+            started_mono_ms: clock.mono_ms,
+            next_seq: AtomicU64::new(1),
+            last_auto_dump_ms: AtomicU64::new(u64::MAX),
+            shard_rings,
+            global_ring: Mutex::new(RingBuf::new(CONTROL_RING_CAP)),
+            counters: BlackboxCounters::new(),
+            tz: LocalTimezone::load(),
+            dump_dir: String::from("logs"),
+            dump_lock: Mutex::new(0),
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn record(
+        &self,
+        clock: Clock,
+        shard: i16,
+        kind: BlackboxKind,
+        code: &'static str,
+        detail: String,
+    ) {
+        self.counters.total_recorded.fetch_add(1, Ordering::Relaxed);
+        match kind {
+            BlackboxKind::System => {}
+            BlackboxKind::Lifecycle => {
+                self.counters.lifecycle_events.fetch_add(1, Ordering::Relaxed);
+            }
+            BlackboxKind::Signaling => {
+                self.counters.signaling_rejects.fetch_add(1, Ordering::Relaxed);
+            }
+            BlackboxKind::Transport => {
+                self.counters.transport_errors.fetch_add(1, Ordering::Relaxed);
+            }
+            BlackboxKind::Auth => {
+                self.counters.auth_errors.fetch_add(1, Ordering::Relaxed);
+            }
+            BlackboxKind::Session => {
+                self.counters.session_warnings.fetch_add(1, Ordering::Relaxed);
+            }
+            BlackboxKind::Control => {
+                self.counters.control_errors.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let clean_detail = sanitize_detail(detail.as_str());
+        let unix_secs = clock_unix_u64(clock);
+        let mono_ms = clock.mono_ms;
+        if shard >= 0 {
+            let idx = shard as usize;
+            if idx < self.shard_rings.len() {
+                let mut ring = self.shard_rings[idx].lock();
+                let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+                ring.push(BlackboxRecord {
+                    seq,
+                    unix_secs,
+                    mono_ms,
+                    shard,
+                    kind,
+                    code,
+                    detail: clean_detail,
+                });
+                return;
+            }
+        }
+        let mut ring = self.global_ring.lock();
+        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+        ring.push(BlackboxRecord {
+            seq,
+            unix_secs,
+            mono_ms,
+            shard: -1,
+            kind,
+            code,
+            detail: clean_detail,
+        });
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn record_hook_timeout(&self, clock: Clock, detail: String) {
+        self.counters.hook_timeouts.fetch_add(1, Ordering::Relaxed);
+        self.record(clock, -1, BlackboxKind::Control, "hook_timeout", detail);
+    }
+
+    #[total]
+    pub fn note_udp_backpressure(&self) {
+        self.counters.udp_backpressure.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[total]
+    pub fn note_send_drop(&self) {
+        self.counters.send_drops.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[total]
+    pub fn note_rate_limit_kick(&self) {
+        self.counters.rate_limit_kicks.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[total]
+    pub fn note_handshake_timeout(&self) {
+        self.counters.handshake_timeouts.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[partial]
+    pub fn update_io_queue(&self, depth: usize) {
+        self.counters.io_queue_depth.store(depth, Ordering::Relaxed);
+        let mut cur = self.counters.io_queue_peak.load(Ordering::Relaxed);
+        let mut guard: usize = 0;
+        while depth > cur && guard < 8 {
+            guard += 1;
+            match self.counters.io_queue_peak.compare_exchange(
+                cur,
+                depth,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(obs) => cur = obs,
+            }
+        }
+    }
+
+    #[total]
+    pub fn note_io_drop(&self) {
+        self.counters.io_dropped.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[partial]
+    pub fn try_claim_auto_dump(&self, now_ms: u64) -> bool {
+        let mut cur = self.last_auto_dump_ms.load(Ordering::Acquire);
+        let mut guard: usize = 0;
+        while guard < 16 {
+            guard += 1;
+            if cur != u64::MAX && now_ms < cur.saturating_add(AUTO_DUMP_COOLDOWN_MS) {
+                self.counters
+                    .suppressed_auto_dumps
+                    .fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+            match self.last_auto_dump_ms.compare_exchange(
+                cur,
+                now_ms,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    self.counters.auto_dumps.fetch_add(1, Ordering::Relaxed);
+                    return true;
+                }
+                Err(observed) => cur = observed,
+            }
+        }
+        false
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn dump_to_file(
+        &self,
+        reason: &str,
+        manual: bool,
+        clock: Clock,
+        summary: &BlackboxSummary,
+    ) -> Result<String, String> {
+        let _dump_guard = self.dump_lock.lock();
+        if manual {
+            self.counters.manual_dumps.fetch_add(1, Ordering::Relaxed);
+        }
+        if fs::create_dir_all(self.dump_dir.as_str()).is_err() {
+            return Err(String::from("unable to create logs directory"));
+        }
+
+        let mut rings: Vec<Vec<BlackboxRecord>> =
+            Vec::with_capacity(self.shard_rings.len().saturating_add(1));
+        rings.push(self.global_ring.lock().snapshot());
+        let mut si: usize = 0;
+        while si < self.shard_rings.len() {
+            rings.push(self.shard_rings[si].lock().snapshot());
+            si += 1;
+        }
+        let timeline = merge_sorted_rings(rings);
+
+        let now_unix = clock_unix_u64(clock);
+        let dt = self.tz.datetime_from_unix(now_unix);
+        let tz_off = self.tz.offset_at(now_unix);
+        let uptime_ms = clock.mono_ms.saturating_sub(self.started_mono_ms);
+        let (rss_kib, hwm_kib, threads, open_fds) = read_proc_metrics();
+
+        let mut out = String::with_capacity(4096);
+        out.push_str("=== ENDGATE BLACKBOX DUMP ===\n");
+        out.push_str("reason: ");
+        out.push_str(reason);
+        out.push_str(if manual { " (manual)\n" } else { " (auto)\n" });
+        out.push_str("timestamp: ");
+        push_datetime(&mut out, &dt);
+        out.push_str(" ");
+        push_tz_offset(&mut out, tz_off);
+        out.push_str("\n");
+        out.push_str("uptime_ms: ");
+        push_u64_dec(&mut out, uptime_ms);
+        out.push_str("\n");
+        out.push_str("version: Endgate ");
+        out.push_str(summary.version);
+        out.push_str("\n");
+        out.push_str("process: rss=");
+        push_u64_dec(&mut out, rss_kib);
+        out.push_str("KiB hwm=");
+        push_u64_dec(&mut out, hwm_kib);
+        out.push_str("KiB threads=");
+        push_u64_dec(&mut out, threads);
+        out.push_str(" open_fds=");
+        push_u64_dec(&mut out, open_fds);
+        out.push_str("\n");
+        out.push_str("bind: ");
+        out.push_str(summary.bind.as_str());
+        out.push_str(" (online_mode=");
+        out.push_str(if summary.online_mode { "true" } else { "false" });
+        out.push_str(", shards=");
+        push_u64_dec(&mut out, summary.shards as u64);
+        out.push_str(")\n");
+        out.push_str("players: ");
+        push_u64_dec(&mut out, summary.online_players as u64);
+        out.push_str(" online, ");
+        push_u64_dec(&mut out, summary.pending_peers as u64);
+        out.push_str(" pending_peers\n");
+        out.push_str("queues: io=");
+        push_u64_dec(&mut out, self.counters.io_queue_depth.load(Ordering::Relaxed) as u64);
+        out.push_str("/");
+        push_u64_dec(&mut out, self.counters.io_queue_peak.load(Ordering::Relaxed) as u64);
+        out.push_str(" io_dropped=");
+        push_u64_dec(&mut out, self.counters.io_dropped.load(Ordering::Relaxed));
+        out.push_str(" shard_inbox=[");
+        let mut sbi: usize = 0;
+        while sbi < summary.shard_inboxes.len() {
+            if sbi > 0 {
+                out.push_str(", ");
+            }
+            out.push_str("S");
+            push_u64_dec(&mut out, sbi as u64);
+            out.push_str(":");
+            push_u64_dec(&mut out, summary.shard_inboxes[sbi].0 as u64);
+            out.push_str("/");
+            push_u64_dec(&mut out, summary.shard_inboxes[sbi].1 as u64);
+            sbi += 1;
+        }
+        out.push_str("]\n");
+        out.push_str("congestion: udp_backpressure=");
+        push_u64_dec(&mut out, self.counters.udp_backpressure.load(Ordering::Relaxed));
+        out.push_str(" send_drops=");
+        push_u64_dec(&mut out, self.counters.send_drops.load(Ordering::Relaxed));
+        out.push_str(" rate_limit_kicks=");
+        push_u64_dec(&mut out, self.counters.rate_limit_kicks.load(Ordering::Relaxed));
+        out.push_str(" handshake_timeouts=");
+        push_u64_dec(&mut out, self.counters.handshake_timeouts.load(Ordering::Relaxed));
+        out.push_str("\n");
+
+        out.push_str("control: subscribed_events=0x");
+        push_u64_hex(&mut out, summary.subscribed_events);
+        out.push_str(", connected_backends=[");
+        let mut bi: usize = 0;
+        while bi < summary.connected_backends.len() {
+            if bi > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(summary.connected_backends[bi].as_str());
+            bi += 1;
+        }
+        out.push_str("]\n");
+
+        out.push_str("plugins (");
+        push_u64_dec(&mut out, summary.plugins.len() as u64);
+        out.push_str("): ");
+        if summary.plugins.is_empty() {
+            out.push_str("none");
+        } else {
+            let mut pi: usize = 0;
+            while pi < summary.plugins.len() {
+                if pi > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(summary.plugins[pi].as_str());
+                pi += 1;
+            }
+        }
+        out.push_str("\n");
+
+        out.push_str("servers (");
+        push_u64_dec(&mut out, summary.servers.len() as u64);
+        out.push_str("): ");
+        if summary.servers.is_empty() {
+            out.push_str("none");
+        } else {
+            let mut svi: usize = 0;
+            while svi < summary.servers.len() {
+                if svi > 0 {
+                    out.push_str(", ");
+                }
+                let sv = &summary.servers[svi];
+                out.push_str(sv.name.as_str());
+                out.push_str("(players=");
+                push_u64_dec(&mut out, sv.players as u64);
+                if let Some((po, pm)) = sv.ping {
+                    out.push_str(", ping=");
+                    push_i32_dec(&mut out, po);
+                    out.push_str("/");
+                    push_i32_dec(&mut out, pm);
+                }
+                out.push_str(")");
+                svi += 1;
+            }
+        }
+        out.push_str("\n");
+
+        out.push_str("counters: recorded=");
+        push_u64_dec(&mut out, self.counters.total_recorded.load(Ordering::Relaxed));
+        out.push_str(" lifecycle=");
+        push_u64_dec(&mut out, self.counters.lifecycle_events.load(Ordering::Relaxed));
+        out.push_str(" signaling_rejects=");
+        push_u64_dec(&mut out, self.counters.signaling_rejects.load(Ordering::Relaxed));
+        out.push_str(" transport_errors=");
+        push_u64_dec(&mut out, self.counters.transport_errors.load(Ordering::Relaxed));
+        out.push_str(" auth_errors=");
+        push_u64_dec(&mut out, self.counters.auth_errors.load(Ordering::Relaxed));
+        out.push_str(" session_warnings=");
+        push_u64_dec(&mut out, self.counters.session_warnings.load(Ordering::Relaxed));
+        out.push_str(" control_errors=");
+        push_u64_dec(&mut out, self.counters.control_errors.load(Ordering::Relaxed));
+        out.push_str(" hook_timeouts=");
+        push_u64_dec(&mut out, self.counters.hook_timeouts.load(Ordering::Relaxed));
+        out.push_str(" auto_dumps=");
+        push_u64_dec(&mut out, self.counters.auto_dumps.load(Ordering::Relaxed));
+        out.push_str(" manual_dumps=");
+        push_u64_dec(&mut out, self.counters.manual_dumps.load(Ordering::Relaxed));
+        out.push_str(" suppressed=");
+        push_u64_dec(
+            &mut out,
+            self.counters.suppressed_auto_dumps.load(Ordering::Relaxed),
+        );
+        if !summary.active_sessions.is_empty() {
+            out.push_str("\n\n=== ACTIVE SESSIONS (");
+            push_u64_dec(&mut out, summary.active_sessions.len() as u64);
+            out.push_str("/");
+            push_u64_dec(&mut out, summary.online_players as u64);
+            out.push_str(") ===\n");
+            let mut asi: usize = 0;
+            while asi < summary.active_sessions.len() {
+                out.push_str("  ");
+                out.push_str(summary.active_sessions[asi].as_str());
+                out.push_str("\n");
+                asi += 1;
+            }
+        }
+        out.push_str("\n=== TIMELINE (");
+        push_u64_dec(&mut out, timeline.len() as u64);
+        out.push_str(" events) ===\n");
+
+        let mut ei: usize = 0;
+        while ei < timeline.len() {
+            let rec = &timeline[ei];
+            let rdt = self.tz.datetime_from_unix(rec.unix_secs);
+            push_datetime(&mut out, &rdt);
+            out.push_str(" [+");
+            push_u64_dec(&mut out, rec.mono_ms.saturating_sub(self.started_mono_ms));
+            out.push_str("ms] [");
+            if rec.shard >= 0 {
+                out.push_str("S");
+                push_u64_dec(&mut out, rec.shard as u64);
+            } else {
+                out.push_str("G");
+            }
+            out.push_str("] [");
+            out.push_str(rec.kind.tag());
+            out.push_str("] ");
+            out.push_str(rec.code);
+            if !rec.detail.is_empty() {
+                out.push_str(" | ");
+                out.push_str(rec.detail.as_str());
+            }
+            out.push_str("\n");
+            ei += 1;
+        }
+
+        let safe_reason = sanitize_reason_filename(reason);
+        let mut base = String::from(self.dump_dir.as_str());
+        base.push_str("/blackbox-");
+        let yr = if dt.year > 0 { dt.year as u64 } else { 0 };
+        push_4digit(&mut base, yr);
+        base.push_str("-");
+        push_2digit(&mut base, dt.month as u64);
+        base.push_str("-");
+        push_2digit(&mut base, dt.day as u64);
+        base.push_str("-");
+        push_2digit(&mut base, dt.hour as u64);
+        push_2digit(&mut base, dt.minute as u64);
+        push_2digit(&mut base, dt.second as u64);
+        base.push_str("-");
+        base.push_str(safe_reason.as_str());
+
+        let mut path = base.clone();
+        path.push_str(".log");
+        let mut suffix: u64 = 2;
+        while suffix <= 100 {
+            let exists = match fs::exists(path.as_str()) {
+                Ok(b) => b,
+                Err(_) => false,
+            };
+            if !exists {
+                break;
+            }
+            path = base.clone();
+            path.push_str("-");
+            push_u64_dec(&mut path, suffix);
+            path.push_str(".log");
+            suffix += 1;
+        }
+
+        let Ok(mut file) = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(path.as_str())
+        else {
+            return Err(String::from("unable to create blackbox dump file"));
+        };
+        if file.write_all(out.as_bytes()).is_err() || file.flush().is_err() {
+            return Err(String::from("unable to write blackbox dump file"));
+        }
+
+        prune_old_dumps(self.dump_dir.as_str(), MAX_BLACKBOX_FILES);
+        Ok(path)
+    }
+}

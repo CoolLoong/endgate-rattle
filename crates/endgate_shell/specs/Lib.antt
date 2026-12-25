@@ -1,0 +1,183 @@
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Numbers.Bits use big_endian, little_endian, of_big_endian, of_little_endian
+from native.Bool use eqb, leb, ltb
+from native.List use drop, replicate, take
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+
+pub record EpollEventModel : Type 0 where
+  pub events : ℕ
+  pub token : ℕ
+
+abbrev pub encode_epoll_event : EpollEventModel → List ℕ
+encode_epoll_event ev =
+  little_endian 4 ev.events ++ little_endian 8 ev.token
+
+abbrev pub decode_epoll_event : List ℕ → EpollEventModel
+decode_epoll_event raw =
+  record {
+    events = of_little_endian (take 4 raw);
+    token = of_little_endian (drop 4 (take 12 raw));
+  }
+
+abbrev pub NANOS_PER_SEC_NAT : ℕ
+NANOS_PER_SEC_NAT = 1000000000
+
+abbrev pub U64_MAX_NAT : ℕ
+U64_MAX_NAT = 18446744073709551615
+
+abbrev pub MAX_SECS_U64_NAT : ℕ
+MAX_SECS_U64_NAT = 18446744073
+
+abbrev pub arm_delay_ns : ℕ → ℕ
+arm_delay_ns delay_ns = cond (eqb delay_ns 0) 1 delay_ns
+
+abbrev pub zero8 : List ℕ
+zero8 = replicate 8 0
+
+abbrev pub zero16 : List ℕ
+zero16 = replicate 16 0
+
+abbrev pub itimerspec_disarm : List ℕ
+itimerspec_disarm = replicate 32 0
+
+abbrev pub itimerspec_one_shot : ℕ → List ℕ
+itimerspec_one_shot delay_ns =
+  let armed = arm_delay_ns delay_ns in
+  let sec = armed / NANOS_PER_SEC_NAT in
+  let nsec = armed % NANOS_PER_SEC_NAT in
+  zero16 ++ little_endian 8 sec ++ little_endian 8 nsec
+
+abbrev pub itimerspec_decode_value_ns : List ℕ → Option ℕ
+itimerspec_decode_value_ns raw =
+  let sec = of_little_endian (drop 16 (take 24 raw)) in
+  let nsec = of_little_endian (drop 24 (take 32 raw)) in
+  cond
+    (ltb nsec NANOS_PER_SEC_NAT
+     && leb sec MAX_SECS_U64_NAT
+     && leb nsec (U64_MAX_NAT - sec * NANOS_PER_SEC_NAT))
+    (some (sec * NANOS_PER_SEC_NAT + nsec))
+    none
+
+pub data SockAddrModel : Type 0 where
+  SockV4 : List ℕ → ℕ → SockAddrModel
+  SockV6 : List ℕ → ℕ → ℕ → ℕ → SockAddrModel
+
+abbrev pub os-abi-SockAddr-fields :
+    SockAddrModel
+    → (List ℕ × (ℕ × Unit {0}))
+      ⊎ ((List ℕ × (ℕ × (ℕ × (ℕ × Unit {0})))) ⊎ ⊥)
+os-abi-SockAddr-fields (SockV4 ip port) = inl (ip, (port, tt))
+os-abi-SockAddr-fields (SockV6 ip port flowinfo scope_id) =
+    inr (inl (ip, (port, (flowinfo, (scope_id, tt)))))
+
+abbrev pub sockaddr_port : SockAddrModel → ℕ
+sockaddr_port (SockV4 _ port) = port
+sockaddr_port (SockV6 _ port _ _) = port
+
+abbrev pub encode_sockaddr_v4 : List ℕ → ℕ → List ℕ
+encode_sockaddr_v4 ip port =
+  [ 2, 0 ] ++ big_endian 2 port ++ ip ++ zero8
+
+abbrev pub encode_sockaddr_v6 : List ℕ → ℕ → ℕ → ℕ → List ℕ
+encode_sockaddr_v6 ip port flowinfo scope_id =
+  [ 10, 0 ]
+  ++ big_endian 2 port
+  ++ little_endian 4 flowinfo
+  ++ ip
+  ++ little_endian 4 scope_id
+
+abbrev pub zero100 : List ℕ
+zero100 = replicate 100 0
+
+abbrev pub zero112 : List ℕ
+zero112 = replicate 112 0
+
+abbrev pub sockaddr_to_raw_128 : SockAddrModel → (List ℕ × List ℕ)
+sockaddr_to_raw_128 (SockV4 ip port) =
+  (encode_sockaddr_v4 ip port ++ zero112, [ 16, 0, 0, 0 ])
+sockaddr_to_raw_128 (SockV6 ip port flowinfo scope_id) =
+  (encode_sockaddr_v6 ip port flowinfo scope_id ++ zero100, [ 28, 0, 0, 0 ])
+
+abbrev pub decode_sockaddr : List ℕ → List ℕ → Option SockAddrModel
+decode_sockaddr buf len_bytes =
+  let addr_len = of_little_endian (take 4 len_bytes) in
+  let family = of_little_endian (take 2 buf) in
+  let port = of_big_endian (drop 2 (take 4 buf)) in
+  cond (eqb family 2 && leb 16 addr_len)
+    (some (SockV4 (drop 4 (take 8 buf)) port))
+    (cond (eqb family 10 && leb 28 addr_len)
+      (some (SockV6
+        (drop 8 (take 24 buf))
+        port
+        (of_little_endian (drop 4 (take 8 buf)))
+        (of_little_endian (drop 24 (take 28 buf)))))
+      none)
+
+pub data TokenModel : Type 0 where
+  TokWake : TokenModel
+  TokTimer : TokenModel
+  TokListen : TokenModel
+  TokClientUdp : TokenModel
+  TokSignalFd : TokenModel
+  TokSignalConn : ℕ → TokenModel
+  TokLegUdp : ℕ → TokenModel
+  TokLegTcp : ℕ → TokenModel
+  TokPingTcp : ℕ → TokenModel
+  TokQueryUdp : TokenModel
+
+abbrev pub tokens-Token-fields :
+    TokenModel
+    → Unit {0}
+      ⊎ (Unit {0}
+      ⊎ (Unit {0}
+      ⊎ (Unit {0}
+      ⊎ (Unit {0}
+      ⊎ ((ℕ × Unit {0})
+      ⊎ ((ℕ × Unit {0})
+      ⊎ ((ℕ × Unit {0})
+      ⊎ ((ℕ × Unit {0})
+      ⊎ (Unit {0} ⊎ ⊥)))))))))
+tokens-Token-fields TokWake = inl tt
+tokens-Token-fields TokTimer = inr (inl tt)
+tokens-Token-fields TokListen = inr (inr (inl tt))
+tokens-Token-fields TokClientUdp = inr (inr (inr (inl tt)))
+tokens-Token-fields TokSignalFd = inr (inr (inr (inr (inl tt))))
+tokens-Token-fields (TokSignalConn s) = inr (inr (inr (inr (inr (inl (s, tt))))))
+tokens-Token-fields (TokLegUdp s) = inr (inr (inr (inr (inr (inr (inl (s, tt)))))))
+tokens-Token-fields (TokLegTcp s) = inr (inr (inr (inr (inr (inr (inr (inl (s, tt))))))))
+tokens-Token-fields (TokPingTcp s) = inr (inr (inr (inr (inr (inr (inr (inr (inl (s, tt)))))))))
+tokens-Token-fields TokQueryUdp = inr (inr (inr (inr (inr (inr (inr (inr (inr (inl tt)))))))))
+
+abbrev pub TWO32 : ℕ
+TWO32 = 4294967296
+
+abbrev pub encode_token : TokenModel → ℕ
+encode_token TokWake = 1 * TWO32
+encode_token TokTimer = 2 * TWO32
+encode_token TokListen = 3 * TWO32
+encode_token TokClientUdp = 4 * TWO32
+encode_token TokSignalFd = 5 * TWO32
+encode_token (TokSignalConn s) = 6 * TWO32 + s
+encode_token (TokLegUdp s) = 7 * TWO32 + s
+encode_token (TokLegTcp s) = 8 * TWO32 + s
+encode_token (TokPingTcp s) = 9 * TWO32 + s
+encode_token TokQueryUdp = 10 * TWO32
+
+abbrev pub decode_token : ℕ → Option TokenModel
+decode_token raw =
+  let tag = raw / TWO32 in
+  let slot = raw % TWO32 in
+  cond (eqb tag 1 && eqb slot 0) (some TokWake)
+  (cond (eqb tag 2 && eqb slot 0) (some TokTimer)
+  (cond (eqb tag 3 && eqb slot 0) (some TokListen)
+  (cond (eqb tag 4 && eqb slot 0) (some TokClientUdp)
+  (cond (eqb tag 5 && eqb slot 0) (some TokSignalFd)
+  (cond (eqb tag 6) (some (TokSignalConn slot))
+  (cond (eqb tag 7) (some (TokLegUdp slot))
+  (cond (eqb tag 8) (some (TokLegTcp slot))
+  (cond (eqb tag 9) (some (TokPingTcp slot))
+  (cond (eqb tag 10 && eqb slot 0) (some TokQueryUdp)
+    none)))))))))

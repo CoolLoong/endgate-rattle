@@ -1,0 +1,707 @@
+#![targets("x86_64-linux")]
+#![never_panics]
+
+use endgate_wire::{
+    ActorRuntimeID, ActorUniqueID, BStr, Bitset, Bytes, Edit, EntityMap, Error, ErrorKind, Patch,
+    RawDynamicValue, RawNbt, Reader, ScRuntimeUvar64, ScUniqueI64Le, Scan, Uuid, Wire, Writer,
+    lit_u8, scan_n, splice,
+};
+use std::os::linux;
+
+#[total]
+fn test_count_bounds() -> bool {
+    let raw: [u8; 3] = [0, 0, 0];
+    let bytes = Bytes::copy_from_slice(&raw);
+    let r = Reader::new(&bytes);
+    let ok3 = match r.count(3, 1) {
+        Ok(3) => true,
+        _ => false,
+    };
+    let err4 = match r.count(4, 1) {
+        Err(e) => e.kind() == ErrorKind::TooMany && e.position() == 0,
+        _ => false,
+    };
+    let err22 = match r.count(2, 2) {
+        Err(e) => e.kind() == ErrorKind::TooMany && e.position() == 0,
+        _ => false,
+    };
+    let errmax = match r.count(u64::MAX, 0) {
+        Err(e) => e.kind() == ErrorKind::TooMany && e.position() == 0,
+        _ => false,
+    };
+    let ok1024 = match r.count(1024, 0) {
+        Ok(1024) => true,
+        _ => false,
+    };
+    let err1025 = match r.count(1025, 0) {
+        Err(e) => e.kind() == ErrorKind::TooMany,
+        _ => false,
+    };
+    ok3 && err4 && err22 && errmax && ok1024 && err1025
+}
+
+#[total]
+fn test_varint_too_big() -> bool {
+    let raw32: [u8; 6] = [0x80, 0x80, 0x80, 0x80, 0x80, 0x01];
+    let bytes32 = Bytes::copy_from_slice(&raw32);
+    let mut r32 = Reader::new(&bytes32);
+    let bad32 = match r32.uvarint32() {
+        Err(e) => e.kind() == ErrorKind::VarIntTooBig && e.position() == 5,
+        _ => false,
+    };
+
+    let raw64: [u8; 11] = [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01];
+    let bytes64 = Bytes::copy_from_slice(&raw64);
+    let mut r64 = Reader::new(&bytes64);
+    let bad64 = match r64.uvarint64() {
+        Err(e) => e.kind() == ErrorKind::VarIntTooBig && e.position() == 10,
+        _ => false,
+    };
+
+    let raw_trunc: [u8; 2] = [0x80, 0x80];
+    let trunc = Bytes::copy_from_slice(&raw_trunc);
+    let mut r_trunc = Reader::new(&trunc);
+    let bad_trunc = match r_trunc.uvarint32() {
+        Err(e) => e.kind() == ErrorKind::UnexpectedEnd && e.position() == 2,
+        _ => false,
+    };
+
+    bad32 && bad64 && bad_trunc
+}
+
+#[total]
+fn check_varint32(value: i32) -> bool {
+    let mut w = Writer::new();
+    w.varint32(value);
+    let bytes = w.into_bytes();
+    let mut r = Reader::new(&bytes);
+    match r.varint32() {
+        Ok(got) => got == value && r.remaining() == 0,
+        Err(_) => false,
+    }
+}
+
+#[total]
+fn check_varint64(value: i64) -> bool {
+    let mut w = Writer::new();
+    w.varint64(value);
+    let bytes = w.into_bytes();
+    let mut r = Reader::new(&bytes);
+    match r.varint64() {
+        Ok(got) => got == value && r.remaining() == 0,
+        Err(_) => false,
+    }
+}
+
+#[total]
+fn check_uvarint32(value: u32) -> bool {
+    let mut w = Writer::new();
+    w.uvarint32(value);
+    let bytes = w.into_bytes();
+    let mut r = Reader::new(&bytes);
+    match r.uvarint32() {
+        Ok(got) => got == value && r.remaining() == 0,
+        Err(_) => false,
+    }
+}
+
+#[total]
+fn check_uvarint64(value: u64) -> bool {
+    let mut w = Writer::new();
+    w.uvarint64(value);
+    let bytes = w.into_bytes();
+    let mut r = Reader::new(&bytes);
+    match r.uvarint64() {
+        Ok(got) => got == value && r.remaining() == 0,
+        Err(_) => false,
+    }
+}
+
+#[total]
+fn test_varint_zigzag_roundtrip() -> bool {
+    check_varint32(0)
+        && check_varint32(1)
+        && check_varint32(-1)
+        && check_varint32(300)
+        && check_varint32(-300)
+        && check_varint32(i32::MAX)
+        && check_varint32(i32::MIN)
+        && check_varint64(0)
+        && check_varint64(1)
+        && check_varint64(-1)
+        && check_varint64(300)
+        && check_varint64(-300)
+        && check_varint64(i64::MAX)
+        && check_varint64(i64::MIN)
+        && check_uvarint32(0)
+        && check_uvarint32(0x7f)
+        && check_uvarint32(0x80)
+        && check_uvarint32(0x3fff)
+        && check_uvarint32(0x4000)
+        && check_uvarint32(u32::MAX)
+        && check_uvarint64(0)
+        && check_uvarint64(0x7f)
+        && check_uvarint64(0x80)
+        && check_uvarint64(0x1_0000_0000)
+        && check_uvarint64(u64::MAX)
+}
+
+#[total]
+fn test_truncated_string_position() -> bool {
+    let raw: [u8; 3] = [0x05, b'a', b'b'];
+    let bytes = Bytes::copy_from_slice(&raw);
+    let mut r = Reader::new(&bytes);
+    match r.str() {
+        Err(e) => e.kind() == ErrorKind::UnexpectedEnd && e.position() == 1,
+        Ok(_) => false,
+    }
+}
+
+#[total]
+fn test_narrow_out_of_range() -> bool {
+    let raw: [u8; 2] = [0xAC, 0x02];
+    let bytes = Bytes::copy_from_slice(&raw);
+    let mut r = Reader::new(&bytes);
+    let bad = match r.narrow_uvarint32_to_u8() {
+        Err(e) => e.kind() == ErrorKind::OutOfRange && e.position() == 0,
+        Ok(_) => false,
+    };
+
+    let raw_ok: [u8; 2] = [0xFF, 0x01];
+    let ok_bytes = Bytes::copy_from_slice(&raw_ok);
+    let mut r2 = Reader::new(&ok_bytes);
+    let good = match r2.narrow_uvarint32_to_u8() {
+        Ok(255) => r2.remaining() == 0,
+        _ => false,
+    };
+
+    bad && good
+}
+
+#[total]
+fn test_bitset_roundtrip_and_overflow() -> bool {
+    let mut bits = Bitset::<10>::empty();
+    bits.set(0);
+    bits.set(9);
+    let mut w = Writer::new();
+    bits.write(&mut w);
+    let bytes = w.into_bytes();
+    let expected: [u8; 2] = [0x81, 0x04];
+    let wire_ok = bytes.as_slice() == &expected;
+    let rt_ok = match Bitset::<10>::read(&mut Reader::new(&bytes)) {
+        Ok(got) => got == bits && got.test(0) && !got.test(1) && got.test(9) && !got.test(10),
+        Err(_) => false,
+    };
+
+    let wide_raw: [u8; 2] = [0x80, 0x10];
+    let wide = Bytes::copy_from_slice(&wide_raw);
+    let ovf_ok = match Bitset::<10>::read(&mut Reader::new(&wide)) {
+        Err(e) => e.kind() == ErrorKind::BitsetOverflow,
+        Ok(_) => false,
+    };
+
+    let empty_bs = Bitset::<10>::empty();
+    let mut w_empty = Writer::new();
+    empty_bs.write(&mut w_empty);
+    let empty_bytes = w_empty.into_bytes();
+    let zero_byte: [u8; 1] = [0x00];
+    let empty_ok = empty_bytes.as_slice() == &zero_byte
+        && match Bitset::<10>::read(&mut Reader::new(&empty_bytes)) {
+            Ok(got) => got == empty_bs,
+            Err(_) => false,
+        };
+
+    let mut big = Bitset::<256>::empty();
+    big.set(0);
+    big.set(63);
+    big.set(64);
+    big.set(255);
+    let mut w_big = Writer::new();
+    big.write(&mut w_big);
+    let big_bytes = w_big.into_bytes();
+    let big_ok = match Bitset::<256>::read(&mut Reader::new(&big_bytes)) {
+        Ok(got) => got == big && got.test(255) && !got.test(254),
+        Err(_) => false,
+    };
+
+    let mut zero_chain = Vec::new();
+    let mut i: usize = 0;
+    while i < 40 {
+        zero_chain.push(0x80);
+        i += 1;
+    }
+    zero_chain.push(0x00);
+    let zero_chain_bytes = Bytes::from_vec(zero_chain);
+    let chain_ok = match Bitset::<10>::read(&mut Reader::new(&zero_chain_bytes)) {
+        Ok(got) => got == empty_bs,
+        Err(_) => false,
+    };
+
+    let mut bad_chain = Vec::new();
+    let mut j: usize = 0;
+    while j < 40 {
+        bad_chain.push(0x80);
+        j += 1;
+    }
+    bad_chain.push(0x01);
+    let bad_chain_bytes = Bytes::from_vec(bad_chain);
+    let bad_chain_ok = match Bitset::<10>::read(&mut Reader::new(&bad_chain_bytes)) {
+        Err(e) => e.kind() == ErrorKind::BitsetOverflow,
+        Ok(_) => false,
+    };
+
+    let unterminated_raw: [u8; 2] = [0x80, 0x80];
+    let unterminated = Bytes::copy_from_slice(&unterminated_raw);
+    let unterm_ok = match Bitset::<10>::read(&mut Reader::new(&unterminated)) {
+        Err(e) => e.kind() == ErrorKind::UnexpectedEnd,
+        Ok(_) => false,
+    };
+
+    wire_ok && rt_ok && ovf_ok && empty_ok && big_ok && chain_ok && bad_chain_ok && unterm_ok
+}
+
+#[total]
+fn test_raw_nbt_roundtrip_and_depth() -> bool {
+    let raw: [u8; 8] = [0x0A, 0x00, 0x08, 0x01, b'a', 0x01, b'x', 0x00];
+    let bytes = Bytes::copy_from_slice(&raw);
+    let mut r = Reader::new(&bytes);
+    let kept_ok = match RawNbt::read(&mut r) {
+        Ok(nbt) => {
+            let mut w = Writer::new();
+            nbt.write(&mut w);
+            r.remaining() == 0
+                && nbt.as_bytes() == bytes.as_slice()
+                && w.as_slice() == bytes.as_slice()
+        }
+        Err(_) => false,
+    };
+
+    let mut nested = Vec::new();
+    nested.push(0x0A);
+    nested.push(0x00);
+    let mut i: usize = 0;
+    while i < 600 {
+        nested.push(0x0A);
+        nested.push(0x00);
+        i += 1;
+    }
+    let nested_bytes = Bytes::from_vec(nested);
+    let depth_ok = match RawNbt::read(&mut Reader::new(&nested_bytes)) {
+        Err(e) => e.kind() == ErrorKind::BadNbt,
+        Ok(_) => false,
+    };
+
+    let mut rich = Writer::new();
+    rich.u8(10);
+    rich.u8(0);
+    rich.u8(1);
+    rich.str_raw(b"b");
+    rich.u8(7);
+    rich.u8(2);
+    rich.str_raw(b"s");
+    rich.i16(-123);
+    rich.u8(3);
+    rich.str_raw(b"i");
+    rich.varint32(-4567);
+    rich.u8(4);
+    rich.str_raw(b"l");
+    rich.varint64(987654321);
+    rich.u8(5);
+    rich.str_raw(b"f");
+    rich.f32(1.5);
+    rich.u8(6);
+    rich.str_raw(b"d");
+    rich.f64(-2.25);
+    rich.u8(7);
+    rich.str_raw(b"ba");
+    rich.varint32(2);
+    rich.u8(0xAA);
+    rich.u8(0xBB);
+    rich.u8(9);
+    rich.str_raw(b"ls");
+    rich.u8(1);
+    rich.varint32(2);
+    rich.u8(10);
+    rich.u8(20);
+    rich.u8(11);
+    rich.str_raw(b"ia");
+    rich.varint32(2);
+    rich.varint32(-1);
+    rich.varint32(42);
+    rich.u8(0);
+    let rich_bytes = rich.into_bytes();
+    let mut r_rich = Reader::new(&rich_bytes);
+    let rich_ok = match RawNbt::read(&mut r_rich) {
+        Ok(nbt) => r_rich.remaining() == 0 && nbt.as_bytes() == rich_bytes.as_slice(),
+        Err(_) => false,
+    };
+
+    kept_ok && depth_ok && rich_ok
+}
+
+#[total]
+fn test_raw_dynamic_value() -> bool {
+    let mut w = Writer::new();
+    w.u32(6);
+    w.uvarint32(1);
+    w.str_raw(b"k");
+    w.u32(5);
+    w.uvarint32(2);
+    w.u32(0);
+    w.u32(4);
+    w.str_raw(b"hi");
+    let bytes = w.into_bytes();
+    let mut r = Reader::new(&bytes);
+    let ok = match RawDynamicValue::read(&mut r) {
+        Ok(val) => {
+            let mut w2 = Writer::new();
+            val.write(&mut w2);
+            r.remaining() == 0
+                && val.as_bytes() == bytes.as_slice()
+                && w2.as_slice() == bytes.as_slice()
+        }
+        Err(_) => false,
+    };
+
+    let mut deep = Writer::new();
+    let mut i: usize = 0;
+    while i < 600 {
+        deep.u32(5);
+        deep.uvarint32(1);
+        i += 1;
+    }
+    deep.u32(0);
+    let deep_bytes = deep.into_bytes();
+    let deep_ok = match RawDynamicValue::read(&mut Reader::new(&deep_bytes)) {
+        Err(e) => e.kind() == ErrorKind::BadDynamicValue,
+        Ok(_) => false,
+    };
+
+    ok && deep_ok
+}
+
+#[total]
+fn test_scalars_endianness_bytes_uuid() -> bool {
+    let mut w = Writer::with_capacity(128);
+    w.u8(0xFE);
+    w.i8(-42);
+    w.bool(true);
+    w.bool(false);
+    w.u16(0x1234);
+    w.i16(-12345);
+    w.u32(0x1234_5678);
+    w.i32(-123456789);
+    w.u64(0x0123_4567_89AB_CDEF);
+    w.i64(-9876543210123456);
+    w.u16_be(0xABCD);
+    w.i16_be(-32000);
+    w.u32_be(0x89AB_CDEF);
+    w.i32_be(-777777);
+    w.u64_be(0xFEDC_BA98_7654_3210);
+    w.i64_be(-5555555555555);
+    w.f32(3.5);
+    w.f64(-12.75);
+    let id = Uuid {
+        most_significant_bits: 0x1122_3344_5566_7788,
+        least_significant_bits: 0x99AA_BBCC_DDEE_FF00,
+    };
+    id.write(&mut w);
+    let text = BStr::from_str("endgate");
+    w.str(&text);
+    let payload_raw: [u8; 4] = [1, 2, 3, 4];
+    let payload = Bytes::copy_from_slice(&payload_raw);
+    w.bytes(&payload);
+
+    let buf = w.into_bytes();
+    let mut r = Reader::new(&buf);
+    let scalars_ok = match (
+        r.u8(),
+        r.i8(),
+        r.bool(),
+        r.bool(),
+        r.u16(),
+        r.i16(),
+        r.u32(),
+        r.i32(),
+        r.u64(),
+        r.i64(),
+    ) {
+        (
+            Ok(0xFE),
+            Ok(-42),
+            Ok(true),
+            Ok(false),
+            Ok(0x1234),
+            Ok(-12345),
+            Ok(0x1234_5678),
+            Ok(-123456789),
+            Ok(0x0123_4567_89AB_CDEF),
+            Ok(-9876543210123456),
+        ) => true,
+        _ => false,
+    };
+    let be_ok = match (
+        r.u16_be(),
+        r.i16_be(),
+        r.u32_be(),
+        r.i32_be(),
+        r.u64_be(),
+        r.i64_be(),
+    ) {
+        (
+            Ok(0xABCD),
+            Ok(-32000),
+            Ok(0x89AB_CDEF),
+            Ok(-777777),
+            Ok(0xFEDC_BA98_7654_3210),
+            Ok(-5555555555555),
+        ) => true,
+        _ => false,
+    };
+    let float_ok = match (r.f32(), r.f64()) {
+        (Ok(f), Ok(d)) => f.to_bits() == (3.5f32).to_bits() && d.to_bits() == (-12.75f64).to_bits(),
+        _ => false,
+    };
+    let uuid_ok = match Uuid::read(&mut r) {
+        Ok(got) => got == id,
+        Err(_) => false,
+    };
+    let str_ok = match r.str() {
+        Ok(got) => got == text && got.as_bytes() == b"endgate",
+        Err(_) => false,
+    };
+    let bytes_ok = match r.bytes() {
+        Ok(got) => got == payload && got.same_bytes(&payload),
+        Err(_) => false,
+    };
+    let finish_ok = match r.finish() {
+        Ok(()) => true,
+        Err(_) => false,
+    };
+
+    let full_raw: [u8; 6] = [10, 20, 30, 40, 50, 60];
+    let full = Bytes::copy_from_slice(&full_raw);
+    let mid = full.slice(1, 5);
+    let tail = mid.slice_from(2);
+    let expected_tail: [u8; 2] = [40, 50];
+    let slice_ok = tail.len() == 2 && tail.as_slice() == &expected_tail;
+
+    let mut r_trail = Reader::new(&full);
+    let _ = r_trail.u8();
+    let trail_ok = match r_trail.finish() {
+        Err(e) => e.kind() == ErrorKind::TrailingBytes && e.position() == 1,
+        Ok(()) => false,
+    };
+
+    let _ = Error::not_in_version();
+    scalars_ok && be_ok && float_ok && uuid_ok && str_ok && bytes_ok && finish_ok && slice_ok && trail_ok
+}
+
+#[total]
+fn test_splice_empty() -> bool {
+    let raw: [u8; 5] = [1, 2, 3, 4, 5];
+    let body = Bytes::copy_from_slice(&raw);
+    let empty: [Patch; 0] = [];
+    let out = splice(&body, &empty);
+    out.as_slice() == body.as_slice()
+}
+
+#[total]
+fn test_splice_runtime_shorter() -> bool {
+    let mut w = Writer::new();
+    w.u8(0xAA);
+    w.uvarint64(300);
+    w.u8(0xBB);
+    let body = w.into_bytes();
+    let map = EntityMap {
+        client_runtime: ActorRuntimeID(300),
+        client_unique: ActorUniqueID(1),
+        server_runtime: ActorRuntimeID(5),
+        server_unique: ActorUniqueID(2),
+    };
+    let mut r = Reader::new(&body);
+    let mut patches: Vec<Patch> = Vec::new();
+    let ok_scan = match r.u8() {
+        Ok(0xAA) => match ScRuntimeUvar64::scan(&mut r, &map, &mut patches) {
+            Ok(()) => match r.u8() {
+                Ok(0xBB) => r.remaining() == 0,
+                _ => false,
+            },
+            Err(_) => false,
+        },
+        _ => false,
+    };
+    let out = splice(&body, patches.as_slice());
+    let expected: [u8; 3] = [0xAA, 5, 0xBB];
+    ok_scan && body.len() == 4 && out.len() == 3 && out.as_slice() == &expected
+}
+
+#[total]
+fn test_splice_adjacent_patches() -> bool {
+    let mut w = Writer::new();
+    w.u8(0x10);
+    w.uvarint64(300);
+    w.uvarint64(5);
+    w.u8(0x20);
+    let body = w.into_bytes();
+    let map = EntityMap {
+        client_runtime: ActorRuntimeID(300),
+        client_unique: ActorUniqueID(1),
+        server_runtime: ActorRuntimeID(5),
+        server_unique: ActorUniqueID(2),
+    };
+    let mut r = Reader::new(&body);
+    let mut patches: Vec<Patch> = Vec::new();
+    let scanned = match r.u8() {
+        Ok(0x10) => match ScRuntimeUvar64::scan(&mut r, &map, &mut patches) {
+            Ok(()) => match ScRuntimeUvar64::scan(&mut r, &map, &mut patches) {
+                Ok(()) => match r.u8() {
+                    Ok(0x20) => r.remaining() == 0,
+                    _ => false,
+                },
+                Err(_) => false,
+            },
+            Err(_) => false,
+        },
+        _ => false,
+    };
+    let adj = patches.len() == 2 && patches[0].at + patches[0].len == patches[1].at;
+    let out = splice(&body, patches.as_slice());
+    let mut exp = Writer::new();
+    exp.u8(0x10);
+    exp.uvarint64(5);
+    exp.uvarint64(300);
+    exp.u8(0x20);
+    let expected = exp.into_bytes();
+    scanned && adj && out.as_slice() == expected.as_slice()
+}
+
+#[total]
+fn test_scan_unique_i64_le() -> bool {
+    let mut w = Writer::new();
+    w.i64(-1);
+    let body = w.into_bytes();
+    let map = EntityMap {
+        client_runtime: ActorRuntimeID(10),
+        client_unique: ActorUniqueID(-1),
+        server_runtime: ActorRuntimeID(20),
+        server_unique: ActorUniqueID(0x0102_0304_0506_0708),
+    };
+    let mut r = Reader::new(&body);
+    let mut patches: Vec<Patch> = Vec::new();
+    let scanned = match ScUniqueI64Le::scan(&mut r, &map, &mut patches) {
+        Ok(()) => r.remaining() == 0 && patches.len() == 1,
+        Err(_) => false,
+    };
+    let out = splice(&body, patches.as_slice());
+    let expected: [u8; 8] = [0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01];
+    scanned && out.len() == 8 && out.as_slice() == &expected
+}
+
+#[total]
+fn test_scan_n_count_bound() -> bool {
+    let raw: [u8; 3] = [1, 2, 3];
+    let body = Bytes::copy_from_slice(&raw);
+    let map = EntityMap {
+        client_runtime: ActorRuntimeID(1),
+        client_unique: ActorUniqueID(1),
+        server_runtime: ActorRuntimeID(2),
+        server_unique: ActorUniqueID(2),
+    };
+    let mut r = Reader::new(&body);
+    let mut patches: Vec<Patch> = Vec::new();
+    let err_ok = match r.count(2_147_483_648u64, 1) {
+        Err(e) => e.kind() == ErrorKind::TooMany,
+        Ok(n) => match scan_n::<ScRuntimeUvar64>(&mut r, n, &map, &mut patches) {
+            Ok(()) => false,
+            Err(_) => false,
+        },
+    };
+    err_ok && patches.is_empty()
+}
+
+#[total]
+fn test_lit_u8_mismatch() -> bool {
+    let raw: [u8; 2] = [0x09, 0x01];
+    let body = Bytes::copy_from_slice(&raw);
+    let mut r = Reader::new(&body);
+    let patches: Vec<Patch> = Vec::new();
+    let bad = match lit_u8(&mut r, 0x07) {
+        Err(e) => e.kind() == ErrorKind::BadLiteral,
+        Ok(()) => false,
+    };
+    bad && patches.is_empty()
+}
+
+#[total]
+fn test_scan_truncated_varint() -> bool {
+    let raw: [u8; 2] = [0x80, 0x80];
+    let body = Bytes::copy_from_slice(&raw);
+    let map = EntityMap {
+        client_runtime: ActorRuntimeID(1),
+        client_unique: ActorUniqueID(1),
+        server_runtime: ActorRuntimeID(2),
+        server_unique: ActorUniqueID(2),
+    };
+    let mut r = Reader::new(&body);
+    let mut patches: Vec<Patch> = Vec::new();
+    let bad = match ScRuntimeUvar64::scan(&mut r, &map, &mut patches) {
+        Err(e) => e.kind() == ErrorKind::UnexpectedEnd,
+        Ok(()) => false,
+    };
+    let _ = Edit::ZeroU64Le;
+    bad && patches.is_empty()
+}
+
+#[unconfined]
+fn report(ok: bool, name: &[u8]) -> bool {
+    if ok {
+        let _ = linux::write(1, b"PASS ");
+    } else {
+        let _ = linux::write(1, b"FAIL ");
+    }
+    let _ = linux::write(1, name);
+    let _ = linux::write(1, b"\n");
+    ok
+}
+
+#[unconfined]
+#[never_panics]
+fn main() -> u8 {
+    if !report(test_count_bounds(), b"count_bounds") {
+        1
+    } else if !report(test_varint_too_big(), b"varint_too_big") {
+        2
+    } else if !report(test_varint_zigzag_roundtrip(), b"varint_zigzag_roundtrip") {
+        3
+    } else if !report(test_truncated_string_position(), b"truncated_string_position") {
+        4
+    } else if !report(test_narrow_out_of_range(), b"narrow_out_of_range") {
+        5
+    } else if !report(test_bitset_roundtrip_and_overflow(), b"bitset_roundtrip_and_overflow") {
+        6
+    } else if !report(test_raw_nbt_roundtrip_and_depth(), b"raw_nbt_roundtrip_and_depth") {
+        7
+    } else if !report(test_raw_dynamic_value(), b"raw_dynamic_value") {
+        8
+    } else if !report(test_scalars_endianness_bytes_uuid(), b"scalars_endianness_bytes_uuid") {
+        9
+    } else if !report(test_splice_empty(), b"splice_empty") {
+        10
+    } else if !report(test_splice_runtime_shorter(), b"splice_runtime_shorter") {
+        11
+    } else if !report(test_splice_adjacent_patches(), b"splice_adjacent_patches") {
+        12
+    } else if !report(test_scan_unique_i64_le(), b"scan_unique_i64_le") {
+        13
+    } else if !report(test_scan_n_count_bound(), b"scan_n_count_bound") {
+        14
+    } else if !report(test_lit_u8_mismatch(), b"lit_u8_mismatch") {
+        15
+    } else if !report(test_scan_truncated_varint(), b"scan_truncated_varint") {
+        16
+    } else {
+        let _ = linux::write(1, b"ALL_PASSED 16/16\n");
+        0
+    }
+}

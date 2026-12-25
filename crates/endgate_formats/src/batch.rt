@@ -1,0 +1,300 @@
+use crate::CompressionError;
+use crate::deflate_raw::{MAX_DECOMPRESSED, raw_deflate_framed, raw_inflate_bounded};
+use crate::snappy::{read_uvarint32, snappy_compress_framed, snappy_decompress, write_uvarint32};
+
+ghost { from Rattle.endgate_formats.types use compress_error-CompressionError as SpecError };
+
+pub const MAX_FRAMES: usize = 4096;
+pub const DEFLATE_HEADER: u8 = 0x00;
+pub const SNAPPY_HEADER: u8 = 0x01;
+pub const STORED_HEADER: u8 = 0xFF;
+pub const DEFAULT_COMPRESSION_LEVEL: i32 = 1;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompressionAlgorithm {
+    Zlib,
+    Snappy,
+    None,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Compression {
+    pub algorithm: CompressionAlgorithm,
+    pub threshold: u16,
+    pub level: i32,
+}
+
+impl Compression {
+    pub const fn new(algorithm: CompressionAlgorithm, threshold: u16, level: i32) -> Compression
+        ensures {
+            (result.algorithm ≡ algorithm)
+            × (result.threshold ≡ threshold)
+            × (level <ℤ pos 0 → result.level ≡ pos 1)
+            × (pos 0 ≤ℤ level → result.level ≡ level)
+        }
+    {
+        let normalized = if level < 0 {
+            DEFAULT_COMPRESSION_LEVEL
+        } else {
+            level
+        };
+        Compression {
+            algorithm,
+            threshold,
+            level: normalized,
+        }
+    }
+}
+
+pub fn can_pass_through(
+    batch: &[u8],
+    from: Option<Compression>,
+    to: Option<Compression>,
+) -> bool
+    ensures { result ≡ specs.spec_can_pass_through batch.now from to }
+{
+    let (Some(_), Some(dst)) = (from, to) else {
+        return false;
+    };
+    let &[header, ..] = batch else {
+        return false;
+    };
+    match header {
+        STORED_HEADER => true,
+        DEFLATE_HEADER => dst.algorithm == CompressionAlgorithm::Zlib,
+        SNAPPY_HEADER => dst.algorithm == CompressionAlgorithm::Snappy,
+        _ => false,
+    }
+}
+
+fn joined_len(frames: &[Vec<u8>]) -> usize {
+    let mut cap: usize = 0;
+    let mut i: usize = 0;
+    'jlen_loop: while i < frames.len() {
+        let flen = frames[i].len();
+        let vlen: usize = if flen < 128 {
+            1
+        } else if flen < 16384 {
+            2
+        } else if flen < 2097152 {
+            3
+        } else if flen < 268435456 {
+            4
+        } else {
+            5
+        };
+        cap = cap.saturating_add(vlen).saturating_add(flen);
+        i += 1;
+    }
+    cap
+}
+
+fn join_into(out: &mut Vec<u8>, frames: &[Vec<u8>]) -> Result<(), CompressionError>
+    ensures {
+        elim result [
+          | Ok _ ↦ (j : List ℕ) × (specs.spec_join frames.now ≡ Some j) × (out.new ≡ out.old ++ j)
+          | Err err ↦
+              (specs.spec_join frames.now ≡ None)
+              × ((err ≡ SpecError.TooManyFrames) ⊎ (err ≡ SpecError.TooLarge))
+        ]
+    }
+{
+    if frames.len() > MAX_FRAMES {
+        return Err(CompressionError::TooManyFrames);
+    }
+    let mut rem = frames;
+    'join_loop: while let &[ref frame, ref rest @ ..] = rem {
+        if frame.len() > MAX_DECOMPRESSED {
+            return Err(CompressionError::TooLarge);
+        }
+        write_uvarint32(out, frame.len() as u32);
+        out.extend_from_copies(frame.as_slice());
+        rem = rest;
+    }
+    Ok(())
+}
+
+pub fn join(frames: &[Vec<u8>]) -> Result<Vec<u8>, CompressionError>
+    ensures {
+        elim result [
+          | Ok out ↦ specs.spec_join frames.now ≡ Some out
+          | Err err ↦
+              (specs.spec_join frames.now ≡ None)
+              × ((err ≡ SpecError.TooManyFrames) ⊎ (err ≡ SpecError.TooLarge))
+        ]
+    }
+{
+    if frames.len() > MAX_FRAMES {
+        return Err(CompressionError::TooManyFrames);
+    }
+    let cap = joined_len(frames);
+    let mut out: Vec<u8> = Vec::with_capacity(cap);
+    join_into(&mut out, frames)?;
+    Ok(out)
+}
+
+pub fn split(batch: &[u8]) -> Result<Vec<Vec<u8>>, CompressionError>
+    ensures {
+        elim result [
+          | Ok frames ↦
+              (length frames ≤ types.batch-MAX_FRAMES)
+              × (specs.spec_split batch.now ≡ Some frames)
+          | Err _ ↦ specs.spec_split batch.now ≡ None
+        ]
+    }
+{
+    let mut rem = batch;
+    let mut frames: Vec<Vec<u8>> = Vec::new();
+    'split_loop: while !rem.is_empty() {
+        if frames.len() == MAX_FRAMES {
+            return Err(CompressionError::TooManyFrames);
+        }
+        let Some((flen_u32, after_hdr)) = read_uvarint32(rem) else {
+            return Err(CompressionError::Corrupt);
+        };
+        let flen = flen_u32 as usize;
+        if flen > MAX_DECOMPRESSED {
+            return Err(CompressionError::TooLarge);
+        }
+        if flen > after_hdr.len() {
+            return Err(CompressionError::Corrupt);
+        }
+        let (chunk, next_rem) = after_hdr.split_at(flen);
+        let mut frame = Vec::<u8>::with_capacity(flen);
+        frame.extend_from_copies(chunk);
+        frames.push(frame);
+        rem = next_rem;
+    }
+    Ok(frames)
+}
+
+pub fn join_split_roundtrip(frames: &[Vec<u8>]) -> Result<Vec<Vec<u8>>, CompressionError>
+    ensures {
+        elim (specs.spec_join frames.now) [
+          | Some _ ↦ result ≡ Ok frames.now
+          | None ↦ (err : SpecError) × (result ≡ Err err)
+        ]
+    }
+{
+    let joined = join(frames)?;
+    split(joined.as_slice())
+}
+
+pub fn decode_with_limit(
+    batch: &[u8],
+    compression: Option<Compression>,
+    max_decompressed: usize,
+) -> Result<Vec<Vec<u8>>, CompressionError>
+    requires { max_decompressed ≤ types.deflate_raw-MAX_DECOMPRESSED }
+    ensures {
+        elim result [
+          | Ok frames ↦
+              (length frames ≤ types.batch-MAX_FRAMES)
+              × (specs.spec_decode_batch max_decompressed batch.now compression ≡ Some frames)
+          | Err _ ↦
+              specs.spec_decode_batch max_decompressed batch.now compression ≡ None
+        ]
+    }
+{
+    match compression {
+        None => split(batch),
+        Some(comp) => {
+            let &[header, ref payload @ ..] = batch else {
+                return Err(CompressionError::Corrupt);
+            };
+            match header {
+                STORED_HEADER => split(payload),
+                DEFLATE_HEADER if comp.algorithm == CompressionAlgorithm::Zlib => {
+                    let decompressed = raw_inflate_bounded(payload, max_decompressed)?;
+                    split(decompressed.as_slice())
+                }
+                SNAPPY_HEADER if comp.algorithm == CompressionAlgorithm::Snappy => {
+                    let decompressed = snappy_decompress(payload, max_decompressed)?;
+                    split(decompressed.as_slice())
+                }
+                _ => Err(CompressionError::UnsupportedAlgorithm),
+            }
+        }
+    }
+}
+
+pub fn decode(
+    batch: &[u8],
+    compression: Option<Compression>,
+) -> Result<Vec<Vec<u8>>, CompressionError>
+    ensures {
+        elim result [
+          | Ok frames ↦
+              (length frames ≤ types.batch-MAX_FRAMES)
+              × (specs.spec_decode_batch 67108864 batch.now compression ≡ Some frames)
+          | Err _ ↦
+              specs.spec_decode_batch 67108864 batch.now compression ≡ None
+        ]
+    }
+{
+    decode_with_limit(batch, compression, MAX_DECOMPRESSED)
+}
+
+pub fn encode(
+    frames: &[Vec<u8>],
+    compression: Option<Compression>,
+) -> Result<Vec<u8>, CompressionError>
+    ensures { specs.BatchEncodeSpec frames.now compression result }
+{
+    match compression {
+        None => join(frames),
+        Some(comp) => {
+            if frames.len() > MAX_FRAMES {
+                return Err(CompressionError::TooManyFrames);
+            }
+            let cap = joined_len(frames);
+            let mut stored = Vec::<u8>::with_capacity(cap.saturating_add(1));
+            stored.push(STORED_HEADER);
+            join_into(&mut stored, frames)?;
+            let payload = &stored.as_slice()[1..stored.len()];
+            if payload.len() > MAX_DECOMPRESSED {
+                return Err(CompressionError::TooLarge);
+            }
+            let worth = comp.algorithm != CompressionAlgorithm::None
+                && comp.level != 0
+                && payload.len() >= (comp.threshold as usize);
+            if !worth {
+                return Ok(stored);
+            }
+            if comp.algorithm == CompressionAlgorithm::Snappy {
+                let framed = snappy_compress_framed(SNAPPY_HEADER, payload);
+                if framed.len() < stored.len() {
+                    Ok(framed)
+                } else {
+                    Ok(stored)
+                }
+            } else if comp.level >= 1 && comp.level <= 12 {
+                let framed = raw_deflate_framed(DEFLATE_HEADER, payload, comp.level as u8);
+                if framed.len() < stored.len() {
+                    Ok(framed)
+                } else {
+                    Ok(stored)
+                }
+            } else {
+                Ok(stored)
+            }
+        }
+    }
+}
+
+pub fn encode_decode_roundtrip(
+    frames: &[Vec<u8>],
+    compression: Option<Compression>,
+) -> Result<Vec<Vec<u8>>, CompressionError>
+    ensures {
+        elim result [
+          | Ok decoded ↦ decoded ≡ frames.now
+          | Err _ ↦
+              (specs.spec_join frames.now ≡ None)
+              ⊎ ((joined : List ℕ) × (specs.spec_join frames.now ≡ Some joined) × (67108864 < length joined))
+        ]
+    }
+{
+    let batch = encode(frames, compression)?;
+    decode(batch.as_slice(), compression)
+}

@@ -1,0 +1,153 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.endgate_wire.crate.given use
+    bitset-impl-Bitset-N-read-given, bitset-impl-Bitset-N-write-given, nbt-skip_dynamic-given,
+    nbt-skip_dynamic-size-type, nbt-skip_nbt-given, nbt-skip_nbt-size-type,
+    patch-splice_into-given, read_uvarint32_step-size-type, read_uvarint64_step-size-type,
+    scan-scan_map-given, scan-scan_n-given, scan-skip_bitset-given, scan-skip_map-given,
+    scan-skip_n-given, writer-push_uvarint32-size-type, writer-push_uvarint64-size-type
+use Rattle.endgate_wire.specs as specs
+from RattleGenerated.Prelude use drop, length, ◌++◌, ◌+◌, ◌-◌, ◌≡◌, ◌≤◌, ℕ, ⊤
+
+abbrev pub read_uvarint32_step-size {𝓁} : read_uvarint32_step-size-type {𝓁}
+read_uvarint32_step-size _ _ step = 5 - step
+
+abbrev pub read_uvarint64_step-size {𝓁} : read_uvarint64_step-size-type {𝓁}
+read_uvarint64_step-size _ _ step = 10 - step
+
+abbrev pub writer-push_uvarint32-size {𝓁} : writer-push_uvarint32-size-type {𝓁}
+writer-push_uvarint32-size _ _ fuel = fuel
+
+abbrev pub writer-push_uvarint64-size {𝓁} : writer-push_uvarint64-size-type {𝓁}
+writer-push_uvarint64-size _ _ fuel = fuel
+
+abbrev pub bitset-impl-Bitset-N-write {𝓁} : (g : _) → bitset-impl-Bitset-N-write-given {𝓁, _} g
+bitset-impl-Bitset-N-write _ = record {
+  loop-bit = λ now. (now.bit ≤ now.bound) × (now.top ≤ now.bound);
+  loop-bit-measure = λ now. now.bound - now.bit;
+  loop-group = λ now. now.group ≤ now.groups;
+  loop-group-measure = λ now. now.groups - now.group;
+  loop-offset = λ now. now.offset ≤ 7;
+  loop-offset-measure = λ now. 7 - now.offset;
+}
+
+abbrev pub bitset-impl-Bitset-N-read {𝓁} : (g : _) → bitset-impl-Bitset-N-read-given {𝓁, _} g
+bitset-impl-Bitset-N-read _ = record {
+  groups = λ now.
+    (now.group ≤ now.r.old.pos - now.args.r.old.pos)
+    × (now.r.old.buf ≡ now.args.r.old.buf)
+    × (now.args.r.old.pos ≤ now.r.old.pos)
+    × (now.r.old.pos ≤ length now.r.old.buf.now);
+  groups-measure = λ now. length now.r.buf.now - now.r.pos;
+  loop-offset = λ now. now.offset ≤ 7;
+  loop-offset-measure = λ now. 7 - now.offset;
+}
+
+abbrev pub nbt-skip_nbt-size {𝓁} : nbt-skip_nbt-size-type {𝓁}
+nbt-skip_nbt-size _ _ depth = 513 - depth
+
+abbrev pub nbt-skip_nbt {𝓁} : nbt-skip_nbt-given {𝓁, _}
+nbt-skip_nbt = record {
+  list_items = λ now.
+    (now.idx ≤ now.count)
+    × (now.r.old.buf ≡ now.args.r.old.buf)
+    × (now.args.r.old.pos ≤ now.r.old.pos)
+    × (now.r.old.pos ≤ length now.r.old.buf.now);
+  list_items-measure = λ now. now.count - now.idx;
+  compound = λ now.
+    (now.r.old.buf ≡ now.args.r.old.buf)
+    × (now.args.r.old.pos ≤ now.r.old.pos)
+    × (now.r.old.pos ≤ length now.r.old.buf.now);
+  compound-measure = λ now. length now.r.buf.now - now.r.pos;
+  int_array = λ now.
+    (now.idx ≤ now.count)
+    × (now.r.old.buf ≡ now.args.r.old.buf)
+    × (now.args.r.old.pos ≤ now.r.old.pos)
+    × (now.r.old.pos ≤ length now.r.old.buf.now);
+  int_array-measure = λ now. now.count - now.idx;
+}
+
+abbrev pub nbt-skip_dynamic-size {𝓁} : nbt-skip_dynamic-size-type {𝓁}
+nbt-skip_dynamic-size _ depth = 513 - depth
+
+abbrev pub nbt-skip_dynamic {𝓁} : nbt-skip_dynamic-given {𝓁, _}
+nbt-skip_dynamic = record {
+  dyn_list = λ now.
+    (now.idx ≤ now.count)
+    × (now.r.old.buf ≡ now.args.r.old.buf)
+    × (now.args.r.old.pos ≤ now.r.old.pos)
+    × (now.r.old.pos ≤ length now.r.old.buf.now);
+  dyn_list-measure = λ now. now.count - now.idx;
+  dyn_map = λ now.
+    (now.idx ≤ now.count)
+    × (now.r.old.buf ≡ now.args.r.old.buf)
+    × (now.args.r.old.pos ≤ now.r.old.pos)
+    × (now.r.old.pos ≤ length now.r.old.buf.now);
+  dyn_map-measure = λ now. now.count - now.idx;
+}
+
+abbrev pub patch-splice_into {𝓁} : patch-splice_into-given {𝓁, _}
+patch-splice_into = record {
+  splice = λ now.
+    (now.i ≤ length now.args.patches.now)
+    × (now.cursor ≤ length now.args.body.now)
+    × specs.OrderedFrom now.cursor (drop now.i now.args.patches.now) (length now.args.body.now)
+    × (now.w.old ++ specs.splice_spec now.args.body.now now.cursor (drop now.i now.args.patches.now)
+         ≡ now.args.w.old ++ specs.splice_spec now.args.body.now 0 now.args.patches.now);
+  splice-measure = λ now. length now.args.patches - now.i;
+}
+
+abbrev pub scan-skip_n {𝓁} : (g : _) → scan-skip_n-given {𝓁, _} g
+scan-skip_n _ = record {
+  skip_n = λ now.
+    (now.i ≤ now.args.n)
+    × (now.r.old.buf ≡ now.args.r.old.buf)
+    × (now.args.r.old.pos ≤ now.r.old.pos)
+    × (now.r.old.pos ≤ length now.r.old.buf.now);
+  skip_n-measure = λ now. now.args.n - now.i;
+}
+
+abbrev pub scan-scan_n {𝓁} : (g : _) → scan-scan_n-given {𝓁, _} g
+scan-scan_n _ = record {
+  scan_n = λ now.
+    (now.i ≤ now.args.n)
+    × (now.r.old.buf ≡ now.args.r.old.buf)
+    × (now.args.r.old.pos ≤ now.r.old.pos)
+    × (now.r.old.pos ≤ length now.r.old.buf.now)
+    × specs.Ordered now.out.old now.r.old.pos;
+  scan_n-measure = λ now. now.args.n - now.i;
+}
+
+abbrev pub scan-skip_map {𝓁} : (g : _) → scan-skip_map-given {𝓁, _} g
+scan-skip_map _ = record {
+  skip_map = λ now.
+    (now.i ≤ now.args.n)
+    × (now.r.old.buf ≡ now.args.r.old.buf)
+    × (now.args.r.old.pos ≤ now.r.old.pos)
+    × (now.r.old.pos ≤ length now.r.old.buf.now);
+  skip_map-measure = λ now. now.args.n - now.i;
+}
+
+abbrev pub scan-scan_map {𝓁} : (g : _) → scan-scan_map-given {𝓁, _} g
+scan-scan_map _ = record {
+  scan_map = λ now.
+    (now.i ≤ now.args.n)
+    × (now.r.old.buf ≡ now.args.r.old.buf)
+    × (now.args.r.old.pos ≤ now.r.old.pos)
+    × (now.r.old.pos ≤ length now.r.old.buf.now)
+    × specs.Ordered now.out.old now.r.old.pos;
+  scan_map-measure = λ now. now.args.n - now.i;
+}
+
+abbrev pub scan-skip_bitset {𝓁} : scan-skip_bitset-given {𝓁, _}
+scan-skip_bitset = record {
+  groups = λ now.
+    (now.group ≤ now.r.old.pos - now.args.r.old.pos)
+    × (now.r.old.buf ≡ now.args.r.old.buf)
+    × (now.args.r.old.pos ≤ now.r.old.pos)
+    × (now.r.old.pos ≤ length now.r.old.buf.now);
+  groups-measure = λ now. length now.r.buf.now - now.r.pos;
+  offset = λ now. now.offset ≤ 7;
+  offset-measure = λ now. 7 - now.offset;
+}

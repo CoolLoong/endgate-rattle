@@ -1,0 +1,3824 @@
+use crate::blackbox::BlackboxKind;
+use crate::cluster::{
+    ClusterState, GlobalPlayer, format_remote_ip_only, pack_plan_vec_to_wire,
+    pack_wire_vec_to_plan,
+};
+use crate::inbox::ShardMsg;
+use crate::io_thread::{IoJob, IoThreadHandle};
+use crate::keyfile::fill_random_bytes;
+use crate::os::{
+    EAGAIN, EINTR, EPOLLERR, EPOLLET, EPOLLHUP, EPOLLIN, EPOLLOUT, EPOLLRDHUP, EpollEvent,
+    EpollPoller, EventFd, TcpStreamOs, UnixListenerOs,
+};
+use endgate_control::{
+    AUTH_METHOD_HMAC_SHA256, AUTH_METHOD_LOCAL_PEER, AuthOkMsg, AuthState, BroadcastMessageReq,
+    ClientAuthMsg, ClientRole, CommandDecisionMsg, DispatchCommandMsg, DispatchEventMsg,
+    DispatchPingMsg, DispatchPluginMessageMsg, EGCP_VERSION, ErrorPayloadMsg, EventDecisionMsg,
+    ExecuteCommandReq, ExecuteCommandResp, FLAG_ERROR, Frame, FrameReader, HOOK_COMMAND_EXECUTE,
+    HOOK_CONNECTION_HANDSHAKE, HOOK_DISCONNECT, HOOK_GAME_PROFILE_REQUEST, HOOK_KICKED_FROM_SERVER,
+    HOOK_LISTENER_BOUND, HOOK_LOGIN, HOOK_PERMISSIONS_SETUP, HOOK_PLAYER_CHAT,
+    HOOK_PLAYER_CHOOSE_INITIAL_SERVER, HOOK_PLAYER_RESOURCE_PACKS, HOOK_PLAYER_SETTINGS_CHANGED,
+    HOOK_PLAYER_TRANSFER, HOOK_PLUGIN_MESSAGE, HOOK_POST_AUTH_MASK, HOOK_POST_LOGIN,
+    HOOK_PRE_LOGIN, HOOK_PROXY_INIT, HOOK_PROXY_PING, HOOK_PROXY_RELOAD, HOOK_PROXY_SHUTDOWN,
+    HOOK_SERVER_CONNECTED, HOOK_SERVER_POST_CONNECT, HOOK_SERVER_PRE_CONNECT,
+    HOOK_SERVER_REGISTERED, HOOK_SERVER_SWITCH_INCOMPATIBLE, HOOK_SERVER_UNREGISTERED,
+    MAX_PLUGIN_MESSAGE_PAYLOAD, MSG_AUTH_ERR, MSG_AUTH_OK,
+    MSG_CLIENT_AUTH, MSG_COMMAND_DECISION, MSG_DISPATCH_COMMAND, MSG_DISPATCH_EVENT,
+    MSG_DISPATCH_PING, MSG_DISPATCH_PLUGIN_MESSAGE, MSG_DISPATCH_SHUTDOWN, MSG_EVENT_DECISION,
+    MSG_GOODBYE, MSG_NOTIFY_EVENT, MSG_PING, MSG_PING_DECISION, MSG_PLUGIN_MESSAGE_DECISION,
+    MSG_PLUGIN_REGISTER, MSG_PLUGIN_UNREGISTER, MSG_PONG, MSG_REGISTER_CHANNELS,
+    MSG_REGISTER_COMMAND, MSG_RPC_BROADCAST_MESSAGE, MSG_RPC_EXECUTE_COMMAND,
+    MSG_RPC_GET_ALL_PLAYERS, MSG_RPC_GET_ALL_SERVERS, MSG_RPC_GET_PACKS, MSG_RPC_GET_PLAYER,
+    MSG_RPC_GET_PLUGINS, MSG_RPC_GET_PROXY_INFO, MSG_RPC_GET_SERVER, MSG_RPC_PING_SERVER,
+    MSG_RPC_PLAYER_CONNECT_SERVER, MSG_RPC_PLAYER_DISCONNECT, MSG_RPC_PLAYER_RECONNECT,
+    MSG_RPC_PLAYER_SEND_ACTION_BAR, MSG_RPC_PLAYER_SEND_MESSAGE, MSG_RPC_PLAYER_SEND_TITLE,
+    MSG_RPC_PLAYER_TRANSFER_HOST, MSG_RPC_REGISTER_SERVER, MSG_RPC_RELOAD_PACKS, MSG_RPC_RESPONSE,
+    MSG_RPC_SEND_PLUGIN_MESSAGE, MSG_RPC_SHUTDOWN_PROXY, MSG_RPC_UNREGISTER_SERVER,
+    MSG_SERVER_HELLO, MSG_SHUTDOWN_ACK, MSG_SUBSCRIBE_EVENTS, MSG_UNREGISTER_CHANNELS,
+    MSG_UNREGISTER_COMMAND, NotifyEventMsg, PingServerReq, PlayerConnectServerReq,
+    PlayerConnectServerResp, PlayerDisconnectReq, PlayerLookupReq, PlayerReconnectReq,
+    PlayerSendActionBarReq, PlayerSendMessageReq, PlayerSendTitleReq, PlayerSnapshotMsg,
+    PlayerTransferHostReq, PluginMessageDecisionMsg, PluginMetaMsg,
+    RegisterChannelsMsg, RegisterCommandMsg, RegisterServerReq, SendPluginMessageReq,
+    ServerHelloMsg, ServerPingMsg, ServerSnapshotMsg, ShutdownProxyReq, SubscribeEventsMsg,
+    UnregisterCommandMsg, UnregisterServerReq, compute_server_hmac, encode_frame,
+    verify_client_hmac,
+};
+use endgate_control::msg::{
+    encode_opt_ping, encode_opt_player, encode_opt_server, encode_player_list,
+    encode_plugin_meta_list, encode_server_list, write_bool_resp, write_u32_resp,
+};
+use endgate_formats::Level;
+use endgate_kernel::{
+    PROXY_VERSION_STR, PingPlayers, PingVersion, ServerPing, eq_ci, server_ping_to_json,
+};
+use endgate_protocol::{PluginCommandDecl, PluginCommandOverload, PluginCommandParam};
+use endgate_session::{
+    PlayerHookMeta, PlayerId, PluginAdminCommand, PluginDecision, PluginHookEvent, PluginHookId,
+    PluginInfoSummary, PluginNotifyEvent,
+};
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+
+pub const RPC_CONSOLE_TICKET_BIT: u64 = 1u64 << 63;
+
+const CP_TOK_WAKE: u64 = 1;
+const CP_TOK_UNIX_LISTEN: u64 = 2;
+const CP_TOK_CONN_BASE: u64 = 0x1_0000_0000;
+
+const MAX_CONTROL_CONNS: usize = 256;
+const MAX_TX_QUEUE_FRAMES: usize = 256;
+const MAX_TX_QUEUE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_IN_FLIGHT_HOOKS: usize = 4096;
+const AUTH_TIMEOUT_MS: u64 = 5_000;
+const PING_INTERVAL_MS: u64 = 15_000;
+const IDLE_TIMEOUT_MS: u64 = 35_000;
+const SHUTDOWN_ACK_TIMEOUT_MS: u64 = 3_000;
+const POLL_TICK_MS: u32 = 25;
+const MAX_IO_STEPS: usize = 32;
+
+#[derive(Clone, Drop)]
+pub struct ControlPlaneConfig {
+    pub plugin_socket: String,
+    pub managed_token: Option<[u8; 32]>,
+    pub local_bind_str: String,
+    pub event_timeout_ms: u64,
+    pub ping_timeout_ms: u64,
+    pub command_timeout_ms: u64,
+}
+
+#[derive(Drop)]
+pub enum ControlMsg {
+    ShardHook {
+        shard: usize,
+        hook_id: PluginHookId,
+        deadline_ms: u64,
+        event: PluginHookEvent,
+    },
+    ShardNotify {
+        event: PluginNotifyEvent,
+    },
+    ShardExecPluginCmd {
+        shard: usize,
+        player: Option<PlayerId>,
+        console_ticket: Option<u64>,
+        uuid: Option<[u8; 16]>,
+        username: String,
+        is_admin: bool,
+        alias: String,
+        arguments: String,
+    },
+    PingProbe {
+        shard: usize,
+        ticket: u64,
+        remote_ip: String,
+        remote_port: u16,
+        virtual_host: String,
+        ping: ServerPing,
+    },
+    ConsoleCommandHook {
+        ticket: u64,
+        line: String,
+        is_proxy_command: bool,
+        deadline_ms: u64,
+    },
+    RpcConsoleDone {
+        ticket: u64,
+        lines: Vec<String>,
+    },
+    RpcReloadPacksDone {
+        conn_id: u64,
+        req_id: u64,
+        result: Result<endgate_control::PackCatalogResp, String>,
+    },
+    ProxyReload,
+    Shutdown,
+}
+
+pub struct ControlInbox {
+    wake: Arc<EventFd>,
+    queue: Mutex<Vec<ControlMsg>>,
+}
+
+impl Drop for ControlInbox {
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn drop(&mut self) {}
+}
+
+impl ControlInbox {
+    #[partial]
+    #[unconfined]
+    pub(crate) fn post(&self, msg: ControlMsg) {
+        let was_empty = {
+            let mut g = self.queue.lock();
+            g.push(msg);
+            g.len() == 1
+        };
+        if was_empty {
+            let _ = self.wake.notify();
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    fn take_all(&self) -> Vec<ControlMsg> {
+        let mut g = self.queue.lock();
+        core::mem::replace(&mut *g, Vec::new())
+    }
+}
+
+pub struct ControlPlaneHandle {
+    inbox: Arc<ControlInbox>,
+    handle: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Drop for ControlPlaneHandle {
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn drop(&mut self) {
+        self.stop_and_join();
+    }
+}
+
+impl ControlPlaneHandle {
+    #[partial]
+    #[unconfined]
+    pub fn spawn(
+        cfg: ControlPlaneConfig,
+        cluster: Arc<ClusterState>,
+        io: Arc<IoThreadHandle>,
+    ) -> Result<ControlPlaneHandle, String> {
+        let Ok(poller) = EpollPoller::create() else {
+            return Err(String::from("unable to create control plane epoll"));
+        };
+        let Ok(wake_raw) = EventFd::create() else {
+            return Err(String::from("unable to create control plane eventfd"));
+        };
+        let wake = Arc::new(wake_raw);
+        if poller.add(wake.raw_fd(), EPOLLIN, CP_TOK_WAKE).is_err() {
+            return Err(String::from("unable to register control plane wake fd"));
+        }
+
+        let unix_listen = if !cfg.plugin_socket.is_empty() {
+            match UnixListenerOs::bind(cfg.plugin_socket.as_str()) {
+                Ok(ul) => {
+                    if poller
+                        .add(ul.raw_fd(), EPOLLIN | EPOLLET, CP_TOK_UNIX_LISTEN)
+                        .is_err()
+                    {
+                        return Err(String::from("unable to register control unix listener"));
+                    }
+                    Some(ul)
+                }
+                Err(_) => {
+                    let mut m = String::from("Can't bind control plugin-socket: ");
+                    m.push_str(cfg.plugin_socket.as_str());
+                    return Err(m);
+                }
+            }
+        } else {
+            None
+        };
+
+        let inbox = Arc::new(ControlInbox {
+            wake: Arc::clone(&wake),
+            queue: Mutex::new(Vec::new()),
+        });
+        io.set_control_inbox(Some(Arc::clone(&inbox)));
+        let bg_inbox = Arc::clone(&inbox);
+        let handle = thread::spawn(move || {
+            let io_cleanup = Arc::clone(&io);
+            let mut plane = ControlPlane::new(
+                cfg,
+                poller,
+                wake,
+                unix_listen,
+                bg_inbox,
+                cluster,
+                io,
+            );
+            plane.run();
+            io_cleanup.set_control_inbox(None);
+        });
+        Ok(ControlPlaneHandle {
+            inbox,
+            handle: Mutex::new(Some(handle)),
+        })
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn submit(&self, msg: ControlMsg) {
+        self.inbox.post(msg);
+    }
+
+    #[partial]
+    #[unconfined]
+    pub(crate) fn inbox_arc(&self) -> Arc<ControlInbox> {
+        Arc::clone(&self.inbox)
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn stop_and_join(&self) {
+        self.inbox.post(ControlMsg::Shutdown);
+        let h = self.handle.lock().take();
+        if let Some(th) = h {
+            let _ = th.join();
+        }
+    }
+}
+
+struct ControlConn {
+    id: u64,
+    stream: TcpStreamOs,
+    auth: AuthState,
+    reader: FrameReader,
+    tx_queue: VecDeque<Vec<u8>>,
+    tx_head_off: usize,
+    tx_bytes: usize,
+    last_rx_ms: u64,
+    last_ping_ms: u64,
+    closing: bool,
+    plugins: Vec<PluginMetaMsg>,
+    subscriptions: Vec<(u64, u8)>,
+    commands: Vec<RegisterCommandMsg>,
+    channels: Vec<String>,
+    sent_init_notify: bool,
+}
+
+impl Drop for ControlConn {
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn drop(&mut self) {}
+}
+
+impl ControlConn {
+    #[partial]
+    #[unconfined]
+    fn enqueue_raw(&mut self, frame: Vec<u8>) -> bool {
+        if self.closing {
+            return false;
+        }
+        if self.tx_queue.len() >= MAX_TX_QUEUE_FRAMES
+            || self.tx_bytes.saturating_add(frame.len()) > MAX_TX_QUEUE_BYTES
+        {
+            self.closing = true;
+            return false;
+        }
+        self.tx_bytes = self.tx_bytes.saturating_add(frame.len());
+        self.tx_queue.push_back(frame);
+        true
+    }
+
+    #[partial]
+    #[unconfined]
+    fn enqueue_frame(&mut self, msg_type: u16, flags: u8, req_id: u64, payload: &[u8]) -> bool {
+        let Some(raw) = encode_frame(msg_type, flags, req_id, payload) else {
+            return false;
+        };
+        self.enqueue_raw(raw)
+    }
+
+    #[partial]
+    #[unconfined]
+    fn flush_tx(&mut self) -> bool {
+        let mut steps: usize = 0;
+        while steps < MAX_IO_STEPS {
+            steps += 1;
+            let Some(front) = self.tx_queue.front() else {
+                break;
+            };
+            if self.tx_head_off >= front.len() {
+                if let Some(done) = self.tx_queue.pop_front() {
+                    self.tx_bytes = self.tx_bytes.saturating_sub(done.len());
+                }
+                self.tx_head_off = 0;
+                continue;
+            }
+            let slice = &front.as_slice()[self.tx_head_off..front.len()];
+            match self.stream.write(slice) {
+                Ok(0) => {
+                    return false;
+                }
+                Ok(n) => {
+                    self.tx_head_off = self.tx_head_off.saturating_add(n);
+                    if self.tx_head_off >= front.len() {
+                        if let Some(done) = self.tx_queue.pop_front() {
+                            self.tx_bytes = self.tx_bytes.saturating_sub(done.len());
+                        }
+                        self.tx_head_off = 0;
+                    }
+                }
+                Err(e) => {
+                    if e == EAGAIN {
+                        break;
+                    }
+                    if e == EINTR {
+                        continue;
+                    }
+                    return false;
+                }
+            }
+        }
+        if self.closing && self.tx_queue.is_empty() {
+            return false;
+        }
+        true
+    }
+
+    #[partial]
+    #[unconfined]
+    fn is_plugin_conn(&self) -> bool {
+        match self.auth {
+            AuthState::Authenticated {
+                role: ClientRole::ManagedPluginHost,
+                ..
+            }
+            | AuthState::Authenticated {
+                role: ClientRole::ExternalPlugin,
+                ..
+            } => true,
+            _ => false,
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    fn subscribed_order(&self, mask: u64) -> Option<u8> {
+        let mut best: Option<u8> = None;
+        let mut i: usize = 0;
+        while i < self.subscriptions.len() {
+            if (self.subscriptions[i].0 & mask) != 0 {
+                let ord = self.subscriptions[i].1;
+                best = match best {
+                    Some(prev) if prev <= ord => Some(prev),
+                    _ => Some(ord),
+                };
+            }
+            i += 1;
+        }
+        best
+    }
+
+    #[partial]
+    #[unconfined]
+    fn registered_channel(&self, channel: &str) -> bool {
+        let mut i: usize = 0;
+        while i < self.channels.len() {
+            if self.channels[i] == "*" || eq_ci(self.channels[i].as_bytes(), channel.as_bytes()) {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+}
+
+#[derive(Drop)]
+enum InFlightKind {
+    ShardHook {
+        shard: usize,
+        hook_id: PluginHookId,
+        msg: DispatchEventMsg,
+        decision: PluginDecision,
+    },
+    PingProbe {
+        shard: usize,
+        ticket: u64,
+        remote_ip: String,
+        remote_port: u16,
+        virtual_host: String,
+        ping: ServerPingMsg,
+    },
+    ConsoleHook {
+        ticket: u64,
+        command_line: String,
+        is_proxy_command: bool,
+        action: u8,
+    },
+    PluginCmd {
+        shard: usize,
+        player: Option<PlayerId>,
+        console_ticket: Option<u64>,
+        msg: DispatchCommandMsg,
+    },
+    PluginMessage {
+        source_server: String,
+        player_uuid: Option<[u8; 16]>,
+        channel: String,
+        payload: Vec<u8>,
+        handled: bool,
+    },
+}
+
+#[derive(Drop)]
+struct InFlightHook {
+    req_id: u64,
+    deadline_ms: u64,
+    targets: Vec<u64>,
+    current_idx: usize,
+    kind: InFlightKind,
+}
+
+#[derive(Drop)]
+struct PendingRpcConsole {
+    ticket: u64,
+    conn_id: u64,
+    req_id: u64,
+}
+
+struct ControlPlane {
+    cfg: ControlPlaneConfig,
+    poller: EpollPoller,
+    wake: Arc<EventFd>,
+    unix_listen: Option<UnixListenerOs>,
+    inbox: Arc<ControlInbox>,
+    cluster: Arc<ClusterState>,
+    io: Arc<IoThreadHandle>,
+    conns: Vec<Option<ControlConn>>,
+    free_slots: Vec<usize>,
+    next_conn_id: u64,
+    next_session_id: u64,
+    next_req_id: u64,
+    next_rpc_ticket: u64,
+    in_flight: Vec<InFlightHook>,
+    pending_rpc_console: Vec<PendingRpcConsole>,
+    shutting_down_deadline: Option<u64>,
+    shutdown_ack_pending: Vec<u64>,
+}
+
+impl Drop for ControlPlane {
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn drop(&mut self) {}
+}
+
+#[total]
+fn game_type_to_mode(gt: i32) -> &'static str {
+    match gt {
+        1 => "Creative",
+        2 => "Adventure",
+        3 => "Spectator",
+        _ => "Survival",
+    }
+}
+
+#[partial]
+#[unconfined]
+fn mode_to_game_type(mode: &str) -> i32 {
+    if eq_ci(mode.as_bytes(), b"creative") || mode == "1" {
+        1
+    } else if eq_ci(mode.as_bytes(), b"adventure") || mode == "2" {
+        2
+    } else if eq_ci(mode.as_bytes(), b"spectator") || mode == "3" {
+        3
+    } else {
+        0
+    }
+}
+
+#[partial]
+#[unconfined]
+fn server_ping_to_msg(p: &ServerPing) -> ServerPingMsg {
+    ServerPingMsg {
+        description: p.description.clone(),
+        online_players: p.players.online,
+        max_players: p.players.max,
+        version_name: p.version.name.clone(),
+        protocol: p.version.protocol,
+        level_name: p.level.clone(),
+        game_mode: String::from(game_type_to_mode(p.game_type)),
+    }
+}
+
+#[partial]
+#[unconfined]
+fn msg_to_server_ping(m: &ServerPingMsg) -> ServerPing {
+    ServerPing {
+        description: m.description.clone(),
+        version: PingVersion {
+            protocol: m.protocol,
+            name: m.version_name.clone(),
+        },
+        level: m.level_name.clone(),
+        players: PingPlayers {
+            online: m.online_players,
+            max: m.max_players,
+        },
+        game_type: mode_to_game_type(m.game_mode.as_str()),
+    }
+}
+
+#[partial]
+#[unconfined]
+fn global_player_to_snapshot(gp: &GlobalPlayer) -> PlayerSnapshotMsg {
+    PlayerSnapshotMsg {
+        uuid: *gp.uuid.as_bytes(),
+        username: gp.name.clone(),
+        xuid: gp.xuid.clone(),
+        remote_ip: gp.remote_ip.clone(),
+        remote_port: gp.remote_port,
+        virtual_host: gp.virtual_host.clone(),
+        protocol: gp.protocol,
+        current_server: gp.server.clone(),
+        device_os: gp.device_os,
+        device_model: gp.device_model.clone(),
+        client_version: gp.client_version.clone(),
+        is_admin: gp.is_admin,
+        online_mode: gp.online_mode,
+        locale: gp.locale.clone(),
+        applied_packs: pack_plan_vec_to_wire(gp.applied_packs.as_slice()),
+        experiments: gp.experiments.clone(),
+    }
+}
+
+#[partial]
+#[unconfined]
+fn hook_meta_to_snapshot(meta: &PlayerHookMeta) -> PlayerSnapshotMsg {
+    PlayerSnapshotMsg {
+        uuid: meta.uuid,
+        username: meta.username.clone(),
+        xuid: meta.xuid.clone(),
+        remote_ip: format_remote_ip_only(&meta.remote),
+        remote_port: meta.remote.port,
+        virtual_host: meta.virtual_host.clone(),
+        protocol: meta.protocol.get_protocol(),
+        current_server: meta.current_server.clone(),
+        device_os: meta.device_os,
+        device_model: meta.device_model.clone(),
+        client_version: meta.client_version.clone(),
+        is_admin: meta.is_admin,
+        online_mode: meta.online_mode,
+        locale: meta.locale.clone(),
+        applied_packs: pack_plan_vec_to_wire(meta.applied_packs.as_slice()),
+        experiments: meta.experiments.clone(),
+    }
+}
+
+#[partial]
+#[unconfined]
+fn convert_cmd_decl(cmd: &RegisterCommandMsg) -> PluginCommandDecl {
+    let mut overloads: Vec<PluginCommandOverload> = Vec::with_capacity(cmd.overloads.len());
+    let mut oi: usize = 0;
+    while oi < cmd.overloads.len() {
+        let src_params = &cmd.overloads[oi].params;
+        let mut params: Vec<PluginCommandParam> = Vec::with_capacity(src_params.len());
+        let mut pi: usize = 0;
+        while pi < src_params.len() {
+            params.push(PluginCommandParam {
+                name: src_params[pi].name.clone(),
+                kind: src_params[pi].kind,
+                optional: src_params[pi].optional,
+                enum_values: src_params[pi].enum_values.clone(),
+            });
+            pi += 1;
+        }
+        overloads.push(PluginCommandOverload { params });
+        oi += 1;
+    }
+    PluginCommandDecl {
+        name: cmd.name.clone(),
+        aliases: cmd.aliases.clone(),
+        description: cmd.description.clone(),
+        overloads,
+    }
+}
+
+#[partial]
+#[unconfined]
+fn sort_order_targets(items: &mut Vec<(u8, u64)>) {
+    let mut i: usize = 1;
+    while i < items.len() {
+        let key = items[i];
+        let mut j = i;
+        while j > 0 && j < items.len() && items[j - 1].0 > key.0 {
+            items[j] = items[j - 1];
+            j -= 1;
+        }
+        if j < items.len() {
+            items[j] = key;
+        }
+        i += 1;
+    }
+}
+
+#[partial]
+#[unconfined]
+pub(crate) fn default_decision_for_event(ev: &PluginHookEvent) -> PluginDecision {
+    match ev {
+        PluginHookEvent::PreLogin { .. } => PluginDecision::PreLoginAllowed,
+        PluginHookEvent::PostAuthChain { default_server, .. } => PluginDecision::PostAuthChain {
+            allowed: true,
+            deny_reason: String::new(),
+            modified_name: None,
+            permissions: Vec::new(),
+            initial_server: default_server.clone(),
+            packs: None,
+        },
+        PluginHookEvent::ServerPreConnect { target_server, .. } => {
+            PluginDecision::ServerPreConnect {
+                allowed: true,
+                target_server: target_server.clone(),
+                packs: None,
+            }
+        }
+        PluginHookEvent::KickedFromServer {
+            fallback_server,
+            reason,
+            ..
+        } => match fallback_server {
+            Some(srv) => PluginDecision::KickedRedirect {
+                server: srv.clone(),
+                message: String::new(),
+            },
+            None => PluginDecision::KickedDisconnect {
+                message: reason.clone(),
+            },
+        },
+        PluginHookEvent::CommandExecute { .. } => PluginDecision::CommandAllowed,
+        PluginHookEvent::PlayerTransfer { .. } => PluginDecision::TransferAllowExternal,
+        PluginHookEvent::PlayerChat { message, .. } => PluginDecision::ChatAllowed {
+            message: message.clone(),
+        },
+        PluginHookEvent::SwitchIncompatible {
+            default_reconnect, ..
+        } => PluginDecision::SwitchIncompatible {
+            reconnect: *default_reconnect,
+            message: None,
+        },
+    }
+}
+
+#[partial]
+#[unconfined]
+fn hook_event_to_dispatch(
+    ev: &PluginHookEvent,
+    registered_permissions: Vec<String>,
+) -> (u64, DispatchEventMsg) {
+    match ev {
+        PluginHookEvent::PreLogin {
+            remote,
+            username,
+            protocol,
+            virtual_host,
+        } => (
+            HOOK_PRE_LOGIN,
+            DispatchEventMsg::PreLogin {
+                remote_ip: format_remote_ip_only(remote),
+                remote_port: remote.port,
+                username: username.clone(),
+                protocol: protocol.get_protocol(),
+                virtual_host: virtual_host.clone(),
+            },
+        ),
+        PluginHookEvent::PostAuthChain {
+            player: _,
+            remote,
+            profile,
+            protocol,
+            virtual_host,
+            default_server,
+            online_mode,
+            is_admin,
+            want_profile,
+            want_permissions,
+            want_login,
+            want_initial_server,
+            locale,
+            want_packs,
+            base_packs,
+        } => {
+            let mut mask: u64 = 0;
+            if *want_profile {
+                mask |= HOOK_GAME_PROFILE_REQUEST;
+            }
+            if *want_permissions {
+                mask |= HOOK_PERMISSIONS_SETUP;
+            }
+            if *want_login {
+                mask |= HOOK_LOGIN;
+            }
+            if *want_initial_server {
+                mask |= HOOK_PLAYER_CHOOSE_INITIAL_SERVER;
+            }
+            if *want_packs {
+                mask |= HOOK_PLAYER_RESOURCE_PACKS;
+            }
+            if mask == 0 {
+                mask = HOOK_POST_AUTH_MASK;
+            }
+            let (_vh, device_os, device_model, client_version, _loc) =
+                endgate_kernel::handlers::plugin::extract_client_meta(profile);
+            (
+                mask,
+                DispatchEventMsg::PostAuthChain {
+                    remote_ip: format_remote_ip_only(remote),
+                    remote_port: remote.port,
+                    virtual_host: virtual_host.clone(),
+                    protocol: protocol.get_protocol(),
+                    uuid: *profile.get_id().as_bytes(),
+                    username: String::from(profile.get_name()),
+                    xuid: String::from(profile.get_xuid()),
+                    device_os,
+                    device_model,
+                    client_version,
+                    online_mode: *online_mode,
+                    is_admin: *is_admin,
+                    default_server: default_server.clone(),
+                    want_profile: *want_profile,
+                    want_permissions: *want_permissions,
+                    want_login: *want_login,
+                    want_initial_server: *want_initial_server,
+                    registered_permissions,
+                    locale: locale.clone(),
+                    want_packs: *want_packs,
+                    base_packs: pack_plan_vec_to_wire(base_packs.as_slice()),
+                },
+            )
+        }
+        PluginHookEvent::ServerPreConnect {
+            player: _,
+            meta,
+            target_server,
+            is_initial,
+            want_packs,
+            base_packs,
+        } => {
+            let mut mask = HOOK_SERVER_PRE_CONNECT;
+            if *want_packs {
+                mask |= HOOK_PLAYER_RESOURCE_PACKS;
+            }
+            (
+                mask,
+                DispatchEventMsg::ServerPreConnect {
+                    player: hook_meta_to_snapshot(meta),
+                    target_server: target_server.clone(),
+                    is_initial: *is_initial,
+                    want_packs: *want_packs,
+                    base_packs: pack_plan_vec_to_wire(base_packs.as_slice()),
+                },
+            )
+        }
+        PluginHookEvent::KickedFromServer {
+            player: _,
+            uuid,
+            username,
+            server,
+            reason,
+            during_connect,
+            fallback_server,
+        } => (
+            HOOK_KICKED_FROM_SERVER,
+            DispatchEventMsg::KickedFromServer {
+                player_uuid: *uuid,
+                player_name: username.clone(),
+                server: server.clone(),
+                reason: reason.clone(),
+                during_connect: *during_connect,
+                fallback_server: fallback_server.clone(),
+            },
+        ),
+        PluginHookEvent::CommandExecute {
+            player,
+            console_ticket: _,
+            uuid,
+            username,
+            command_line,
+            is_proxy_command,
+        } => (
+            HOOK_COMMAND_EXECUTE,
+            DispatchEventMsg::CommandExecute {
+                source_kind: if player.is_some() { 1 } else { 0 },
+                player_uuid: *uuid,
+                player_name: username.clone(),
+                command_line: command_line.clone(),
+                is_proxy_command: *is_proxy_command,
+            },
+        ),
+        PluginHookEvent::PlayerTransfer {
+            player: _,
+            uuid,
+            username,
+            host,
+            port,
+        } => (
+            HOOK_PLAYER_TRANSFER,
+            DispatchEventMsg::PlayerTransfer {
+                player_uuid: *uuid,
+                player_name: username.clone(),
+                host: host.clone(),
+                port: *port,
+            },
+        ),
+        PluginHookEvent::PlayerChat {
+            player: _,
+            uuid,
+            username,
+            message,
+        } => (
+            HOOK_PLAYER_CHAT,
+            DispatchEventMsg::PlayerChat {
+                player_uuid: *uuid,
+                player_name: username.clone(),
+                message: message.clone(),
+            },
+        ),
+        PluginHookEvent::SwitchIncompatible {
+            player: _,
+            meta,
+            target_server,
+            previous_server,
+            reasons,
+            can_stay,
+            default_reconnect,
+        } => (
+            HOOK_SERVER_SWITCH_INCOMPATIBLE,
+            DispatchEventMsg::SwitchIncompatible {
+                player: hook_meta_to_snapshot(meta),
+                target_server: target_server.clone(),
+                previous_server: previous_server.clone(),
+                reasons: *reasons,
+                can_stay: *can_stay,
+                default_reconnect: *default_reconnect,
+            },
+        ),
+    }
+}
+
+#[partial]
+#[unconfined]
+fn notify_event_to_msg(ev: &PluginNotifyEvent) -> (u64, NotifyEventMsg) {
+    match ev {
+        PluginNotifyEvent::ConnectionHandshake {
+            remote,
+            virtual_host,
+            protocol,
+        } => (
+            HOOK_CONNECTION_HANDSHAKE,
+            NotifyEventMsg::ConnectionHandshake {
+                remote_ip: format_remote_ip_only(remote),
+                remote_port: remote.port,
+                virtual_host: virtual_host.clone(),
+                protocol: protocol.get_protocol(),
+            },
+        ),
+        PluginNotifyEvent::PostLogin {
+            player: _,
+            uuid,
+            username,
+            xuid,
+            remote,
+            virtual_host,
+            protocol,
+            device_os,
+            device_model,
+            client_version,
+            is_admin,
+            online_mode,
+            locale,
+            applied_packs,
+        } => (
+            HOOK_POST_LOGIN,
+            NotifyEventMsg::PostLogin {
+                player: PlayerSnapshotMsg {
+                    uuid: *uuid,
+                    username: username.clone(),
+                    xuid: xuid.clone(),
+                    remote_ip: format_remote_ip_only(remote),
+                    remote_port: remote.port,
+                    virtual_host: virtual_host.clone(),
+                    protocol: protocol.get_protocol(),
+                    current_server: None,
+                    device_os: *device_os,
+                    device_model: device_model.clone(),
+                    client_version: client_version.clone(),
+                    is_admin: *is_admin,
+                    online_mode: *online_mode,
+                    locale: locale.clone(),
+                    applied_packs: pack_plan_vec_to_wire(applied_packs.as_slice()),
+                    experiments: Vec::new(),
+                },
+            },
+        ),
+        PluginNotifyEvent::Disconnect {
+            player: _,
+            uuid,
+            username,
+            status,
+        } => (
+            HOOK_DISCONNECT,
+            NotifyEventMsg::Disconnect {
+                uuid: *uuid,
+                username: username.clone(),
+                login_status: *status,
+            },
+        ),
+        PluginNotifyEvent::ServerConnected {
+            player: _,
+            uuid,
+            username,
+            server,
+            previous,
+        } => (
+            HOOK_SERVER_CONNECTED,
+            NotifyEventMsg::ServerConnected {
+                uuid: *uuid,
+                username: username.clone(),
+                server: server.clone(),
+                previous_server: previous.clone(),
+            },
+        ),
+        PluginNotifyEvent::ServerPostConnect {
+            player: _,
+            uuid,
+            username,
+            server,
+            previous,
+        } => (
+            HOOK_SERVER_POST_CONNECT,
+            NotifyEventMsg::ServerPostConnect {
+                uuid: *uuid,
+                username: username.clone(),
+                server: server.clone(),
+                previous_server: previous.clone(),
+            },
+        ),
+        PluginNotifyEvent::PlayerSettingsChanged {
+            player: _,
+            uuid,
+            username,
+            view_distance,
+            locale,
+        } => (
+            HOOK_PLAYER_SETTINGS_CHANGED,
+            NotifyEventMsg::PlayerSettingsChanged {
+                uuid: *uuid,
+                username: username.clone(),
+                view_distance: *view_distance,
+                locale: locale.clone(),
+            },
+        ),
+        PluginNotifyEvent::BackendPluginMessage { .. } => (
+            HOOK_PROXY_RELOAD,
+            NotifyEventMsg::ProxyReload,
+        ),
+    }
+}
+
+impl ControlPlane {
+    #[partial]
+    #[unconfined]
+    fn new(
+        cfg: ControlPlaneConfig,
+        poller: EpollPoller,
+        wake: Arc<EventFd>,
+        unix_listen: Option<UnixListenerOs>,
+        inbox: Arc<ControlInbox>,
+        cluster: Arc<ClusterState>,
+        io: Arc<IoThreadHandle>,
+    ) -> ControlPlane {
+        ControlPlane {
+            cfg,
+            poller,
+            wake,
+            unix_listen,
+            inbox,
+            cluster,
+            io,
+            conns: Vec::new(),
+            free_slots: Vec::new(),
+            next_conn_id: 1,
+            next_session_id: 1,
+            next_req_id: 1,
+            next_rpc_ticket: 1,
+            in_flight: Vec::new(),
+            pending_rpc_console: Vec::new(),
+            shutting_down_deadline: None,
+            shutdown_ack_pending: Vec::new(),
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    fn log(&self, level: Level, msg: String) {
+        let clock = self.cluster.clock.now();
+        let unix_u = if clock.unix_s > 0 {
+            clock.unix_s as u64
+        } else {
+            0
+        };
+        self.io.submit(IoJob::Log {
+            unix_secs: unix_u,
+            thread: "ControlPlane",
+            level,
+            logger: "ControlPlane",
+            message: msg,
+        });
+    }
+
+    #[partial]
+    #[unconfined]
+    fn alloc_req_id(&mut self) -> u64 {
+        let id = self.next_req_id;
+        self.next_req_id = self.next_req_id.saturating_add(1);
+        id
+    }
+
+    #[partial]
+    #[unconfined]
+    fn run(&mut self) {
+        let mut events = [EpollEvent::new(0, 0); 64];
+        loop {
+            let ready = match self.poller.wait(&mut events, Some(POLL_TICK_MS)) {
+                Ok(n) => n,
+                Err(_) => 0,
+            };
+            let now_ms = self.cluster.clock.now().mono_ms;
+
+            let mut i: usize = 0;
+            while i < ready && i < events.len() {
+                let ev = events[i];
+                if ev.token == CP_TOK_WAKE {
+                    let _ = self.wake.drain();
+                    self.drain_inbox(now_ms);
+                } else if ev.token == CP_TOK_UNIX_LISTEN {
+                    self.accept_unix(now_ms);
+                } else if ev.token >= CP_TOK_CONN_BASE {
+                    let slot = (ev.token - CP_TOK_CONN_BASE) as usize;
+                    self.on_conn_ready(slot, ev.events, now_ms);
+                }
+                i += 1;
+            }
+
+            self.drain_inbox(now_ms);
+            self.sweep_timeouts(now_ms);
+
+            if let Some(dl) = self.shutting_down_deadline {
+                if self.shutdown_ack_pending.is_empty() || now_ms >= dl {
+                    break;
+                }
+            }
+        }
+        self.teardown();
+    }
+
+    #[partial]
+    #[unconfined]
+    fn teardown(&mut self) {
+        self.cluster.set_subscribed_events(0);
+        let mut i: usize = 0;
+        while i < self.conns.len() {
+            if let Some(mut c) = self.conns[i].take() {
+                let _ = c.flush_tx();
+                let _ = self.poller.delete(c.stream.raw_fd());
+                c.stream.close();
+            }
+            i += 1;
+        }
+        if let Some(mut ul) = self.unix_listen.take() {
+            let _ = self.poller.delete(ul.raw_fd());
+            ul.close();
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    fn alloc_slot(&mut self) -> usize {
+        if let Some(idx) = self.free_slots.pop() {
+            if idx < self.conns.len() && self.conns[idx].is_none() {
+                return idx;
+            }
+        }
+        let idx = self.conns.len();
+        self.conns.push(None);
+        idx
+    }
+
+    #[partial]
+    #[unconfined]
+    fn accept_unix(&mut self, now_ms: u64) {
+        let mut accepted: VecDeque<TcpStreamOs> = VecDeque::new();
+        if let Some(ref ul) = self.unix_listen {
+            let mut g: usize = 0;
+            while g < 32 {
+                g += 1;
+                match ul.accept() {
+                    Ok(stream) => accepted.push_back(stream),
+                    Err(e) => {
+                        if e == EINTR {
+                            continue;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        while let Some(s) = accepted.pop_front() {
+            self.register_accepted(s, now_ms);
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    fn register_accepted(&mut self, mut stream: TcpStreamOs, now_ms: u64) {
+        if self.shutting_down_deadline.is_some() {
+            stream.close();
+            return;
+        }
+        let mut active: usize = 0;
+        let mut i: usize = 0;
+        while i < self.conns.len() {
+            if self.conns[i].is_some() {
+                active = active.saturating_add(1);
+            }
+            i += 1;
+        }
+        if active >= MAX_CONTROL_CONNS {
+            stream.close();
+            return;
+        }
+        let mut server_nonce = [0u8; 32];
+        if !fill_random_bytes(&mut server_nonce) {
+            stream.close();
+            return;
+        }
+        let slot = self.alloc_slot();
+        if slot >= self.conns.len() {
+            stream.close();
+            return;
+        }
+        let tok = CP_TOK_CONN_BASE + (slot as u64);
+        if self
+            .poller
+            .add(stream.raw_fd(), EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLET, tok)
+            .is_err()
+        {
+            stream.close();
+            self.free_slots.push(slot);
+            return;
+        }
+        let conn_id = self.next_conn_id;
+        self.next_conn_id = self.next_conn_id.saturating_add(1);
+        let hello = ServerHelloMsg {
+            version: EGCP_VERSION,
+            server_nonce,
+            auth_methods: AUTH_METHOD_LOCAL_PEER | AUTH_METHOD_HMAC_SHA256,
+            proxy_version: String::from(PROXY_VERSION_STR),
+        };
+        let mut conn = ControlConn {
+            id: conn_id,
+            stream,
+            auth: AuthState::AwaitingAuth {
+                server_nonce,
+                deadline_ms: now_ms.saturating_add(AUTH_TIMEOUT_MS),
+            },
+            reader: FrameReader::new(),
+            tx_queue: VecDeque::new(),
+            tx_head_off: 0,
+            tx_bytes: 0,
+            last_rx_ms: now_ms,
+            last_ping_ms: now_ms,
+            closing: false,
+            plugins: Vec::new(),
+            subscriptions: Vec::new(),
+            commands: Vec::new(),
+            channels: Vec::new(),
+            sent_init_notify: false,
+        };
+        let _ = conn.enqueue_frame(MSG_SERVER_HELLO, 0, 0, hello.encode().as_slice());
+        if !conn.flush_tx() {
+            let _ = self.poller.delete(conn.stream.raw_fd());
+            conn.stream.close();
+            self.free_slots.push(slot);
+            return;
+        }
+        self.conns[slot] = Some(conn);
+    }
+
+    #[partial]
+    #[unconfined]
+    fn find_slot_by_id(&self, conn_id: u64) -> Option<usize>
+        ensures {
+            elim result [
+              | Some idx ↦ idx < length self.now.conns
+              | None ↦ ⊤
+            ]
+        }
+    {
+        let mut i: usize = 0;
+        while i < self.conns.len() {
+            if let Some(ref c) = self.conns[i] {
+                if c.id == conn_id {
+                    return Some(i);
+                }
+            }
+            i += 1;
+        }
+        None
+    }
+
+    #[partial]
+    #[unconfined]
+    fn send_to_conn_id(&mut self, conn_id: u64, msg_type: u16, flags: u8, req_id: u64, payload: &[u8]) -> bool {
+        let Some(slot) = self.find_slot_by_id(conn_id) else {
+            return false;
+        };
+        let Some(mut conn) = self.conns[slot].take() else {
+            return false;
+        };
+        let ok = conn.enqueue_frame(msg_type, flags, req_id, payload) && conn.flush_tx();
+        if ok {
+            self.conns[slot] = Some(conn);
+            true
+        } else {
+            self.close_conn_at(slot, conn);
+            false
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    fn close_conn_at(&mut self, slot: usize, mut conn: ControlConn) {
+        let conn_id = conn.id;
+        let auth_client = match &conn.auth {
+            AuthState::Authenticated { client_id, .. } => Some(client_id.clone()),
+            _ => None,
+        };
+        let had_subs = !conn.subscriptions.is_empty();
+        let had_cmds = !conn.commands.is_empty();
+        let had_plugins = !conn.plugins.is_empty();
+        let _ = self.poller.delete(conn.stream.raw_fd());
+        conn.stream.close();
+        if slot < self.conns.len() {
+            self.conns[slot] = None;
+            self.free_slots.push(slot);
+        }
+        if had_subs {
+            self.recompute_subscriptions();
+        }
+        if had_cmds {
+            self.recompute_commands();
+        }
+        if had_plugins {
+            self.recompute_plugins();
+        }
+        self.remove_shutdown_pending(conn_id);
+        if let Some(cid) = auth_client {
+            let mut detail = String::from("client=");
+            detail.push_str(cid.as_str());
+            self.cluster
+                .record_event(-1, BlackboxKind::Control, "client_disconnect", detail);
+        }
+        self.on_conn_disconnected(conn_id);
+    }
+
+    #[partial]
+    #[unconfined]
+    fn remove_shutdown_pending(&mut self, conn_id: u64) {
+        let mut kept: Vec<u64> = Vec::with_capacity(self.shutdown_ack_pending.len());
+        let mut i: usize = 0;
+        while i < self.shutdown_ack_pending.len() {
+            if self.shutdown_ack_pending[i] != conn_id {
+                kept.push(self.shutdown_ack_pending[i]);
+            }
+            i += 1;
+        }
+        self.shutdown_ack_pending = kept;
+    }
+
+    #[partial]
+    #[unconfined]
+    fn recompute_subscriptions(&self) {
+        let mut mask: u64 = 0;
+        let mut i: usize = 0;
+        while i < self.conns.len() {
+            if let Some(ref c) = self.conns[i] {
+                if c.is_plugin_conn() {
+                    let mut j: usize = 0;
+                    while j < c.subscriptions.len() {
+                        mask |= c.subscriptions[j].0;
+                        j += 1;
+                    }
+                }
+            }
+            i += 1;
+        }
+        self.cluster.set_subscribed_events(mask);
+    }
+
+    #[partial]
+    #[unconfined]
+    fn recompute_plugins(&self) {
+        let mut list: Vec<PluginInfoSummary> = Vec::new();
+        let mut i: usize = 0;
+        while i < self.conns.len() {
+            if let Some(ref c) = self.conns[i] {
+                if c.is_plugin_conn() {
+                    let mut j: usize = 0;
+                    while j < c.plugins.len() {
+                        let meta = &c.plugins[j];
+                        let mut dup = false;
+                        let mut k: usize = 0;
+                        while k < list.len() {
+                            if list[k].id == meta.id {
+                                dup = true;
+                                break;
+                            }
+                            k += 1;
+                        }
+                        if !dup {
+                            list.push(PluginInfoSummary {
+                                id: meta.id.clone(),
+                                name: meta.name.clone(),
+                                version: meta.version.clone(),
+                                authors: meta.authors.clone(),
+                            });
+                        }
+                        j += 1;
+                    }
+                }
+            }
+            i += 1;
+        }
+        self.cluster.set_plugins(list);
+    }
+
+    #[partial]
+    #[unconfined]
+    fn recompute_commands(&self) {
+        let mut decls: Vec<PluginCommandDecl> = Vec::new();
+        let mut perms: Vec<String> = Vec::new();
+        let mut i: usize = 0;
+        while i < self.conns.len() {
+            if let Some(ref c) = self.conns[i] {
+                if c.is_plugin_conn() {
+                    let mut j: usize = 0;
+                    while j < c.commands.len() {
+                        decls.push(convert_cmd_decl(&c.commands[j]));
+                        if let Some(ref p) = c.commands[j].permission {
+                            if !p.is_empty() {
+                                let mut dup = false;
+                                let mut k: usize = 0;
+                                while k < perms.len() {
+                                    if perms[k] == *p {
+                                        dup = true;
+                                        break;
+                                    }
+                                    k += 1;
+                                }
+                                if !dup {
+                                    perms.push(p.clone());
+                                }
+                            }
+                        }
+                        j += 1;
+                    }
+                }
+            }
+            i += 1;
+        }
+        self.cluster.set_plugin_commands(decls, perms);
+    }
+
+    #[partial]
+    #[unconfined]
+    fn on_conn_ready(&mut self, slot: usize, events: u32, now_ms: u64) {
+        if slot >= self.conns.len() {
+            return;
+        }
+        let Some(mut conn) = self.conns[slot].take() else {
+            return;
+        };
+        let mut dead = false;
+        let mut frames: Vec<Frame> = Vec::new();
+        let mut buf = [0u8; 8192];
+        let mut rg: usize = 0;
+        while rg < MAX_IO_STEPS {
+            rg += 1;
+            match conn.stream.read(&mut buf) {
+                Ok(0) => {
+                    dead = true;
+                    break;
+                }
+                Ok(n) => {
+                    let lim = if n <= buf.len() { n } else { buf.len() };
+                    conn.last_rx_ms = now_ms;
+                    conn.reader.push_bytes(&buf[0..lim]);
+                    let mut fg: usize = 0;
+                    while fg < 64 {
+                        fg += 1;
+                        match conn.reader.next_frame() {
+                            Ok(Some(f)) => frames.push(f),
+                            Ok(None) => break,
+                            Err(_) => {
+                                dead = true;
+                                break;
+                            }
+                        }
+                    }
+                    if dead {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    if e == EAGAIN {
+                        break;
+                    }
+                    if e == EINTR {
+                        continue;
+                    }
+                    dead = true;
+                    break;
+                }
+            }
+        }
+        if (events & (EPOLLERR | EPOLLHUP)) != 0 {
+            dead = true;
+        }
+        let conn_id = conn.id;
+        if !dead && !conn.flush_tx() {
+            dead = true;
+        }
+        if dead && frames.is_empty() {
+            self.close_conn_at(slot, conn);
+            return;
+        }
+        self.conns[slot] = Some(conn);
+
+        let mut fi: usize = 0;
+        while fi < frames.len() {
+            let f = core::mem::replace(
+                &mut frames[fi],
+                Frame {
+                    header: endgate_control::FrameHeader {
+                        payload_len: 0,
+                        msg_type: 0,
+                        flags: 0,
+                        version: EGCP_VERSION,
+                        req_id: 0,
+                    },
+                    payload: Vec::new(),
+                },
+            );
+            self.handle_frame(conn_id, f, now_ms);
+            fi += 1;
+        }
+
+        if dead || (events & EPOLLRDHUP) != 0 {
+            if let Some(s2) = self.find_slot_by_id(conn_id) {
+                if let Some(c2) = self.conns[s2].take() {
+                    self.close_conn_at(s2, c2);
+                }
+            }
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    fn handle_frame(&mut self, conn_id: u64, frame: Frame, now_ms: u64) {
+        let Some(slot) = self.find_slot_by_id(conn_id) else {
+            return;
+        };
+        let Some(mut conn) = self.conns[slot].take() else {
+            return;
+        };
+        let msg_type = frame.header.msg_type;
+        let req_id = frame.header.req_id;
+
+        if !conn.auth.accepts_client_msg(msg_type) {
+            let mut detail = String::from("msg_type=");
+            endgate_formats::push_u64_dec(&mut detail, msg_type as u64);
+            self.cluster
+                .record_event(-1, BlackboxKind::Control, "egcp_unauth", detail);
+            self.io
+                .maybe_auto_dump(&*self.cluster, now_ms, "egcp_auth_fail");
+            let err = ErrorPayloadMsg {
+                code: 403,
+                message: String::from("not authenticated"),
+            };
+            let _ = conn.enqueue_frame(MSG_AUTH_ERR, FLAG_ERROR, req_id, err.encode().as_slice());
+            conn.closing = true;
+            let _ = conn.flush_tx();
+            self.close_conn_at(slot, conn);
+            return;
+        }
+
+        if msg_type == MSG_GOODBYE {
+            self.close_conn_at(slot, conn);
+            return;
+        }
+        if msg_type == MSG_PING {
+            let _ = conn.enqueue_frame(MSG_PONG, 0, req_id, frame.payload.as_slice());
+            if conn.flush_tx() {
+                self.conns[slot] = Some(conn);
+            } else {
+                self.close_conn_at(slot, conn);
+            }
+            return;
+        }
+        if msg_type == MSG_PONG {
+            self.conns[slot] = Some(conn);
+            return;
+        }
+
+        if msg_type == MSG_CLIENT_AUTH {
+            let server_nonce = match conn.auth {
+                AuthState::AwaitingAuth { server_nonce, .. } => server_nonce,
+                _ => {
+                    self.close_conn_at(slot, conn);
+                    return;
+                }
+            };
+            let Some(auth_req) = ClientAuthMsg::decode(frame.payload.as_slice()) else {
+                let err = ErrorPayloadMsg {
+                    code: 400,
+                    message: String::from("malformed ClientAuth"),
+                };
+                let _ =
+                    conn.enqueue_frame(MSG_AUTH_ERR, FLAG_ERROR, req_id, err.encode().as_slice());
+                conn.closing = true;
+                let _ = conn.flush_tx();
+                self.close_conn_at(slot, conn);
+                return;
+            };
+            let Some(role) = ClientRole::from_u8(auth_req.role) else {
+                let err = ErrorPayloadMsg {
+                    code: 400,
+                    message: String::from("invalid client role"),
+                };
+                let _ =
+                    conn.enqueue_frame(MSG_AUTH_ERR, FLAG_ERROR, req_id, err.encode().as_slice());
+                conn.closing = true;
+                let _ = conn.flush_tx();
+                self.close_conn_at(slot, conn);
+                return;
+            };
+            let (authed, hmac_secret): (bool, Option<[u8; 32]>) = match self.cfg.managed_token {
+                Some(tok) => {
+                    if auth_req.auth_method == AUTH_METHOD_HMAC_SHA256
+                        && verify_client_hmac(
+                            tok.as_slice(),
+                            auth_req.role,
+                            auth_req.client_id.as_str(),
+                            &server_nonce,
+                            &auth_req.client_nonce,
+                            auth_req.proof.as_slice(),
+                        )
+                    {
+                        (true, Some(tok))
+                    } else {
+                        (false, None)
+                    }
+                }
+                None => {
+                    if auth_req.auth_method == AUTH_METHOD_LOCAL_PEER {
+                        (true, None)
+                    } else {
+                        (false, None)
+                    }
+                }
+            };
+            if !authed {
+                let mut detail = String::from("client=");
+                detail.push_str(auth_req.client_id.as_str());
+                self.cluster
+                    .record_event(-1, BlackboxKind::Control, "egcp_auth_fail", detail);
+                self.io
+                    .maybe_auto_dump(&*self.cluster, now_ms, "egcp_auth_fail");
+                let err = ErrorPayloadMsg {
+                    code: 401,
+                    message: String::from("authentication failed"),
+                };
+                let _ =
+                    conn.enqueue_frame(MSG_AUTH_ERR, FLAG_ERROR, req_id, err.encode().as_slice());
+                conn.closing = true;
+                let _ = conn.flush_tx();
+                self.close_conn_at(slot, conn);
+                return;
+            }
+            let session_id = self.next_session_id;
+            self.next_session_id = self.next_session_id.saturating_add(1);
+            let server_proof = match hmac_secret {
+                Some(secret_ok) => compute_server_hmac(
+                    secret_ok.as_slice(),
+                    session_id,
+                    &auth_req.client_nonce,
+                    &server_nonce,
+                ),
+                None => [0u8; 32],
+            };
+            conn.auth = AuthState::Authenticated {
+                session_id,
+                role,
+                client_id: auth_req.client_id.clone(),
+            };
+            let ok_msg = AuthOkMsg {
+                session_id,
+                server_proof,
+                capabilities: 1,
+            };
+            let _ = conn.enqueue_frame(MSG_AUTH_OK, 0, req_id, ok_msg.encode().as_slice());
+            let mut lm = String::from("Control client authenticated: ");
+            lm.push_str(auth_req.client_id.as_str());
+            self.log(Level::Info, lm);
+            if conn.flush_tx() {
+                self.conns[slot] = Some(conn);
+            } else {
+                self.close_conn_at(slot, conn);
+            }
+            return;
+        }
+
+        let is_plugin = conn.is_plugin_conn();
+        self.conns[slot] = Some(conn);
+
+        if msg_type == MSG_PLUGIN_REGISTER && is_plugin {
+            if let Some(meta) = PluginMetaMsg::decode(frame.payload.as_slice()) {
+                if let Some(s) = self.find_slot_by_id(conn_id) {
+                    if let Some(ref mut c) = self.conns[s] {
+                        let mut found = false;
+                        let mut i: usize = 0;
+                        while i < c.plugins.len() {
+                            if c.plugins[i].id == meta.id {
+                                c.plugins[i] = meta.clone();
+                                found = true;
+                                break;
+                            }
+                            i += 1;
+                        }
+                        if !found {
+                            c.plugins.push(meta);
+                        }
+                    }
+                }
+                self.recompute_plugins();
+                let _ = self.send_to_conn_id(
+                    conn_id,
+                    MSG_RPC_RESPONSE,
+                    0,
+                    req_id,
+                    write_bool_resp(true).as_slice(),
+                );
+            }
+            return;
+        }
+
+        if msg_type == MSG_PLUGIN_UNREGISTER && is_plugin {
+            if let Some(u) = UnregisterCommandMsg::decode(frame.payload.as_slice()) {
+                if let Some(s) = self.find_slot_by_id(conn_id) {
+                    if let Some(ref mut c) = self.conns[s] {
+                        let mut kept: Vec<PluginMetaMsg> = Vec::with_capacity(c.plugins.len());
+                        let mut i: usize = 0;
+                        while i < c.plugins.len() {
+                            if c.plugins[i].id != u.name {
+                                kept.push(c.plugins[i].clone());
+                            }
+                            i += 1;
+                        }
+                        c.plugins = kept;
+                    }
+                }
+                self.recompute_plugins();
+                let _ = self.send_to_conn_id(
+                    conn_id,
+                    MSG_RPC_RESPONSE,
+                    0,
+                    req_id,
+                    write_bool_resp(true).as_slice(),
+                );
+            }
+            return;
+        }
+
+        if msg_type == MSG_SUBSCRIBE_EVENTS && is_plugin {
+            if let Some(sub) = SubscribeEventsMsg::decode(frame.payload.as_slice()) {
+                let mut send_init = false;
+                let mut send_bound = false;
+                if let Some(s) = self.find_slot_by_id(conn_id) {
+                    if let Some(ref mut c) = self.conns[s] {
+                        c.subscriptions.clear();
+                        let mut i: usize = 0;
+                        while i < sub.entries.len() {
+                            c.subscriptions
+                                .push((sub.entries[i].event_bit, sub.entries[i].order));
+                            i += 1;
+                        }
+                        if !c.sent_init_notify {
+                            c.sent_init_notify = true;
+                            if c.subscribed_order(HOOK_PROXY_INIT).is_some() {
+                                send_init = true;
+                            }
+                            if c.subscribed_order(HOOK_LISTENER_BOUND).is_some() {
+                                send_bound = true;
+                            }
+                        }
+                    }
+                }
+                self.recompute_subscriptions();
+                let _ = self.send_to_conn_id(
+                    conn_id,
+                    MSG_RPC_RESPONSE,
+                    0,
+                    req_id,
+                    write_bool_resp(true).as_slice(),
+                );
+                if send_init {
+                    let p = NotifyEventMsg::ProxyInitialize.encode();
+                    let _ = self.send_to_conn_id(conn_id, MSG_NOTIFY_EVENT, 0, 0, p.as_slice());
+                }
+                if send_bound {
+                    let p = NotifyEventMsg::ListenerBound {
+                        address: self.cfg.local_bind_str.clone(),
+                        protocol: String::from("nethernet"),
+                    }
+                    .encode();
+                    let _ = self.send_to_conn_id(conn_id, MSG_NOTIFY_EVENT, 0, 0, p.as_slice());
+                }
+            }
+            return;
+        }
+
+        if msg_type == MSG_REGISTER_COMMAND && is_plugin {
+            if let Some(cmd) = RegisterCommandMsg::decode(frame.payload.as_slice()) {
+                if let Some(s) = self.find_slot_by_id(conn_id) {
+                    if let Some(ref mut c) = self.conns[s] {
+                        let mut found = false;
+                        let mut i: usize = 0;
+                        while i < c.commands.len() {
+                            if eq_ci(c.commands[i].name.as_bytes(), cmd.name.as_bytes()) {
+                                c.commands[i] = cmd.clone();
+                                found = true;
+                                break;
+                            }
+                            i += 1;
+                        }
+                        if !found {
+                            c.commands.push(cmd);
+                        }
+                    }
+                }
+                self.recompute_commands();
+                let _ = self.send_to_conn_id(
+                    conn_id,
+                    MSG_RPC_RESPONSE,
+                    0,
+                    req_id,
+                    write_bool_resp(true).as_slice(),
+                );
+            }
+            return;
+        }
+
+        if msg_type == MSG_UNREGISTER_COMMAND && is_plugin {
+            if let Some(u) = UnregisterCommandMsg::decode(frame.payload.as_slice()) {
+                if let Some(s) = self.find_slot_by_id(conn_id) {
+                    if let Some(ref mut c) = self.conns[s] {
+                        let mut kept: Vec<RegisterCommandMsg> =
+                            Vec::with_capacity(c.commands.len());
+                        let mut i: usize = 0;
+                        while i < c.commands.len() {
+                            if !eq_ci(c.commands[i].name.as_bytes(), u.name.as_bytes()) {
+                                kept.push(c.commands[i].clone());
+                            }
+                            i += 1;
+                        }
+                        c.commands = kept;
+                    }
+                }
+                self.recompute_commands();
+                let _ = self.send_to_conn_id(
+                    conn_id,
+                    MSG_RPC_RESPONSE,
+                    0,
+                    req_id,
+                    write_bool_resp(true).as_slice(),
+                );
+            }
+            return;
+        }
+
+        if msg_type == MSG_REGISTER_CHANNELS && is_plugin {
+            if let Some(rc) = RegisterChannelsMsg::decode(frame.payload.as_slice()) {
+                if let Some(s) = self.find_slot_by_id(conn_id) {
+                    if let Some(ref mut c) = self.conns[s] {
+                        let mut i: usize = 0;
+                        while i < rc.channels.len() {
+                            let ch = &rc.channels[i];
+                            let mut dup = false;
+                            let mut j: usize = 0;
+                            while j < c.channels.len() {
+                                if eq_ci(c.channels[j].as_bytes(), ch.as_bytes()) {
+                                    dup = true;
+                                    break;
+                                }
+                                j += 1;
+                            }
+                            if !dup {
+                                c.channels.push(ch.clone());
+                            }
+                            i += 1;
+                        }
+                    }
+                }
+                let _ = self.send_to_conn_id(
+                    conn_id,
+                    MSG_RPC_RESPONSE,
+                    0,
+                    req_id,
+                    write_bool_resp(true).as_slice(),
+                );
+            }
+            return;
+        }
+
+        if msg_type == MSG_UNREGISTER_CHANNELS && is_plugin {
+            if let Some(rc) = RegisterChannelsMsg::decode(frame.payload.as_slice()) {
+                if let Some(s) = self.find_slot_by_id(conn_id) {
+                    if let Some(ref mut c) = self.conns[s] {
+                        let mut kept: Vec<String> = Vec::with_capacity(c.channels.len());
+                        let mut i: usize = 0;
+                        while i < c.channels.len() {
+                            let mut rm = false;
+                            let mut j: usize = 0;
+                            while j < rc.channels.len() {
+                                if eq_ci(c.channels[i].as_bytes(), rc.channels[j].as_bytes()) {
+                                    rm = true;
+                                    break;
+                                }
+                                j += 1;
+                            }
+                            if !rm {
+                                kept.push(c.channels[i].clone());
+                            }
+                            i += 1;
+                        }
+                        c.channels = kept;
+                    }
+                }
+                let _ = self.send_to_conn_id(
+                    conn_id,
+                    MSG_RPC_RESPONSE,
+                    0,
+                    req_id,
+                    write_bool_resp(true).as_slice(),
+                );
+            }
+            return;
+        }
+
+        if msg_type == MSG_EVENT_DECISION && is_plugin {
+            if let Some(dec) = EventDecisionMsg::decode(frame.payload.as_slice()) {
+                self.on_event_decision(req_id, dec);
+            }
+            return;
+        }
+        if msg_type == MSG_PING_DECISION && is_plugin {
+            if let Some(ping) = ServerPingMsg::decode(frame.payload.as_slice()) {
+                self.on_ping_decision(req_id, ping);
+            }
+            return;
+        }
+        if msg_type == MSG_COMMAND_DECISION && is_plugin {
+            if let Some(cmd_dec) = CommandDecisionMsg::decode(frame.payload.as_slice()) {
+                self.on_command_decision(req_id, cmd_dec);
+            }
+            return;
+        }
+        if msg_type == MSG_PLUGIN_MESSAGE_DECISION && is_plugin {
+            if let Some(pm_dec) = PluginMessageDecisionMsg::decode(frame.payload.as_slice()) {
+                self.on_plugin_message_decision(req_id, pm_dec);
+            }
+            return;
+        }
+        if msg_type == MSG_SHUTDOWN_ACK && is_plugin {
+            self.remove_shutdown_pending(conn_id);
+            return;
+        }
+
+        if msg_type >= 0x0300 && msg_type < 0x033F && is_plugin {
+            self.handle_rpc(conn_id, msg_type, req_id, frame.payload.as_slice());
+            return;
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    fn handle_rpc(
+        &mut self,
+        conn_id: u64,
+        msg_type: u16,
+        req_id: u64,
+        payload: &[u8],
+    ) {
+        match msg_type {
+            MSG_RPC_GET_PROXY_INFO => {
+                let info = self.cluster.proxy_info_snapshot(self.cfg.local_bind_str.clone());
+                let _ = self.send_to_conn_id(
+                    conn_id,
+                    MSG_RPC_RESPONSE,
+                    0,
+                    req_id,
+                    info.encode().as_slice(),
+                );
+            }
+            MSG_RPC_GET_ALL_PLAYERS => {
+                let all = self.cluster.all_players_snapshot();
+                let mut snaps: Vec<PlayerSnapshotMsg> = Vec::with_capacity(all.len());
+                let mut i: usize = 0;
+                while i < all.len() {
+                    snaps.push(global_player_to_snapshot(&all[i]));
+                    i += 1;
+                }
+                let resp = encode_player_list(snaps.as_slice());
+                let _ = self.send_to_conn_id(
+                    conn_id,
+                    MSG_RPC_RESPONSE,
+                    0,
+                    req_id,
+                    resp.as_slice(),
+                );
+            }
+            MSG_RPC_GET_PLAYER => {
+                let found = match PlayerLookupReq::decode(payload) {
+                    Some(req) => match req.by_uuid {
+                        Some(u) => self.cluster.find_player_by_uuid(u),
+                        None => match req.by_name {
+                            Some(ref n) => self.cluster.find_player_by_name(n.as_str()),
+                            None => None,
+                        },
+                    },
+                    None => None,
+                };
+                let snap = match found {
+                    Some(gp) => Some(global_player_to_snapshot(&gp)),
+                    None => None,
+                };
+                let resp = encode_opt_player(&snap);
+                let _ = self.send_to_conn_id(
+                    conn_id,
+                    MSG_RPC_RESPONSE,
+                    0,
+                    req_id,
+                    resp.as_slice(),
+                );
+            }
+            MSG_RPC_GET_ALL_SERVERS => {
+                let raw = self.cluster.all_servers_snapshot();
+                let mut list: Vec<ServerSnapshotMsg> = Vec::with_capacity(raw.len());
+                let mut i: usize = 0;
+                while i < raw.len() {
+                    list.push(ServerSnapshotMsg {
+                        name: raw[i].0.clone(),
+                        address: raw[i].1.clone(),
+                        players: raw[i].2.clone(),
+                        backend_connected: raw[i].3,
+                    });
+                    i += 1;
+                }
+                let resp = encode_server_list(list.as_slice());
+                let _ = self.send_to_conn_id(
+                    conn_id,
+                    MSG_RPC_RESPONSE,
+                    0,
+                    req_id,
+                    resp.as_slice(),
+                );
+            }
+            MSG_RPC_GET_SERVER => {
+                let found = match UnregisterServerReq::decode(payload) {
+                    Some(req) => match self.cluster.server_snapshot(req.name.as_str()) {
+                        Some((name, address, players, backend_connected)) => {
+                            Some(ServerSnapshotMsg {
+                                name,
+                                address,
+                                players,
+                                backend_connected,
+                            })
+                        }
+                        None => None,
+                    },
+                    None => None,
+                };
+                let resp = encode_opt_server(&found);
+                let _ = self.send_to_conn_id(
+                    conn_id,
+                    MSG_RPC_RESPONSE,
+                    0,
+                    req_id,
+                    resp.as_slice(),
+                );
+            }
+            MSG_RPC_REGISTER_SERVER => {
+                let ok = match RegisterServerReq::decode(payload) {
+                    Some(req) => {
+                        let res = self
+                            .cluster
+                            .register_dynamic_server(req.name.clone(), req.address.clone());
+                        if res {
+                            self.broadcast_notify(
+                                HOOK_SERVER_REGISTERED,
+                                &NotifyEventMsg::ServerRegistered {
+                                    name: req.name,
+                                    address: req.address,
+                                },
+                            );
+                        }
+                        res
+                    }
+                    None => false,
+                };
+                let _ = self.send_to_conn_id(
+                    conn_id,
+                    MSG_RPC_RESPONSE,
+                    0,
+                    req_id,
+                    write_bool_resp(ok).as_slice(),
+                );
+            }
+            MSG_RPC_UNREGISTER_SERVER => {
+                let ok = match UnregisterServerReq::decode(payload) {
+                    Some(req) => match self.cluster.unregister_dynamic_server(req.name.as_str()) {
+                        Some(old_addr) => {
+                            self.broadcast_notify(
+                                HOOK_SERVER_UNREGISTERED,
+                                &NotifyEventMsg::ServerUnregistered {
+                                    name: req.name,
+                                    address: old_addr,
+                                },
+                            );
+                            true
+                        }
+                        None => false,
+                    },
+                    None => false,
+                };
+                let _ = self.send_to_conn_id(
+                    conn_id,
+                    MSG_RPC_RESPONSE,
+                    0,
+                    req_id,
+                    write_bool_resp(ok).as_slice(),
+                );
+            }
+            MSG_RPC_PING_SERVER => {
+                let ping = match PingServerReq::decode(payload) {
+                    Some(req) => match self.cluster.cached_ping_for(req.name.as_str()) {
+                        Some(p) => Some(server_ping_to_msg(&p)),
+                        None => None,
+                    },
+                    None => None,
+                };
+                let resp = encode_opt_ping(&ping);
+                let _ = self.send_to_conn_id(
+                    conn_id,
+                    MSG_RPC_RESPONSE,
+                    0,
+                    req_id,
+                    resp.as_slice(),
+                );
+            }
+            MSG_RPC_PLAYER_SEND_MESSAGE => {
+                let ok = match PlayerSendMessageReq::decode(payload) {
+                    Some(req) => match self.cluster.find_player_by_uuid(req.uuid) {
+                        Some(gp) => {
+                            self.cluster.post_shard(
+                                gp.shard,
+                                ShardMsg::PluginCommand(PluginAdminCommand::SendMessage {
+                                    player: gp.player,
+                                    message: req.message,
+                                }),
+                            );
+                            true
+                        }
+                        None => false,
+                    },
+                    None => false,
+                };
+                let _ = self.send_to_conn_id(
+                    conn_id,
+                    MSG_RPC_RESPONSE,
+                    0,
+                    req_id,
+                    write_bool_resp(ok).as_slice(),
+                );
+            }
+            MSG_RPC_PLAYER_SEND_TITLE => {
+                let ok = match PlayerSendTitleReq::decode(payload) {
+                    Some(req) => match self.cluster.find_player_by_uuid(req.uuid) {
+                        Some(gp) => {
+                            self.cluster.post_shard(
+                                gp.shard,
+                                ShardMsg::PluginCommand(PluginAdminCommand::SendTitle {
+                                    player: gp.player,
+                                    title: req.title,
+                                    subtitle: req.subtitle,
+                                    fade_in: req.fade_in,
+                                    stay: req.stay,
+                                    fade_out: req.fade_out,
+                                }),
+                            );
+                            true
+                        }
+                        None => false,
+                    },
+                    None => false,
+                };
+                let _ = self.send_to_conn_id(
+                    conn_id,
+                    MSG_RPC_RESPONSE,
+                    0,
+                    req_id,
+                    write_bool_resp(ok).as_slice(),
+                );
+            }
+            MSG_RPC_PLAYER_SEND_ACTION_BAR => {
+                let ok = match PlayerSendActionBarReq::decode(payload) {
+                    Some(req) => match self.cluster.find_player_by_uuid(req.uuid) {
+                        Some(gp) => {
+                            self.cluster.post_shard(
+                                gp.shard,
+                                ShardMsg::PluginCommand(PluginAdminCommand::SendActionBar {
+                                    player: gp.player,
+                                    message: req.message,
+                                }),
+                            );
+                            true
+                        }
+                        None => false,
+                    },
+                    None => false,
+                };
+                let _ = self.send_to_conn_id(
+                    conn_id,
+                    MSG_RPC_RESPONSE,
+                    0,
+                    req_id,
+                    write_bool_resp(ok).as_slice(),
+                );
+            }
+            MSG_RPC_PLAYER_DISCONNECT => {
+                let ok = match PlayerDisconnectReq::decode(payload) {
+                    Some(req) => match self.cluster.find_player_by_uuid(req.uuid) {
+                        Some(gp) => {
+                            self.cluster.post_shard(
+                                gp.shard,
+                                ShardMsg::PluginCommand(PluginAdminCommand::DisconnectPlayer {
+                                    player: gp.player,
+                                    reason: req.message,
+                                }),
+                            );
+                            true
+                        }
+                        None => false,
+                    },
+                    None => false,
+                };
+                let _ = self.send_to_conn_id(
+                    conn_id,
+                    MSG_RPC_RESPONSE,
+                    0,
+                    req_id,
+                    write_bool_resp(ok).as_slice(),
+                );
+            }
+            MSG_RPC_PLAYER_CONNECT_SERVER => {
+                let resp = match PlayerConnectServerReq::decode(payload) {
+                    Some(req) => match self.cluster.find_player_by_uuid(req.uuid) {
+                        None => PlayerConnectServerResp {
+                            status: 4,
+                            reason: String::from("player not found"),
+                        },
+                        Some(gp) => {
+                            let same = match gp.server {
+                                Some(ref cur) => eq_ci(cur.as_bytes(), req.server.as_bytes()),
+                                None => false,
+                            };
+                            if same {
+                                PlayerConnectServerResp {
+                                    status: 1,
+                                    reason: String::from("already connected"),
+                                }
+                            } else if self.cluster.server_snapshot(req.server.as_str()).is_none() {
+                                PlayerConnectServerResp {
+                                    status: 4,
+                                    reason: String::from("server not found"),
+                                }
+                            } else {
+                                self.cluster.post_shard(
+                                    gp.shard,
+                                    ShardMsg::PluginCommand(PluginAdminCommand::SwitchPlayer {
+                                        player: gp.player,
+                                        server: req.server,
+                                    }),
+                                );
+                                PlayerConnectServerResp {
+                                    status: 0,
+                                    reason: String::new(),
+                                }
+                            }
+                        }
+                    },
+                    None => PlayerConnectServerResp {
+                        status: 4,
+                        reason: String::from("malformed request"),
+                    },
+                };
+                let _ = self.send_to_conn_id(
+                    conn_id,
+                    MSG_RPC_RESPONSE,
+                    0,
+                    req_id,
+                    resp.encode().as_slice(),
+                );
+            }
+            MSG_RPC_PLAYER_TRANSFER_HOST => {
+                let ok = match PlayerTransferHostReq::decode(payload) {
+                    Some(req) => match self.cluster.find_player_by_uuid(req.uuid) {
+                        Some(gp) => {
+                            self.cluster.post_shard(
+                                gp.shard,
+                                ShardMsg::PluginCommand(PluginAdminCommand::TransferToHost {
+                                    player: gp.player,
+                                    host: req.host,
+                                    port: req.port,
+                                    reload_world: req.reload_world,
+                                }),
+                            );
+                            true
+                        }
+                        None => false,
+                    },
+                    None => false,
+                };
+                let _ = self.send_to_conn_id(
+                    conn_id,
+                    MSG_RPC_RESPONSE,
+                    0,
+                    req_id,
+                    write_bool_resp(ok).as_slice(),
+                );
+            }
+            MSG_RPC_GET_PACKS => {
+                let resp = self.cluster.build_pack_catalog_resp();
+                let _ = self.send_to_conn_id(
+                    conn_id,
+                    MSG_RPC_RESPONSE,
+                    0,
+                    req_id,
+                    resp.encode().as_slice(),
+                );
+            }
+            MSG_RPC_RELOAD_PACKS => {
+                self.io.submit(IoJob::ReloadPacks { conn_id, req_id });
+            }
+            MSG_RPC_PLAYER_RECONNECT => {
+                let ok = match PlayerReconnectReq::decode(payload) {
+                    Some(req) => {
+                        let target_valid = match &req.target_server {
+                            Some(srv) if !srv.is_empty() => {
+                                match self.cluster.server_snapshot(srv.as_str()) {
+                                    Some((_, addr, _, _)) => {
+                                        match endgate_kernel::ServerInfo::parse(
+                                            srv.as_str(),
+                                            addr.as_str(),
+                                        ) {
+                                            Some(si) => {
+                                                si.get_transport()
+                                                    != Some(endgate_kernel::Transport::RakNet)
+                                            }
+                                            None => false,
+                                        }
+                                    }
+                                    None => false,
+                                }
+                            }
+                            _ => true,
+                        };
+                        if target_valid {
+                            match self.cluster.find_player_by_uuid(req.uuid) {
+                                Some(gp) => {
+                                    self.cluster.post_shard(
+                                        gp.shard,
+                                        ShardMsg::PluginCommand(
+                                            PluginAdminCommand::ReconnectPlayer {
+                                                player: gp.player,
+                                                target_server: req.target_server,
+                                            },
+                                        ),
+                                    );
+                                    true
+                                }
+                                None => false,
+                            }
+                        } else {
+                            false
+                        }
+                    }
+                    None => false,
+                };
+                let _ = self.send_to_conn_id(
+                    conn_id,
+                    MSG_RPC_RESPONSE,
+                    0,
+                    req_id,
+                    write_bool_resp(ok).as_slice(),
+                );
+            }
+            MSG_RPC_EXECUTE_COMMAND => {
+                let Some(req) = ExecuteCommandReq::decode(payload) else {
+                    let resp = ExecuteCommandResp {
+                        ok: false,
+                        output_lines: Vec::new(),
+                    };
+                    let _ = self.send_to_conn_id(
+                        conn_id,
+                        MSG_RPC_RESPONSE,
+                        0,
+                        req_id,
+                        resp.encode().as_slice(),
+                    );
+                    return;
+                };
+                if req.source_kind == 0 {
+                    let ticket = RPC_CONSOLE_TICKET_BIT | self.next_rpc_ticket;
+                    self.next_rpc_ticket = self.next_rpc_ticket.saturating_add(1);
+                    self.pending_rpc_console.push(PendingRpcConsole {
+                        ticket,
+                        conn_id,
+                        req_id,
+                    });
+                    self.cluster.post_shard(
+                        0,
+                        ShardMsg::Console {
+                            ticket,
+                            line: req.command_line,
+                        },
+                    );
+                } else {
+                    let ok = match req.player_uuid {
+                        Some(u) => match self.cluster.find_player_by_uuid(u) {
+                            Some(gp) => {
+                                self.cluster.post_shard(
+                                    gp.shard,
+                                    ShardMsg::ExecutePlayerCommand {
+                                        player: gp.player,
+                                        command_line: req.command_line,
+                                    },
+                                );
+                                true
+                            }
+                            None => false,
+                        },
+                        None => false,
+                    };
+                    let resp = ExecuteCommandResp {
+                        ok,
+                        output_lines: Vec::new(),
+                    };
+                    let _ = self.send_to_conn_id(
+                        conn_id,
+                        MSG_RPC_RESPONSE,
+                        0,
+                        req_id,
+                        resp.encode().as_slice(),
+                    );
+                }
+            }
+            MSG_RPC_SEND_PLUGIN_MESSAGE => {
+                let ok = match SendPluginMessageReq::decode(payload) {
+                    Some(req) => {
+                        if req.payload.len() > MAX_PLUGIN_MESSAGE_PAYLOAD {
+                            false
+                        } else if req.target_kind == 0 {
+                            if req.server_name == "*"
+                                || eq_ci(req.server_name.as_bytes(), b"ALL")
+                            {
+                                self.broadcast_plugin_msg_to_servers(
+                                    req.channel.as_str(),
+                                    req.payload.as_slice(),
+                                ) > 0
+                            } else {
+                                self.deliver_plugin_msg_to_server(
+                                    req.server_name.as_str(),
+                                    req.channel.as_str(),
+                                    req.player_uuid,
+                                    req.payload.as_slice(),
+                                )
+                            }
+                        } else {
+                            match req.player_uuid {
+                                Some(u) => self.deliver_plugin_msg_to_player(
+                                    u,
+                                    req.channel.as_str(),
+                                    req.payload.as_slice(),
+                                ),
+                                None => false,
+                            }
+                        }
+                    }
+                    None => false,
+                };
+                let _ = self.send_to_conn_id(
+                    conn_id,
+                    MSG_RPC_RESPONSE,
+                    0,
+                    req_id,
+                    write_bool_resp(ok).as_slice(),
+                );
+            }
+            MSG_RPC_BROADCAST_MESSAGE => {
+                let count: u32 = match BroadcastMessageReq::decode(payload) {
+                    Some(req) => {
+                        let all = self.cluster.all_players_snapshot();
+                        let mut n: u32 = 0;
+                        let mut i: usize = 0;
+                        while i < all.len() {
+                            self.cluster.post_shard(
+                                all[i].shard,
+                                ShardMsg::PluginCommand(PluginAdminCommand::SendMessage {
+                                    player: all[i].player,
+                                    message: req.message.clone(),
+                                }),
+                            );
+                            n = n.saturating_add(1);
+                            i += 1;
+                        }
+                        n
+                    }
+                    None => 0,
+                };
+                let _ = self.send_to_conn_id(
+                    conn_id,
+                    MSG_RPC_RESPONSE,
+                    0,
+                    req_id,
+                    write_u32_resp(count).as_slice(),
+                );
+            }
+            MSG_RPC_SHUTDOWN_PROXY => {
+                if let Some(req) = ShutdownProxyReq::decode(payload) {
+                    if !req.message.is_empty() {
+                        let all = self.cluster.all_players_snapshot();
+                        let mut i: usize = 0;
+                        while i < all.len() {
+                            self.cluster.post_shard(
+                                all[i].shard,
+                                ShardMsg::PluginCommand(PluginAdminCommand::DisconnectPlayer {
+                                    player: all[i].player,
+                                    reason: req.message.clone(),
+                                }),
+                            );
+                            i += 1;
+                        }
+                    }
+                }
+                let _ = self.send_to_conn_id(
+                    conn_id,
+                    MSG_RPC_RESPONSE,
+                    0,
+                    req_id,
+                    write_bool_resp(true).as_slice(),
+                );
+                self.cluster.broadcast_shutdown();
+            }
+            MSG_RPC_GET_PLUGINS => {
+                let mut list: Vec<PluginMetaMsg> = Vec::new();
+                let mut i: usize = 0;
+                while i < self.conns.len() {
+                    if let Some(ref c) = self.conns[i] {
+                        if c.is_plugin_conn() {
+                            let mut j: usize = 0;
+                            while j < c.plugins.len() {
+                                list.push(c.plugins[j].clone());
+                                j += 1;
+                            }
+                        }
+                    }
+                    i += 1;
+                }
+                let resp = encode_plugin_meta_list(list.as_slice());
+                let _ = self.send_to_conn_id(
+                    conn_id,
+                    MSG_RPC_RESPONSE,
+                    0,
+                    req_id,
+                    resp.as_slice(),
+                );
+            }
+            _ => {}
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    fn deliver_plugin_msg_to_player(
+        &self,
+        player_uuid: [u8; 16],
+        channel: &str,
+        payload: &[u8],
+    ) -> bool {
+        let Some(gp) = self.cluster.find_player_by_uuid(player_uuid) else {
+            return false;
+        };
+        if !gp.plugin_msg_ready {
+            return false;
+        }
+        let mut data: Vec<u8> = Vec::with_capacity(payload.len());
+        data.extend_from_copies(payload);
+        self.cluster.post_shard(
+            gp.shard,
+            ShardMsg::PluginCommand(PluginAdminCommand::SendPluginMessage {
+                player: gp.player,
+                channel: String::from(channel),
+                data,
+            }),
+        );
+        true
+    }
+
+    #[partial]
+    #[unconfined]
+    fn deliver_plugin_msg_to_server(
+        &self,
+        server_name: &str,
+        channel: &str,
+        player_uuid: Option<[u8; 16]>,
+        payload: &[u8],
+    ) -> bool {
+        let all = self.cluster.all_players_snapshot();
+        let mut chosen: Option<(usize, PlayerId)> = None;
+        let mut i: usize = 0;
+        while i < all.len() {
+            let gp = &all[i];
+            if gp.plugin_msg_ready {
+                if let Some(ref srv) = gp.server {
+                    if eq_ci(srv.as_bytes(), server_name.as_bytes()) {
+                        if let Some(want_u) = player_uuid {
+                            if *gp.uuid.as_bytes() == want_u {
+                                chosen = Some((gp.shard, gp.player));
+                                break;
+                            }
+                        } else {
+                            chosen = Some((gp.shard, gp.player));
+                            break;
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+        let Some((shard, player)) = chosen else {
+            return false;
+        };
+        let mut data: Vec<u8> = Vec::with_capacity(payload.len());
+        data.extend_from_copies(payload);
+        self.cluster.post_shard(
+            shard,
+            ShardMsg::PluginCommand(PluginAdminCommand::SendPluginMessage {
+                player,
+                channel: String::from(channel),
+                data,
+            }),
+        );
+        true
+    }
+
+    #[partial]
+    #[unconfined]
+    fn broadcast_plugin_msg_to_servers(&self, channel: &str, payload: &[u8]) -> usize {
+        let all = self.cluster.all_players_snapshot();
+        let mut seen: Vec<String> = Vec::new();
+        let mut sent: usize = 0;
+        let mut i: usize = 0;
+        while i < all.len() {
+            let gp = &all[i];
+            if gp.plugin_msg_ready {
+                if let Some(ref srv) = gp.server {
+                    let mut dup = false;
+                    let mut si: usize = 0;
+                    while si < seen.len() {
+                        if eq_ci(seen[si].as_bytes(), srv.as_bytes()) {
+                            dup = true;
+                            break;
+                        }
+                        si += 1;
+                    }
+                    if !dup {
+                        seen.push(srv.clone());
+                        let mut data: Vec<u8> = Vec::with_capacity(payload.len());
+                        data.extend_from_copies(payload);
+                        self.cluster.post_shard(
+                            gp.shard,
+                            ShardMsg::PluginCommand(PluginAdminCommand::SendPluginMessage {
+                                player: gp.player,
+                                channel: String::from(channel),
+                                data,
+                            }),
+                        );
+                        sent = sent.saturating_add(1);
+                    }
+                }
+            }
+            i += 1;
+        }
+        sent
+    }
+
+    #[partial]
+    #[unconfined]
+    fn plugin_targets_for_mask(&self, mask: u64) -> Vec<u64> {
+        let mut pairs: Vec<(u8, u64)> = Vec::new();
+        let mut i: usize = 0;
+        while i < self.conns.len() {
+            if let Some(ref c) = self.conns[i] {
+                if c.is_plugin_conn() {
+                    if let Some(ord) = c.subscribed_order(mask) {
+                        pairs.push((ord, c.id));
+                    }
+                }
+            }
+            i += 1;
+        }
+        sort_order_targets(&mut pairs);
+        let mut out: Vec<u64> = Vec::with_capacity(pairs.len());
+        let mut j: usize = 0;
+        while j < pairs.len() {
+            out.push(pairs[j].1);
+            j += 1;
+        }
+        out
+    }
+
+    #[partial]
+    #[unconfined]
+    fn plugin_targets_for_channel(&self, channel: &str) -> Vec<u64> {
+        let mut pairs: Vec<(u8, u64)> = Vec::new();
+        let mut i: usize = 0;
+        while i < self.conns.len() {
+            if let Some(ref c) = self.conns[i] {
+                if c.is_plugin_conn() && c.registered_channel(channel) {
+                    if let Some(ord) = c.subscribed_order(HOOK_PLUGIN_MESSAGE) {
+                        pairs.push((ord, c.id));
+                    }
+                }
+            }
+            i += 1;
+        }
+        sort_order_targets(&mut pairs);
+        let mut out: Vec<u64> = Vec::with_capacity(pairs.len());
+        let mut j: usize = 0;
+        while j < pairs.len() {
+            out.push(pairs[j].1);
+            j += 1;
+        }
+        out
+    }
+
+    #[partial]
+    #[unconfined]
+    fn plugin_target_for_command(&self, alias: &str) -> Option<u64> {
+        let ab = alias.as_bytes();
+        let mut i: usize = 0;
+        while i < self.conns.len() {
+            if let Some(ref c) = self.conns[i] {
+                if c.is_plugin_conn() {
+                    let mut j: usize = 0;
+                    while j < c.commands.len() {
+                        if eq_ci(c.commands[j].name.as_bytes(), ab) {
+                            return Some(c.id);
+                        }
+                        let mut k: usize = 0;
+                        while k < c.commands[j].aliases.len() {
+                            if eq_ci(c.commands[j].aliases[k].as_bytes(), ab) {
+                                return Some(c.id);
+                            }
+                            k += 1;
+                        }
+                        j += 1;
+                    }
+                }
+            }
+            i += 1;
+        }
+        None
+    }
+
+    #[partial]
+    #[unconfined]
+    fn conn_hook_mask(&self, cid: u64) -> u64 {
+        let mut i: usize = 0;
+        while i < self.conns.len() {
+            if let Some(ref c) = self.conns[i] {
+                if c.id == cid {
+                    let mut m: u64 = 0;
+                    let mut si: usize = 0;
+                    while si < c.subscriptions.len() {
+                        m |= c.subscriptions[si].0;
+                        si += 1;
+                    }
+                    return m;
+                }
+            }
+            i += 1;
+        }
+        0
+    }
+
+    #[partial]
+    #[unconfined]
+    fn broadcast_notify_all(&mut self, msg: &NotifyEventMsg, exclude_conn: Option<u64>) {
+        let mut targets: Vec<u64> = Vec::new();
+        let mut i: usize = 0;
+        while i < self.conns.len() {
+            if let Some(ref c) = self.conns[i] {
+                if c.is_plugin_conn() && exclude_conn != Some(c.id) {
+                    targets.push(c.id);
+                }
+            }
+            i += 1;
+        }
+        if targets.is_empty() {
+            return;
+        }
+        let encoded = msg.encode();
+        let mut ti: usize = 0;
+        while ti < targets.len() {
+            let _ = self.send_to_conn_id(targets[ti], MSG_NOTIFY_EVENT, 0, 0, encoded.as_slice());
+            ti += 1;
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    fn broadcast_notify(&mut self, mask: u64, msg: &NotifyEventMsg) {
+        let targets = self.plugin_targets_for_mask(mask);
+        if targets.is_empty() {
+            return;
+        }
+        let encoded = msg.encode();
+        let mut i: usize = 0;
+        while i < targets.len() {
+            let _ = self.send_to_conn_id(targets[i], MSG_NOTIFY_EVENT, 0, 0, encoded.as_slice());
+            i += 1;
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    fn drain_inbox(&mut self, now_ms: u64) {
+        let msgs = self.inbox.take_all();
+        for msg in msgs {
+            match msg {
+                ControlMsg::ShardHook {
+                    shard,
+                    hook_id,
+                    deadline_ms,
+                    event,
+                } => {
+                    let default_dec = default_decision_for_event(&event);
+                    let perms = self.cluster.registered_permissions_snapshot();
+                    let (mask, dmsg) = hook_event_to_dispatch(&event, perms);
+                    let targets = self.plugin_targets_for_mask(mask);
+                    if targets.is_empty() || self.in_flight.len() >= MAX_IN_FLIGHT_HOOKS {
+                        self.cluster.post_shard(
+                            shard,
+                            ShardMsg::PluginDecision {
+                                hook_id,
+                                decision: default_dec,
+                            },
+                        );
+                    } else {
+                        let req_id = self.alloc_req_id();
+                        let hook = InFlightHook {
+                            req_id,
+                            deadline_ms,
+                            targets,
+                            current_idx: 0,
+                            kind: InFlightKind::ShardHook {
+                                shard,
+                                hook_id,
+                                msg: dmsg,
+                                decision: default_dec,
+                            },
+                        };
+                        self.start_in_flight(hook);
+                    }
+                }
+                ControlMsg::ShardNotify { event } => match event {
+                    PluginNotifyEvent::BackendPluginMessage {
+                        player: _,
+                        uuid,
+                        server,
+                        channel,
+                        payload,
+                    } => {
+                        if payload.len() <= MAX_PLUGIN_MESSAGE_PAYLOAD {
+                            let targets = self.plugin_targets_for_channel(channel.as_str());
+                            if !targets.is_empty() && self.in_flight.len() < MAX_IN_FLIGHT_HOOKS {
+                                let hook_req_id = self.alloc_req_id();
+                                let hook = InFlightHook {
+                                    req_id: hook_req_id,
+                                    deadline_ms: now_ms.saturating_add(self.cfg.event_timeout_ms),
+                                    targets,
+                                    current_idx: 0,
+                                    kind: InFlightKind::PluginMessage {
+                                        source_server: server,
+                                        player_uuid: Some(uuid),
+                                        channel,
+                                        payload,
+                                        handled: false,
+                                    },
+                                };
+                                self.start_in_flight(hook);
+                            }
+                        }
+                    }
+                    other => {
+                        let (mask, nmsg) = notify_event_to_msg(&other);
+                        self.broadcast_notify(mask, &nmsg);
+                    }
+                },
+                ControlMsg::ShardExecPluginCmd {
+                    shard,
+                    player,
+                    console_ticket,
+                    uuid,
+                    username,
+                    is_admin,
+                    alias,
+                    arguments,
+                } => {
+                    let target = self.plugin_target_for_command(alias.as_str());
+                    match target {
+                        Some(cid) if self.in_flight.len() < MAX_IN_FLIGHT_HOOKS => {
+                            let req_id = self.alloc_req_id();
+                            let mut targets = Vec::with_capacity(1);
+                            targets.push(cid);
+                            let hook = InFlightHook {
+                                req_id,
+                                deadline_ms: now_ms.saturating_add(self.cfg.command_timeout_ms),
+                                targets,
+                                current_idx: 0,
+                                kind: InFlightKind::PluginCmd {
+                                    shard,
+                                    player,
+                                    console_ticket,
+                                    msg: DispatchCommandMsg {
+                                        source_kind: if player.is_some() { 1 } else { 0 },
+                                        player_uuid: uuid,
+                                        player_name: username,
+                                        is_admin,
+                                        alias,
+                                        arguments,
+                                    },
+                                },
+                            };
+                            self.start_in_flight(hook);
+                        }
+                        _ => {
+                            self.cluster.post_shard(
+                                shard,
+                                ShardMsg::PluginCommand(PluginAdminCommand::PluginCommandReply {
+                                    player,
+                                    console_ticket,
+                                    handled: false,
+                                    lines: Vec::new(),
+                                }),
+                            );
+                        }
+                    }
+                }
+                ControlMsg::PingProbe {
+                    shard,
+                    ticket,
+                    remote_ip,
+                    remote_port,
+                    virtual_host,
+                    ping,
+                } => {
+                    let pmsg = server_ping_to_msg(&ping);
+                    let targets = self.plugin_targets_for_mask(HOOK_PROXY_PING);
+                    if targets.is_empty() || self.in_flight.len() >= MAX_IN_FLIGHT_HOOKS {
+                        let json_body = server_ping_to_json(&ping);
+                        self.cluster
+                            .post_shard(shard, ShardMsg::PingDecision { ticket, json_body });
+                    } else {
+                        let req_id = self.alloc_req_id();
+                        let hook = InFlightHook {
+                            req_id,
+                            deadline_ms: now_ms.saturating_add(self.cfg.ping_timeout_ms),
+                            targets,
+                            current_idx: 0,
+                            kind: InFlightKind::PingProbe {
+                                shard,
+                                ticket,
+                                remote_ip,
+                                remote_port,
+                                virtual_host,
+                                ping: pmsg,
+                            },
+                        };
+                        self.start_in_flight(hook);
+                    }
+                }
+                ControlMsg::ConsoleCommandHook {
+                    ticket,
+                    line,
+                    is_proxy_command,
+                    deadline_ms,
+                } => {
+                    let targets = self.plugin_targets_for_mask(HOOK_COMMAND_EXECUTE);
+                    if targets.is_empty() || self.in_flight.len() >= MAX_IN_FLIGHT_HOOKS {
+                        self.cluster.post_shard(
+                            0,
+                            ShardMsg::ConsoleHookResolved {
+                                ticket,
+                                action: 0,
+                                command_line: line,
+                            },
+                        );
+                    } else {
+                        let req_id = self.alloc_req_id();
+                        let hook = InFlightHook {
+                            req_id,
+                            deadline_ms,
+                            targets,
+                            current_idx: 0,
+                            kind: InFlightKind::ConsoleHook {
+                                ticket,
+                                command_line: line,
+                                is_proxy_command,
+                                action: 0,
+                            },
+                        };
+                        self.start_in_flight(hook);
+                    }
+                }
+                ControlMsg::RpcConsoleDone { ticket, lines } => {
+                    let mut idx: Option<usize> = None;
+                    let mut i: usize = 0;
+                    while i < self.pending_rpc_console.len() {
+                        if self.pending_rpc_console[i].ticket == ticket {
+                            idx = Some(i);
+                            break;
+                        }
+                        i += 1;
+                    }
+                    if let Some(pos) = idx {
+                        let entry = self.pending_rpc_console.remove(pos);
+                        let resp = ExecuteCommandResp {
+                            ok: true,
+                            output_lines: lines,
+                        };
+                        let _ = self.send_to_conn_id(
+                            entry.conn_id,
+                            MSG_RPC_RESPONSE,
+                            0,
+                            entry.req_id,
+                            resp.encode().as_slice(),
+                        );
+                    }
+                }
+                ControlMsg::RpcReloadPacksDone {
+                    conn_id,
+                    req_id,
+                    result,
+                } => match result {
+                    Ok(resp) => {
+                        let _ = self.send_to_conn_id(
+                            conn_id,
+                            MSG_RPC_RESPONSE,
+                            0,
+                            req_id,
+                            resp.encode().as_slice(),
+                        );
+                        self.broadcast_notify_all(&NotifyEventMsg::ProxyReload, Some(conn_id));
+                    }
+                    Err(err_msg) => {
+                        let ep = ErrorPayloadMsg {
+                            code: 1,
+                            message: err_msg,
+                        };
+                        let _ = self.send_to_conn_id(
+                            conn_id,
+                            MSG_RPC_RESPONSE,
+                            FLAG_ERROR,
+                            req_id,
+                            ep.encode().as_slice(),
+                        );
+                    }
+                },
+                ControlMsg::ProxyReload => {
+                    self.broadcast_notify_all(&NotifyEventMsg::ProxyReload, None);
+                }
+                ControlMsg::Shutdown => {
+                    if self.shutting_down_deadline.is_none() {
+                        let targets = self.plugin_targets_for_mask(HOOK_PROXY_SHUTDOWN);
+                        self.shutdown_ack_pending.clear();
+                        let mut i: usize = 0;
+                        while i < targets.len() {
+                            let req_id = self.alloc_req_id();
+                            if self.send_to_conn_id(
+                                targets[i],
+                                MSG_DISPATCH_SHUTDOWN,
+                                0,
+                                req_id,
+                                &[],
+                            ) {
+                                self.shutdown_ack_pending.push(targets[i]);
+                            }
+                            i += 1;
+                        }
+                        self.shutting_down_deadline =
+                            Some(now_ms.saturating_add(SHUTDOWN_ACK_TIMEOUT_MS));
+                    }
+                }
+            }
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    fn send_hook_step(&mut self, hook: &InFlightHook) -> bool {
+        if hook.current_idx >= hook.targets.len() {
+            return false;
+        }
+        let cid = hook.targets[hook.current_idx];
+        match &hook.kind {
+            InFlightKind::ShardHook { msg, .. } => {
+                let cmask = self.conn_hook_mask(cid);
+                let wire = match msg {
+                    DispatchEventMsg::PostAuthChain {
+                        remote_ip,
+                        remote_port,
+                        virtual_host,
+                        protocol,
+                        uuid,
+                        username,
+                        xuid,
+                        device_os,
+                        device_model,
+                        client_version,
+                        online_mode,
+                        is_admin,
+                        default_server,
+                        want_profile,
+                        want_permissions,
+                        want_login,
+                        want_initial_server,
+                        registered_permissions,
+                        locale,
+                        want_packs,
+                        base_packs,
+                    } => DispatchEventMsg::PostAuthChain {
+                        remote_ip: remote_ip.clone(),
+                        remote_port: *remote_port,
+                        virtual_host: virtual_host.clone(),
+                        protocol: *protocol,
+                        uuid: *uuid,
+                        username: username.clone(),
+                        xuid: xuid.clone(),
+                        device_os: *device_os,
+                        device_model: device_model.clone(),
+                        client_version: client_version.clone(),
+                        online_mode: *online_mode,
+                        is_admin: *is_admin,
+                        default_server: default_server.clone(),
+                        want_profile: *want_profile && (cmask & HOOK_GAME_PROFILE_REQUEST) != 0,
+                        want_permissions: *want_permissions && (cmask & HOOK_PERMISSIONS_SETUP) != 0,
+                        want_login: *want_login && (cmask & HOOK_LOGIN) != 0,
+                        want_initial_server: *want_initial_server
+                            && (cmask & HOOK_PLAYER_CHOOSE_INITIAL_SERVER) != 0,
+                        registered_permissions: registered_permissions.clone(),
+                        locale: locale.clone(),
+                        want_packs: *want_packs && (cmask & HOOK_PLAYER_RESOURCE_PACKS) != 0,
+                        base_packs: base_packs.clone(),
+                    }
+                    .encode(),
+                    DispatchEventMsg::ServerPreConnect {
+                        player,
+                        target_server,
+                        is_initial,
+                        want_packs,
+                        base_packs,
+                    } => DispatchEventMsg::ServerPreConnect {
+                        player: player.clone(),
+                        target_server: target_server.clone(),
+                        is_initial: *is_initial,
+                        want_packs: *want_packs && (cmask & HOOK_PLAYER_RESOURCE_PACKS) != 0,
+                        base_packs: base_packs.clone(),
+                    }
+                    .encode(),
+                    other => other.encode(),
+                };
+                self.send_to_conn_id(cid, MSG_DISPATCH_EVENT, 0, hook.req_id, wire.as_slice())
+            }
+            InFlightKind::PingProbe {
+                remote_ip,
+                remote_port,
+                virtual_host,
+                ping,
+                ..
+            } => {
+                let d = DispatchPingMsg {
+                    remote_ip: remote_ip.clone(),
+                    remote_port: *remote_port,
+                    virtual_host: virtual_host.clone(),
+                    ping: ping.clone(),
+                };
+                self.send_to_conn_id(cid, MSG_DISPATCH_PING, 0, hook.req_id, d.encode().as_slice())
+            }
+            InFlightKind::ConsoleHook {
+                command_line,
+                is_proxy_command,
+                ..
+            } => {
+                let d = DispatchEventMsg::CommandExecute {
+                    source_kind: 0,
+                    player_uuid: None,
+                    player_name: String::from("CONSOLE"),
+                    command_line: command_line.clone(),
+                    is_proxy_command: *is_proxy_command,
+                };
+                self.send_to_conn_id(
+                    cid,
+                    MSG_DISPATCH_EVENT,
+                    0,
+                    hook.req_id,
+                    d.encode().as_slice(),
+                )
+            }
+            InFlightKind::PluginCmd { msg, .. } => self.send_to_conn_id(
+                cid,
+                MSG_DISPATCH_COMMAND,
+                0,
+                hook.req_id,
+                msg.encode().as_slice(),
+            ),
+            InFlightKind::PluginMessage {
+                source_server,
+                player_uuid,
+                channel,
+                payload,
+                ..
+            } => {
+                let d = DispatchPluginMessageMsg {
+                    source_server: source_server.clone(),
+                    player_uuid: *player_uuid,
+                    channel: channel.clone(),
+                    payload: payload.clone(),
+                };
+                self.send_to_conn_id(
+                    cid,
+                    MSG_DISPATCH_PLUGIN_MESSAGE,
+                    0,
+                    hook.req_id,
+                    d.encode().as_slice(),
+                )
+            }
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    fn start_in_flight(&mut self, mut hook: InFlightHook) {
+        while hook.current_idx < hook.targets.len() {
+            if self.send_hook_step(&hook) {
+                self.in_flight.push(hook);
+                return;
+            }
+            hook.current_idx += 1;
+        }
+        self.finish_in_flight(hook);
+    }
+
+    #[partial]
+    #[unconfined]
+    fn finish_in_flight(&mut self, hook: InFlightHook) {
+        match hook.kind {
+            InFlightKind::ShardHook {
+                shard,
+                hook_id,
+                msg: _,
+                decision,
+            } => {
+                self.cluster
+                    .post_shard(shard, ShardMsg::PluginDecision { hook_id, decision });
+            }
+            InFlightKind::PingProbe {
+                shard,
+                ticket,
+                ping,
+                ..
+            } => {
+                let sp = msg_to_server_ping(&ping);
+                let json_body = server_ping_to_json(&sp);
+                self.cluster
+                    .post_shard(shard, ShardMsg::PingDecision { ticket, json_body });
+            }
+            InFlightKind::ConsoleHook {
+                ticket,
+                command_line,
+                action,
+                ..
+            } => {
+                self.cluster.post_shard(
+                    0,
+                    ShardMsg::ConsoleHookResolved {
+                        ticket,
+                        action,
+                        command_line,
+                    },
+                );
+            }
+            InFlightKind::PluginCmd {
+                shard,
+                player,
+                console_ticket,
+                ..
+            } => {
+                self.cluster.post_shard(
+                    shard,
+                    ShardMsg::PluginCommand(PluginAdminCommand::PluginCommandReply {
+                        player,
+                        console_ticket,
+                        handled: false,
+                        lines: Vec::new(),
+                    }),
+                );
+            }
+            InFlightKind::PluginMessage { .. } => {}
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    fn take_in_flight(&mut self, req_id: u64) -> Option<InFlightHook> {
+        let mut i: usize = 0;
+        while i < self.in_flight.len() {
+            if self.in_flight[i].req_id == req_id {
+                return Some(self.in_flight.remove(i));
+            }
+            i += 1;
+        }
+        None
+    }
+
+    #[partial]
+    #[unconfined]
+    fn on_event_decision(&mut self, req_id: u64, dec: EventDecisionMsg) {
+        let Some(mut hook) = self.take_in_flight(req_id) else {
+            return;
+        };
+        let mut stop_chain = false;
+        match &mut hook.kind {
+            InFlightKind::ShardHook { msg, decision, .. } => match dec {
+                EventDecisionMsg::PreLogin { action, reason } => {
+                    *decision = match action {
+                        1 => {
+                            stop_chain = true;
+                            PluginDecision::PreLoginDenied { reason }
+                        }
+                        2 => PluginDecision::PreLoginForceOnline,
+                        3 => PluginDecision::PreLoginForceOffline,
+                        _ => PluginDecision::PreLoginAllowed,
+                    };
+                }
+                EventDecisionMsg::PostAuthChain {
+                    allowed,
+                    deny_reason,
+                    modified_name,
+                    permissions,
+                    initial_server,
+                    packs,
+                } => {
+                    let (prev_allowed, prev_deny) = match decision {
+                        PluginDecision::PostAuthChain {
+                            allowed: pa,
+                            deny_reason: pr,
+                            ..
+                        } => (*pa, pr.clone()),
+                        _ => (true, String::new()),
+                    };
+                    let final_allowed = prev_allowed && allowed;
+                    let final_deny = if !prev_allowed { prev_deny } else { deny_reason };
+                    if !final_allowed {
+                        stop_chain = true;
+                    }
+                    if let DispatchEventMsg::PostAuthChain {
+                        username,
+                        default_server,
+                        base_packs,
+                        ..
+                    } = msg
+                    {
+                        if let Some(ref mn) = modified_name {
+                            if !mn.is_empty() {
+                                *username = mn.clone();
+                            }
+                        }
+                        if initial_server.is_some() {
+                            *default_server = initial_server.clone();
+                        }
+                        if let Some(ref np) = packs {
+                            *base_packs = np.clone();
+                        }
+                    }
+                    let mut merged_perms: Vec<(String, i8)> = match decision {
+                        PluginDecision::PostAuthChain {
+                            permissions: prev,
+                            ..
+                        } => prev.clone(),
+                        _ => Vec::new(),
+                    };
+                    let mut pi: usize = 0;
+                    while pi < permissions.len() {
+                        merged_perms.push(permissions[pi].clone());
+                        pi += 1;
+                    }
+                    let final_name = match modified_name {
+                        Some(mn) if !mn.is_empty() => Some(mn),
+                        _ => match decision {
+                            PluginDecision::PostAuthChain {
+                                modified_name: prev,
+                                ..
+                            } => prev.clone(),
+                            _ => None,
+                        },
+                    };
+                    let final_init = match initial_server {
+                        Some(s) => Some(s),
+                        None => match decision {
+                            PluginDecision::PostAuthChain {
+                                initial_server: prev,
+                                ..
+                            } => prev.clone(),
+                            _ => None,
+                        },
+                    };
+                    let final_packs = match packs {
+                        Some(p) => Some(pack_wire_vec_to_plan(p.as_slice())),
+                        None => match decision {
+                            PluginDecision::PostAuthChain { packs: prev, .. } => prev.clone(),
+                            _ => None,
+                        },
+                    };
+                    *decision = PluginDecision::PostAuthChain {
+                        allowed: final_allowed,
+                        deny_reason: final_deny,
+                        modified_name: final_name,
+                        permissions: merged_perms,
+                        initial_server: final_init,
+                        packs: final_packs,
+                    };
+                }
+                EventDecisionMsg::ServerPreConnect {
+                    allowed,
+                    target_server,
+                    packs,
+                } => {
+                    let prev_allowed = match decision {
+                        PluginDecision::ServerPreConnect { allowed: pa, .. } => *pa,
+                        _ => true,
+                    };
+                    let final_allowed = prev_allowed && allowed;
+                    if !final_allowed {
+                        stop_chain = true;
+                    }
+                    if let DispatchEventMsg::ServerPreConnect {
+                        target_server: ts,
+                        base_packs,
+                        ..
+                    } = msg
+                    {
+                        if !target_server.is_empty() {
+                            *ts = target_server.clone();
+                        }
+                        if let Some(ref np) = packs {
+                            *base_packs = np.clone();
+                        }
+                    }
+                    let final_packs = match packs {
+                        Some(p) => Some(pack_wire_vec_to_plan(p.as_slice())),
+                        None => match decision {
+                            PluginDecision::ServerPreConnect { packs: prev, .. } => prev.clone(),
+                            _ => None,
+                        },
+                    };
+                    *decision = PluginDecision::ServerPreConnect {
+                        allowed: final_allowed,
+                        target_server,
+                        packs: final_packs,
+                    };
+                }
+                EventDecisionMsg::KickedFromServer {
+                    action,
+                    target_server,
+                    message,
+                } => {
+                    *decision = match action {
+                        1 => PluginDecision::KickedRedirect {
+                            server: target_server,
+                            message,
+                        },
+                        2 => PluginDecision::KickedNotify { message },
+                        _ => PluginDecision::KickedDisconnect { message },
+                    };
+                }
+                EventDecisionMsg::CommandExecute {
+                    action,
+                    command_line,
+                } => {
+                    if action == 2 && !command_line.is_empty() {
+                        if let DispatchEventMsg::CommandExecute {
+                            command_line: cl,
+                            ..
+                        } = msg
+                        {
+                            *cl = command_line.clone();
+                        }
+                    }
+                    *decision = match action {
+                        1 => PluginDecision::CommandDenied,
+                        2 => PluginDecision::CommandRewrite { command_line },
+                        3 => PluginDecision::CommandForwardToServer,
+                        _ => PluginDecision::CommandAllowed,
+                    };
+                }
+                EventDecisionMsg::PlayerTransfer {
+                    action,
+                    target_server,
+                    ..
+                } => {
+                    *decision = match action {
+                        1 => PluginDecision::TransferDeny,
+                        2 => PluginDecision::TransferRedirectInternal {
+                            server: target_server,
+                        },
+                        _ => PluginDecision::TransferAllowExternal,
+                    };
+                }
+                EventDecisionMsg::PlayerChat { allowed, message } => {
+                    if allowed && !message.is_empty() {
+                        if let DispatchEventMsg::PlayerChat {
+                            message: cm,
+                            ..
+                        } = msg
+                        {
+                            *cm = message.clone();
+                        }
+                    }
+                    *decision = if allowed {
+                        PluginDecision::ChatAllowed { message }
+                    } else {
+                        PluginDecision::ChatDenied
+                    };
+                }
+                EventDecisionMsg::SwitchIncompatible { reconnect, message } => {
+                    if let DispatchEventMsg::SwitchIncompatible {
+                        default_reconnect, ..
+                    } = msg
+                    {
+                        *default_reconnect = reconnect;
+                    }
+                    *decision = PluginDecision::SwitchIncompatible { reconnect, message };
+                }
+            },
+            InFlightKind::ConsoleHook {
+                command_line,
+                action,
+                ..
+            } => {
+                if let EventDecisionMsg::CommandExecute {
+                    action: a,
+                    command_line: new_cl,
+                } = dec
+                {
+                    *action = a;
+                    if a == 1 {
+                        stop_chain = true;
+                    }
+                    if a == 2 && !new_cl.is_empty() {
+                        *command_line = new_cl;
+                    }
+                }
+            }
+            _ => {}
+        }
+        if stop_chain {
+            self.finish_in_flight(hook);
+            return;
+        }
+        hook.current_idx = hook.current_idx.saturating_add(1);
+        self.start_in_flight(hook);
+    }
+
+    #[partial]
+    #[unconfined]
+    fn on_ping_decision(&mut self, req_id: u64, next_ping: ServerPingMsg) {
+        let Some(mut hook) = self.take_in_flight(req_id) else {
+            return;
+        };
+        if let InFlightKind::PingProbe { ref mut ping, .. } = hook.kind {
+            *ping = next_ping;
+        }
+        hook.current_idx = hook.current_idx.saturating_add(1);
+        self.start_in_flight(hook);
+    }
+
+    #[partial]
+    #[unconfined]
+    fn on_command_decision(&mut self, req_id: u64, dec: CommandDecisionMsg) {
+        let Some(hook) = self.take_in_flight(req_id) else {
+            return;
+        };
+        if let InFlightKind::PluginCmd {
+            shard,
+            player,
+            console_ticket,
+            ..
+        } = hook.kind
+        {
+            self.cluster.post_shard(
+                shard,
+                ShardMsg::PluginCommand(PluginAdminCommand::PluginCommandReply {
+                    player,
+                    console_ticket,
+                    handled: dec.handled,
+                    lines: dec.output_lines,
+                }),
+            );
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    fn on_plugin_message_decision(&mut self, req_id: u64, dec: PluginMessageDecisionMsg) {
+        let Some(mut hook) = self.take_in_flight(req_id) else {
+            return;
+        };
+        if let InFlightKind::PluginMessage {
+            ref mut handled, ..
+        } = hook.kind
+        {
+            if dec.handled {
+                *handled = true;
+            }
+        }
+        hook.current_idx = hook.current_idx.saturating_add(1);
+        self.start_in_flight(hook);
+    }
+
+    #[partial]
+    #[unconfined]
+    fn on_conn_disconnected(&mut self, dead_conn_id: u64) {
+        let old = core::mem::replace(&mut self.in_flight, Vec::new());
+        let mut to_advance: Vec<InFlightHook> = Vec::new();
+        for mut hook in old {
+            if hook.current_idx < hook.targets.len()
+                && hook.targets[hook.current_idx] == dead_conn_id
+            {
+                hook.current_idx += 1;
+                to_advance.push(hook);
+            } else {
+                self.in_flight.push(hook);
+            }
+        }
+        for hook in to_advance {
+            self.start_in_flight(hook);
+        }
+        let old_rpc = core::mem::replace(&mut self.pending_rpc_console, Vec::new());
+        for entry in old_rpc {
+            if entry.conn_id != dead_conn_id {
+                self.pending_rpc_console.push(entry);
+            }
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    fn sweep_timeouts(&mut self, now_ms: u64) {
+        let old_hooks = core::mem::replace(&mut self.in_flight, Vec::new());
+        let mut expired: Vec<InFlightHook> = Vec::new();
+        for hook in old_hooks {
+            if now_ms >= hook.deadline_ms {
+                expired.push(hook);
+            } else {
+                self.in_flight.push(hook);
+            }
+        }
+        for hook in expired {
+            let mut detail = String::from("req_id=");
+            endgate_formats::push_u64_dec(&mut detail, hook.req_id);
+            match &hook.kind {
+                InFlightKind::ShardHook { shard, msg, .. } => {
+                    detail.push_str(" shard=S");
+                    endgate_formats::push_u64_dec(&mut detail, *shard as u64);
+                    match msg {
+                        DispatchEventMsg::PreLogin { username, remote_ip, .. } => {
+                            detail.push_str(" ev=PreLogin player=");
+                            detail.push_str(username.as_str());
+                            detail.push_str(" ip=");
+                            detail.push_str(remote_ip.as_str());
+                        }
+                        DispatchEventMsg::PostAuthChain { username, remote_ip, .. } => {
+                            detail.push_str(" ev=PostAuthChain player=");
+                            detail.push_str(username.as_str());
+                            detail.push_str(" ip=");
+                            detail.push_str(remote_ip.as_str());
+                        }
+                        DispatchEventMsg::ServerPreConnect {
+                            player,
+                            target_server,
+                            ..
+                        } => {
+                            detail.push_str(" ev=ServerPreConnect player=");
+                            detail.push_str(player.username.as_str());
+                            if let Some(ref cur) = player.current_server {
+                                detail.push_str(" from=");
+                                detail.push_str(cur.as_str());
+                            }
+                            detail.push_str(" to=");
+                            detail.push_str(target_server.as_str());
+                        }
+                        DispatchEventMsg::KickedFromServer {
+                            player_name,
+                            server,
+                            ..
+                        } => {
+                            detail.push_str(" ev=KickedFromServer player=");
+                            detail.push_str(player_name.as_str());
+                            detail.push_str(" srv=");
+                            detail.push_str(server.as_str());
+                        }
+                        DispatchEventMsg::CommandExecute {
+                            player_name,
+                            command_line,
+                            ..
+                        } => {
+                            detail.push_str(" ev=CommandExecute player=");
+                            detail.push_str(player_name.as_str());
+                            detail.push_str(" cmd=");
+                            detail.push_str(command_line.as_str());
+                        }
+                        DispatchEventMsg::PlayerTransfer {
+                            player_name,
+                            host,
+                            port,
+                            ..
+                        } => {
+                            detail.push_str(" ev=PlayerTransfer player=");
+                            detail.push_str(player_name.as_str());
+                            detail.push_str(" to=");
+                            detail.push_str(host.as_str());
+                            detail.push_str(":");
+                            endgate_formats::push_u64_dec(&mut detail, *port as u64);
+                        }
+                        DispatchEventMsg::PlayerChat { player_name, .. } => {
+                            detail.push_str(" ev=PlayerChat player=");
+                            detail.push_str(player_name.as_str());
+                        }
+                        DispatchEventMsg::SwitchIncompatible {
+                            player,
+                            target_server,
+                            ..
+                        } => {
+                            detail.push_str(" ev=SwitchIncompatible player=");
+                            detail.push_str(player.username.as_str());
+                            detail.push_str(" to=");
+                            detail.push_str(target_server.as_str());
+                        }
+                    }
+                }
+                InFlightKind::PingProbe {
+                    remote_ip,
+                    virtual_host,
+                    ..
+                } => {
+                    detail.push_str(" ev=ProxyPing ip=");
+                    detail.push_str(remote_ip.as_str());
+                    if !virtual_host.is_empty() {
+                        detail.push_str(" host=");
+                        detail.push_str(virtual_host.as_str());
+                    }
+                }
+                InFlightKind::ConsoleHook { command_line, .. } => {
+                    detail.push_str(" ev=ConsoleCommand cmd=");
+                    detail.push_str(command_line.as_str());
+                }
+                InFlightKind::PluginCmd { msg, .. } => {
+                    detail.push_str(" ev=PluginCmd player=");
+                    detail.push_str(msg.player_name.as_str());
+                    detail.push_str(" alias=");
+                    detail.push_str(msg.alias.as_str());
+                }
+                InFlightKind::PluginMessage {
+                    source_server,
+                    channel,
+                    ..
+                } => {
+                    detail.push_str(" ev=PluginMessage srv=");
+                    detail.push_str(source_server.as_str());
+                    detail.push_str(" ch=");
+                    detail.push_str(channel.as_str());
+                }
+            }
+            self.cluster
+                .blackbox
+                .record_hook_timeout(self.cluster.clock.now(), detail);
+            self.io
+                .maybe_auto_dump(&*self.cluster, now_ms, "hook_timeout");
+            self.finish_in_flight(hook);
+        }
+
+        let mut close_slots: Vec<usize> = Vec::new();
+        let mut i: usize = 0;
+        while i < self.conns.len() {
+            if let Some(ref mut c) = self.conns[i] {
+                let mut drop_it = false;
+                match c.auth {
+                    AuthState::AwaitingAuth { deadline_ms, .. } => {
+                        if now_ms >= deadline_ms {
+                            drop_it = true;
+                        }
+                    }
+                    AuthState::Authenticated { .. } => {
+                        if now_ms >= c.last_rx_ms.saturating_add(IDLE_TIMEOUT_MS) {
+                            drop_it = true;
+                        } else if now_ms >= c.last_ping_ms.saturating_add(PING_INTERVAL_MS) {
+                            c.last_ping_ms = now_ms;
+                            let _ = c.enqueue_frame(MSG_PING, 0, 0, &now_ms.to_le_bytes());
+                            if !c.flush_tx() {
+                                drop_it = true;
+                            }
+                        }
+                    }
+                    AuthState::Failed => {
+                        drop_it = true;
+                    }
+                }
+                if drop_it {
+                    close_slots.push(i);
+                }
+            }
+            i += 1;
+        }
+        let mut ci: usize = 0;
+        while ci < close_slots.len() {
+            let slot = close_slots[ci];
+            if slot < self.conns.len() {
+                if let Some(conn) = self.conns[slot].take() {
+                    self.close_conn_at(slot, conn);
+                }
+            }
+            ci += 1;
+        }
+    }
+}

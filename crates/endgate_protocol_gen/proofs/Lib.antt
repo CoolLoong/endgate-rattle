@@ -1,0 +1,34 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, ◌+◌, ◌-◌
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists
+from Rattle.endgate_protocol_gen.crate.needs use
+    rt-eq_ascii_ci-ci_scan-preserved-goal,
+    rt-eq_ascii_ci-returns-then-ascii_lower_byte-lower-goal
+use Rattle.endgate_protocol_gen.specs as specs
+from Rattle.endgate_wire.specs use ordered_mono
+from native.List use elements, length, lengths
+from std.List use [], append-nil, append_assoc
+from std.Path use ap, ◌≡◌
+
+pub ruleset default_tactic = (
+    auto, with_elements, with_lists, elements, lengths,
+    append-nil, append_assoc, ordered_mono)
+
+pub rt-eq_ascii_ci-returns-then-ascii_lower_byte-lower {𝓁} :
+    rt-eq_ascii_ci-returns-then-ascii_lower_byte-lower-goal {𝓁}
+rt-eq_ascii_ci-returns-then-ascii_lower_byte-lower known =
+    let n = length known.args.input.now in
+    let i = known.ci_scan.i in
+    let step : n - i ≡ suc (n - (i + 1)) = grind default_tactic in
+    let h = ap (specs.eq_ascii_ci_from known.args.input.now known.args.lower.now i) step in
+    grind (default_tactic, h)
+
+pub rt-eq_ascii_ci-ci_scan-preserved {𝓁} : rt-eq_ascii_ci-ci_scan-preserved-goal {𝓁}
+rt-eq_ascii_ci-ci_scan-preserved known =
+    let n = length known.args.input.now in
+    let i = known.ci_scan.i in
+    let step : n - i ≡ suc (n - (i + 1)) = grind default_tactic in
+    let h = ap (specs.eq_ascii_ci_from known.args.input.now known.args.lower.now i) step in
+    grind (default_tactic, h)

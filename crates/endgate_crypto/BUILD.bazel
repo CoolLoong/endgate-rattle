@@ -1,0 +1,9 @@
+load("//bazel:defs.bzl", "rattle_library")
+
+rattle_library(
+    name = "endgate_crypto",
+    deps = [
+        "//crates/endgate_formats",
+        "@rattle//library/std",
+    ],
+)

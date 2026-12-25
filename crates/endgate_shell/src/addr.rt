@@ -1,0 +1,275 @@
+use crate::os::SockAddr;
+use endgate_formats::push_u64_dec;
+use endgate_net::parse_ipv6;
+use endgate_session::RemoteAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+#[total]
+pub fn format_host_port(host: &str, port: u16) -> String {
+    let hb = host.as_bytes();
+    let mut has_colon = false;
+    let mut i: usize = 0;
+    'fh_c: while i < hb.len() {
+        if hb[i] == b':' {
+            has_colon = true;
+            break;
+        }
+        i += 1;
+    }
+    let mut out = String::with_capacity(host.len().saturating_add(8));
+    if has_colon && (hb.is_empty() || hb[0] != b'[') {
+        out.push_str("[");
+        out.push_str(host);
+        out.push_str("]:");
+    } else {
+        out.push_str(host);
+        out.push_str(":");
+    }
+    push_u64_dec(&mut out, port as u64);
+    out
+}
+
+#[total]
+fn parse_u16_dec_bytes(b: &[u8]) -> Option<u16> {
+    if b.is_empty() || b.len() > 5 {
+        return None;
+    }
+    let mut acc: u32 = 0;
+    let mut i: usize = 0;
+    'pu16_b: while i < b.len() {
+        let c = b[i];
+        if c < 48 || c > 57 {
+            return None;
+        }
+        acc = acc * 10 + ((c - 48) as u32);
+        if acc > 65535 {
+            return None;
+        }
+        i += 1;
+    }
+    Some(acc as u16)
+}
+
+#[total]
+pub fn parse_ipv4_bytes(b: &[u8]) -> Option<[u8; 4]> {
+    if b.len() < 7 || b.len() > 15 {
+        return None;
+    }
+    let mut octs = [0u8; 4];
+    let mut idx: usize = 0;
+    let mut cur: u16 = 0;
+    let mut digits: usize = 0;
+    let mut i: usize = 0;
+    'v4_b: while i < b.len() {
+        let c = b[i];
+        if c == b'.' {
+            if digits == 0 || idx >= 3 || cur > 255 {
+                return None;
+            }
+            octs[idx] = cur as u8;
+            idx += 1;
+            cur = 0;
+            digits = 0;
+        } else if c >= 48 && c <= 57 {
+            cur = cur * 10 + ((c - 48) as u16);
+            digits += 1;
+            if cur > 255 || digits > 3 {
+                return None;
+            }
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    if idx != 3 || digits == 0 || cur > 255 {
+        return None;
+    }
+    octs[3] = cur as u8;
+    Some(octs)
+}
+
+#[total]
+fn strip_brackets(b: &[u8]) -> &[u8] {
+    if b.len() >= 2 && b[0] == b'[' && b[b.len() - 1] == b']' {
+        &b[1..b.len() - 1]
+    } else {
+        b
+    }
+}
+
+#[total]
+fn find_close_bracket(b: &[u8]) -> Option<usize> {
+    let mut i: usize = 0;
+    'fcb_l: while i < b.len() {
+        if b[i] == b']' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+#[total]
+pub fn parse_ip_literal(host: &str, port: u16) -> Option<SockAddr> {
+    let b = host.as_bytes();
+    if let Some(v4) = parse_ipv4_bytes(b) {
+        return Some(SockAddr::v4(v4, port));
+    }
+    let inner = strip_brackets(b);
+    if let Some(v6) = parse_ipv6(inner) {
+        return Some(SockAddr::v6(v6.octets(), port, 0, 0).normalize_mapped_v4());
+    }
+    None
+}
+
+#[total]
+pub fn is_ip_literal(host: &str) -> bool {
+    parse_ip_literal(host, 0).is_some()
+}
+
+#[total]
+pub fn is_announceable_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            if v4.is_unspecified() {
+                return false;
+            }
+            let o = v4.octets();
+            if (o[0] & 0xf0) == 224 {
+                return false;
+            }
+            if o[0] == 169 && o[1] == 254 {
+                return false;
+            }
+            true
+        }
+        IpAddr::V6(v6) => {
+            if v6.is_unspecified() {
+                return false;
+            }
+            let o = v6.octets();
+            if o[0] == 0xff {
+                return false;
+            }
+            if o[0] == 0xfe && (o[1] & 0xc0) == 0x80 {
+                return false;
+            }
+            true
+        }
+    }
+}
+
+#[total]
+pub fn parse_host_header_addr(host_hdr: &str, default_port: u16) -> Option<SocketAddr> {
+    let b = host_hdr.as_bytes();
+    if b.is_empty() {
+        return None;
+    }
+    if b[0] == b'[' {
+        let close = find_close_bracket(b)?;
+        if close <= 1 || close >= b.len() {
+            return None;
+        }
+        let v6 = parse_ipv6(&b[1..close])?;
+        let port = if close + 1 == b.len() {
+            default_port
+        } else if close + 2 < b.len() && b[close + 1] == b':' {
+            parse_u16_dec_bytes(&b[close + 2..b.len()])?
+        } else {
+            return None;
+        };
+        let sa = SockAddr::v6(v6.octets(), port, 0, 0).normalize_mapped_v4();
+        return Some(sockaddr_to_std(sa));
+    }
+    if let Some(v4) = parse_ipv4_bytes(b) {
+        return Some(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(v4[0], v4[1], v4[2], v4[3])),
+            default_port,
+        ));
+    }
+    if let Some(sa) = parse_bind_addr(host_hdr) {
+        return Some(sa);
+    }
+    if let Some(v6) = parse_ipv6(b) {
+        let sa = SockAddr::v6(v6.octets(), default_port, 0, 0).normalize_mapped_v4();
+        return Some(sockaddr_to_std(sa));
+    }
+    None
+}
+
+#[total]
+pub fn parse_bind_addr(bind: &str) -> Option<SocketAddr> {
+    let b = bind.as_bytes();
+    let mut colon: Option<usize> = None;
+    let mut i = b.len();
+    'pb_r: while i > 0 {
+        i -= 1;
+        if b[i] == b':' {
+            colon = Some(i);
+            break;
+        }
+    }
+    let c_idx = colon?;
+    if c_idx == 0 || c_idx + 1 >= b.len() {
+        return None;
+    }
+    let port = parse_u16_dec_bytes(&b[c_idx + 1..b.len()])?;
+    let host_b = &b[0..c_idx];
+    if let Some(v4) = parse_ipv4_bytes(host_b) {
+        return Some(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(v4[0], v4[1], v4[2], v4[3])),
+            port,
+        ));
+    }
+    if host_b.len() >= 2 && host_b[0] == b'[' && host_b[host_b.len() - 1] == b']' {
+        if let Some(v6) = parse_ipv6(&host_b[1..host_b.len() - 1]) {
+            return Some(SocketAddr::new(IpAddr::V6(v6), port));
+        }
+        return None;
+    }
+    if host_b == b"::" {
+        return Some(SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port));
+    }
+    if host_b == b"::1" {
+        return Some(SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), port));
+    }
+    None
+}
+
+#[total]
+pub const fn sockaddr_to_std(addr: SockAddr) -> SocketAddr {
+    match addr {
+        SockAddr::V4 { ip, port } => {
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(ip[0], ip[1], ip[2], ip[3])), port)
+        }
+        SockAddr::V6 { ip, port, .. } => SocketAddr::new(
+            IpAddr::V6(Ipv6Addr::new(
+                ((ip[0] as u16) << 8) | (ip[1] as u16),
+                ((ip[2] as u16) << 8) | (ip[3] as u16),
+                ((ip[4] as u16) << 8) | (ip[5] as u16),
+                ((ip[6] as u16) << 8) | (ip[7] as u16),
+                ((ip[8] as u16) << 8) | (ip[9] as u16),
+                ((ip[10] as u16) << 8) | (ip[11] as u16),
+                ((ip[12] as u16) << 8) | (ip[13] as u16),
+                ((ip[14] as u16) << 8) | (ip[15] as u16),
+            )),
+            port,
+        ),
+    }
+}
+
+#[total]
+pub const fn std_to_sockaddr(addr: SocketAddr) -> SockAddr {
+    match addr.ip() {
+        IpAddr::V4(v4) => SockAddr::v4(v4.octets(), addr.port()),
+        IpAddr::V6(v6) => SockAddr::v6(v6.octets(), addr.port(), 0, 0),
+    }
+}
+
+#[total]
+pub fn remote_of(addr: SockAddr) -> RemoteAddr {
+    match addr {
+        SockAddr::V4 { ip, port } => RemoteAddr::ipv4(ip[0], ip[1], ip[2], ip[3], port),
+        SockAddr::V6 { ip, port, .. } => RemoteAddr::ipv6(ip, port),
+    }
+}

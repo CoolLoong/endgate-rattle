@@ -1,0 +1,813 @@
+use crate::addr::{parse_bind_addr, sockaddr_to_std, std_to_sockaddr};
+use crate::appender::Logger;
+use crate::blackbox::BlackboxKind;
+use crate::cluster::{ClusterState, TickClock, pack_wire_vec_to_plan};
+use crate::pack_store::{DEFAULT_PACKS_DIR, scan_packs_dir};
+use crate::compute_pool::{
+    ComputePoolHandle, DEFAULT_MAX_COMPUTE_WORKERS, DEFAULT_MIN_COMPUTE_WORKERS,
+};
+use crate::control_plane::{ControlPlaneConfig, ControlPlaneHandle};
+use crate::drivers::jwks::JwksThreadHandle;
+use crate::drivers::metrics::{
+    DEFAULT_BSTATS_SERVICE_ID, DEFAULT_BSTATS_URL, MetricsThreadHandle,
+};
+use crate::drivers::ping::PingDriver;
+use crate::inbox::ShardInbox;
+use crate::io_thread::{IoJob, IoThreadHandle};
+use crate::keyfile::{
+    ForwardingKeyStatus, fill_random_bytes, generate_random_p384_key, generate_random_uuid_v4,
+    load_or_create_server_identity_key, load_tls_server_config, parse_hex_32,
+    sync_forwarding_key_file,
+};
+use crate::os::{
+    EADDRNOTAVAIL, EAFNOSUPPORT, EPOLLET, EPOLLEXCLUSIVE, EPOLLIN, EpollEvent, EpollPoller,
+    EventFd, TcpListenerOs, UdpSocketOs,
+};
+use crate::pump::Reactor;
+use crate::resolver::ResolverHandle;
+use crate::signaling_server::SignalingServer;
+use crate::tokens::{Token, encode_token};
+use crate::transport::TransportArena;
+use core::sync::atomic::{AtomicBool, Ordering};
+use endgate_auth::DISCOVERY_URI;
+use endgate_crypto::P384SigningKey;
+use endgate_formats::{Level, format_ip_port};
+use endgate_kernel::{Kernel, PROXY_VERSION_STR, ProxyConfig, parse_u64_ascii};
+use endgate_protocol::ProtocolVersion;
+use std::collections::VecDeque;
+use std::env;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::os::fd::AsRawFd;
+use std::signal::Signals;
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+
+const DISCOVERY_URI_OVERRIDE: &str = "ENDGATE_DISCOVERY_URI";
+const BSTATS_URL_OVERRIDE: &str = "ENDGATE_BSTATS_URL";
+const BSTATS_SERVICE_ID_OVERRIDE: &str = "ENDGATE_BSTATS_SERVICE_ID";
+const SHARDS_ENV: &str = "ENDGATE_SHARDS";
+const COMPUTE_WORKERS_ENV: &str = "ENDGATE_COMPUTE_WORKERS";
+const CONTROL_TOKEN_ENV: &str = "ENDGATE_CONTROL_TOKEN";
+const PLUGIN_SOCKET_ENV: &str = "ENDGATE_PLUGIN_SOCKET";
+const DEFAULT_PLUGIN_SOCKET: &str = "endgate-control.sock";
+const PACKS_DIR_ENV: &str = "ENDGATE_PACKS_DIR";
+const RESEED_INTERVAL_MS: u64 = 600_000;
+const CLOCK_TICK_MS: u64 = 10;
+const DEFAULT_MAX_SHARDS: usize = 8;
+const MAX_CONFIGURED_THREADS: usize = 256;
+
+#[derive(Clone, Drop)]
+pub struct ProxyStartOptions {
+    pub config: ProxyConfig,
+    pub config_path: Option<String>,
+    pub key_path: Option<String>,
+    pub server_key: Option<P384SigningKey>,
+    pub enable_online_keys: bool,
+    pub log_to_stdout: bool,
+}
+
+struct BackgroundHandles {
+    workers: Vec<JoinHandle<()>>,
+    tick_stop: Arc<AtomicBool>,
+    tick_wake: Arc<EventFd>,
+    tick_handle: Option<JoinHandle<()>>,
+    jwks: Option<Arc<JwksThreadHandle>>,
+    metrics: Option<Arc<MetricsThreadHandle>>,
+    control: Option<Arc<ControlPlaneHandle>>,
+    resolver: Arc<ResolverHandle>,
+    compute: Arc<ComputePoolHandle>,
+    io: Arc<IoThreadHandle>,
+}
+
+impl Drop for BackgroundHandles {
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn drop(&mut self) {}
+}
+
+pub struct ProxyServer {
+    local_addr: SocketAddr,
+    cluster: Arc<ClusterState>,
+    bg: Mutex<Option<BackgroundHandles>>,
+}
+
+impl Drop for ProxyServer {
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+#[total]
+fn format_std_addr(addr: SocketAddr) -> String {
+    let mut s = String::from("/");
+    match addr.ip() {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            s.push_str(format_ip_port(&o, false, addr.port()).as_str());
+        }
+        IpAddr::V6(v6) => {
+            s.push_str(format_ip_port(&v6.octets(), true, addr.port()).as_str());
+        }
+    }
+    s
+}
+
+#[partial]
+#[unconfined]
+fn detect_cpus() -> usize {
+    match thread::available_parallelism() {
+        Ok(n) => n.get(),
+        Err(_) => 1,
+    }
+}
+
+#[partial]
+#[unconfined]
+fn clamp_configured_threads(n: u64) -> usize {
+    let cap = MAX_CONFIGURED_THREADS as u64;
+    let clamped = if n > cap { cap } else { n };
+    clamped as usize
+}
+
+#[partial]
+#[unconfined]
+fn choose_thread_count(env_name: &str, min: usize, max: usize) -> usize {
+    if let Ok(raw) = env::var(env_name) {
+        if let Some(n) = parse_u64_ascii(raw.as_str()) {
+            if n >= 1 {
+                return clamp_configured_threads(n);
+            }
+        }
+    }
+    let cpus = detect_cpus();
+    if cpus < min {
+        min
+    } else if cpus > max {
+        max
+    } else {
+        cpus
+    }
+}
+
+#[partial]
+#[unconfined]
+fn run_tick_thread(
+    cluster: Arc<ClusterState>,
+    stop: Arc<AtomicBool>,
+    poller: EpollPoller,
+    wake: Arc<EventFd>,
+) {
+    let mut evs = [EpollEvent::new(0, 0); 4];
+    while !stop.load(Ordering::Acquire) {
+        let _ = poller.wait(&mut evs, Some(CLOCK_TICK_MS as u32));
+        if stop.load(Ordering::Acquire) {
+            let _ = wake.drain();
+            break;
+        }
+        let _ = cluster.clock.refresh();
+        cluster.ring_all_ticks();
+    }
+}
+
+impl ProxyServer {
+    #[partial]
+    #[unconfined]
+    pub fn start(opts: ProxyStartOptions) -> Result<ProxyServer, String> {
+        ProxyServer::start_full(opts, None, None)
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn start_with_logger(
+        opts: ProxyStartOptions,
+        logger: Option<Arc<Logger>>,
+    ) -> Result<ProxyServer, String> {
+        ProxyServer::start_full(opts, logger, None)
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn start_full(
+        opts: ProxyStartOptions,
+        logger: Option<Arc<Logger>>,
+        mut signals: Option<Signals>,
+    ) -> Result<ProxyServer, String> {
+        let Some(bind_std) = parse_bind_addr(opts.config.get_bind()) else {
+            let mut m = String::from("Invalid bind address: ");
+            m.push_str(opts.config.get_bind());
+            return Err(m);
+        };
+        let server_key = match opts.server_key {
+            Some(k) => k,
+            None => match &opts.key_path {
+                Some(path) => {
+                    let (k, _created) = load_or_create_server_identity_key(path.as_str())?;
+                    k
+                }
+                None => match generate_random_p384_key() {
+                    Some(k) => k,
+                    None => return Err(String::from("unable to generate server identity key")),
+                },
+            },
+        };
+
+        let tls_cfg = if !opts.config.get_tls_certificate().is_empty() {
+            let cfg = load_tls_server_config(
+                opts.config.get_tls_certificate(),
+                opts.config.get_tls_certificate_key(),
+            )?;
+            Some(Arc::new(cfg))
+        } else {
+            None
+        };
+
+        let shard_count = choose_thread_count(SHARDS_ENV, 1, DEFAULT_MAX_SHARDS);
+        let compute_workers = choose_thread_count(
+            COMPUTE_WORKERS_ENV,
+            DEFAULT_MIN_COMPUTE_WORKERS,
+            DEFAULT_MAX_COMPUTE_WORKERS,
+        );
+
+        let mut bind_std = bind_std;
+        let mut ipv6_fallback = false;
+        if let IpAddr::V6(v6) = bind_std.ip() {
+            if v6.is_unspecified() && UdpSocketOs::probe_v6_dual_stack().is_err() {
+                ipv6_fallback = true;
+                bind_std = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), bind_std.port());
+            }
+        }
+
+        let bind_sa = std_to_sockaddr(bind_std);
+        let tcp_listen_raw = match TcpListenerOs::bind(bind_sa) {
+            Ok(l) => l,
+            Err(err)
+                if bind_sa.is_v6_unspecified()
+                    && (err == EAFNOSUPPORT || err == EADDRNOTAVAIL) =>
+            {
+                ipv6_fallback = true;
+                bind_std = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), bind_std.port());
+                match TcpListenerOs::bind(std_to_sockaddr(bind_std)) {
+                    Ok(l) => l,
+                    Err(_) => {
+                        let mut m = String::from("Can't bind to ");
+                        m.push_str(format_std_addr(bind_std).as_str());
+                        return Err(m);
+                    }
+                }
+            }
+            Err(_) => {
+                let mut m = String::from("Can't bind to ");
+                m.push_str(format_std_addr(bind_std).as_str());
+                return Err(m);
+            }
+        };
+        let Ok(actual_sa) = tcp_listen_raw.local_addr() else {
+            return Err(String::from("unable to query local bind address"));
+        };
+        let local_addr = sockaddr_to_std(actual_sa);
+        let tcp_listen = Arc::new(tcp_listen_raw);
+
+        let mut pollers: VecDeque<EpollPoller> = VecDeque::with_capacity(shard_count);
+        let mut wakes: VecDeque<Arc<EventFd>> = VecDeque::with_capacity(shard_count);
+        let mut shard_inboxes: VecDeque<Arc<ShardInbox>> = VecDeque::with_capacity(shard_count);
+        let mut host_udps: VecDeque<UdpSocketOs> = VecDeque::with_capacity(shard_count);
+        let mut cluster_shards: Vec<Arc<ShardInbox>> = Vec::with_capacity(shard_count);
+        let mut compute_shards: Vec<Arc<ShardInbox>> = Vec::with_capacity(shard_count);
+        let mut resolver_shards: Vec<Arc<ShardInbox>> = Vec::with_capacity(shard_count);
+
+        let mut si: usize = 0;
+        while si < shard_count {
+            let Ok(host_udp) = UdpSocketOs::bind_reuseport(actual_sa) else {
+                let mut m = String::from("Can't bind to ");
+                m.push_str(format_std_addr(local_addr).as_str());
+                return Err(m);
+            };
+            let Ok(poller) = EpollPoller::create() else {
+                return Err(String::from("unable to create epoll instance"));
+            };
+            let Ok(wake_raw) = EventFd::create() else {
+                return Err(String::from("unable to create eventfd"));
+            };
+            let wake = Arc::new(wake_raw);
+            if poller
+                .add(wake.raw_fd(), EPOLLIN, encode_token(Token::Wake))
+                .is_err()
+                || poller
+                    .add(
+                        tcp_listen.raw_fd(),
+                        EPOLLIN | EPOLLEXCLUSIVE,
+                        encode_token(Token::Listen),
+                    )
+                    .is_err()
+                || poller
+                    .add(
+                        host_udp.raw_fd(),
+                        EPOLLIN | EPOLLET,
+                        encode_token(Token::ClientUdp),
+                    )
+                    .is_err()
+            {
+                return Err(String::from("unable to register core fds in epoll"));
+            }
+            let inbox = Arc::new(ShardInbox::new(Arc::clone(&wake)));
+            cluster_shards.push(Arc::clone(&inbox));
+            compute_shards.push(Arc::clone(&inbox));
+            resolver_shards.push(Arc::clone(&inbox));
+            shard_inboxes.push_back(inbox);
+            wakes.push_back(wake);
+            pollers.push_back(poller);
+            host_udps.push_back(host_udp);
+            si += 1;
+        }
+
+        let Ok(tick_poller) = EpollPoller::create() else {
+            return Err(String::from("unable to create tick epoll"));
+        };
+        let Ok(tick_wake_raw) = EventFd::create() else {
+            return Err(String::from("unable to create tick eventfd"));
+        };
+        let tick_wake = Arc::new(tick_wake_raw);
+        if tick_poller
+            .add(tick_wake.raw_fd(), EPOLLIN, encode_token(Token::Wake))
+            .is_err()
+        {
+            return Err(String::from("unable to register tick eventfd"));
+        }
+
+        let tick_clock = Arc::new(TickClock::new());
+        let clock = tick_clock.refresh();
+        let unix_u = if clock.unix_s > 0 {
+            clock.unix_s as u64
+        } else {
+            0
+        };
+
+        let packs_dir = match env::var(PACKS_DIR_ENV) {
+            Ok(s) if !s.is_empty() => s,
+            _ => String::from(DEFAULT_PACKS_DIR),
+        };
+        let (initial_pack_store, pack_warnings) =
+            scan_packs_dir(packs_dir.as_str(), opts.config.get_resource_packs())?;
+        let initial_pack_catalog =
+            pack_wire_vec_to_plan(initial_pack_store.to_catalog_entries().as_slice());
+
+        let cluster = Arc::new(
+            ClusterState::new(cluster_shards, Arc::clone(&tick_clock), opts.config.clone())
+                .with_packs_dir(packs_dir),
+        );
+        cluster.set_packs_dir_and_store(Arc::new(initial_pack_store));
+        {
+            let mut sm = String::from("bind=");
+            sm.push_str(format_std_addr(local_addr).as_str());
+            sm.push_str(" shards=");
+            endgate_formats::push_u64_dec(&mut sm, shard_count as u64);
+            sm.push_str(" online=");
+            sm.push_str(if opts.config.is_online_mode() {
+                "true"
+            } else {
+                "false"
+            });
+            cluster.blackbox.record(clock, -1, BlackboxKind::System, "startup", sm);
+        }
+        let io = Arc::new(IoThreadHandle::spawn(logger, Arc::clone(&cluster)));
+        let mut pwi: usize = 0;
+        while pwi < pack_warnings.len() {
+            io.submit(IoJob::Log {
+                unix_secs: unix_u,
+                thread: "main",
+                level: Level::Warn,
+                logger: "ResourcePacks",
+                message: pack_warnings[pwi].clone(),
+            });
+            pwi += 1;
+        }
+        if !initial_pack_catalog.is_empty() {
+            cluster.broadcast_pack_catalog(initial_pack_catalog);
+        }
+        if ipv6_fallback {
+            io.submit(IoJob::Log {
+                unix_secs: unix_u,
+                thread: "main",
+                level: Level::Warn,
+                logger: "ConnectionManager",
+                message: String::from(
+                    "IPv6 is not available, so the proxy listens on IPv4 only",
+                ),
+            });
+        }
+        if opts.key_path.is_some() && !opts.config.get_forwarding_key_file().is_empty() {
+            let fk_path = opts.config.get_forwarding_key_file();
+            match sync_forwarding_key_file(fk_path, &server_key) {
+                Ok(ForwardingKeyStatus::Created) => {
+                    let mut fm = String::from(
+                        "The forwarding-key-file does not exist. A new file has been created at ",
+                    );
+                    fm.push_str(fk_path);
+                    io.submit(IoJob::Log {
+                        unix_secs: unix_u,
+                        thread: "main",
+                        level: Level::Info,
+                        logger: "ConnectionManager",
+                        message: fm,
+                    });
+                }
+                Ok(ForwardingKeyStatus::Mismatched) => {
+                    let mut fm = String::from("The forwarding-key-file at ");
+                    fm.push_str(fk_path);
+                    fm.push_str(" holds a different key than the one Endgate signs with, so backends will refuse forwarded logins until you delete it and copy the new file to them.");
+                    io.submit(IoJob::Log {
+                        unix_secs: unix_u,
+                        thread: "main",
+                        level: Level::Warn,
+                        logger: "ConnectionManager",
+                        message: fm,
+                    });
+                }
+                Ok(ForwardingKeyStatus::Matched) => {}
+                Err(_) => {
+                    let mut fm = String::from("Can't write the forwarding-key-file at ");
+                    fm.push_str(fk_path);
+                    io.submit(IoJob::Log {
+                        unix_secs: unix_u,
+                        thread: "main",
+                        level: Level::Error,
+                        logger: "ConnectionManager",
+                        message: fm,
+                    });
+                }
+            }
+        }
+        let compute = Arc::new(ComputePoolHandle::spawn(compute_shards, compute_workers));
+        let resolver = Arc::new(ResolverHandle::spawn(resolver_shards));
+
+        let online_keys_enabled = opts.enable_online_keys && opts.config.is_online_mode();
+        let jwks = if online_keys_enabled {
+            let uri = match env::var(DISCOVERY_URI_OVERRIDE) {
+                Ok(v) if !v.is_empty() => {
+                    let mut wm = String::from("Minecraft services are discovered at ");
+                    wm.push_str(v.as_str());
+                    wm.push_str(" instead of the real service.");
+                    io.submit(IoJob::Log {
+                        unix_secs: unix_u,
+                        thread: "main",
+                        level: Level::Warn,
+                        logger: "ProxyServer",
+                        message: wm,
+                    });
+                    v
+                }
+                _ => {
+                    let mut u = String::from(DISCOVERY_URI);
+                    u.push_str(ProtocolVersion::MAXIMUM_VERSION.get_most_recent_supported_version());
+                    u
+                }
+            };
+            let mut ua = String::from("Endgate/");
+            ua.push_str(PROXY_VERSION_STR);
+            Some(Arc::new(JwksThreadHandle::spawn(
+                uri,
+                ua,
+                Arc::clone(&cluster),
+            )))
+        } else {
+            None
+        };
+
+        let metrics = if opts.config.get_metrics().enabled {
+            let service_id = match env::var(BSTATS_SERVICE_ID_OVERRIDE) {
+                Ok(raw) => match parse_u64_ascii(raw.as_str()) {
+                    Some(n) if n <= (i32::MAX as u64) => n as i32,
+                    _ => DEFAULT_BSTATS_SERVICE_ID,
+                },
+                Err(_) => DEFAULT_BSTATS_SERVICE_ID,
+            };
+            if service_id > 0 {
+                let server_uuid = if opts.config.get_metrics().id.is_empty() {
+                    generate_random_uuid_v4()
+                } else {
+                    opts.config.get_metrics().id.clone()
+                };
+                let (metrics_url, is_override) = match env::var(BSTATS_URL_OVERRIDE) {
+                    Ok(v) if !v.is_empty() => (v, true),
+                    _ => (String::from(DEFAULT_BSTATS_URL), false),
+                };
+                match MetricsThreadHandle::spawn(
+                    metrics_url,
+                    server_uuid,
+                    service_id,
+                    detect_cpus(),
+                    opts.config.get_metrics().log_failure,
+                    is_override,
+                    Arc::clone(&cluster),
+                    Arc::clone(&io),
+                ) {
+                    Some(m) => Some(Arc::new(m)),
+                    None => None,
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let mut listen_msg = String::from("Listening on ");
+        listen_msg.push_str(format_std_addr(local_addr).as_str());
+        if tls_cfg.is_some() {
+            listen_msg.push_str(" (HTTPS signaling enabled)");
+        }
+        io.submit(IoJob::Log {
+            unix_secs: unix_u,
+            thread: "main",
+            level: Level::Info,
+            logger: "ConnectionManager",
+            message: listen_msg,
+        });
+
+        let plg_cfg = opts.config.get_plugins();
+        let env_plugin_socket = match env::var(PLUGIN_SOCKET_ENV) {
+            Ok(s) if !s.is_empty() => Some(s),
+            _ => None,
+        };
+        let plugin_host_active = opts.config_path.is_some();
+        let control_needed = env_plugin_socket.is_some() || plugin_host_active;
+        let control = if control_needed {
+            let plugin_socket = match env_plugin_socket {
+                Some(s) => s,
+                None => String::from(DEFAULT_PLUGIN_SOCKET),
+            };
+            let managed_token = match env::var(CONTROL_TOKEN_ENV) {
+                Ok(raw) => parse_hex_32(raw.as_str()),
+                Err(_) => None,
+            };
+            let event_timeout_ms = if plg_cfg.auth_timeout_ms > 0 {
+                plg_cfg.auth_timeout_ms as u64
+            } else {
+                2000
+            };
+            let ping_timeout_ms = if plg_cfg.ping_timeout_ms > 0 {
+                plg_cfg.ping_timeout_ms as u64
+            } else {
+                300
+            };
+            let command_timeout_ms = if plg_cfg.command_timeout_ms > 0 {
+                plg_cfg.command_timeout_ms as u64
+            } else {
+                1000
+            };
+            let cp_cfg = ControlPlaneConfig {
+                plugin_socket: plugin_socket.clone(),
+                managed_token,
+                local_bind_str: format_std_addr(local_addr),
+                event_timeout_ms,
+                ping_timeout_ms,
+                command_timeout_ms,
+            };
+            let handle = ControlPlaneHandle::spawn(cp_cfg, Arc::clone(&cluster), Arc::clone(&io))?;
+            let mut cm = String::from("Control plane active plugin-socket=");
+            cm.push_str(plugin_socket.as_str());
+            io.submit(IoJob::Log {
+                unix_secs: unix_u,
+                thread: "main",
+                level: Level::Info,
+                logger: "ControlPlane",
+                message: cm,
+            });
+            Some(Arc::new(handle))
+        } else {
+            None
+        };
+
+        let mut seeds: VecDeque<[u8; 48]> = VecDeque::with_capacity(shard_count);
+        let mut sdi: usize = 0;
+        while sdi < shard_count {
+            let mut seed = [0u8; 48];
+            if !fill_random_bytes(&mut seed) {
+                return Err(String::from("unable to initialize DRBG seed"));
+            }
+            seeds.push_back(seed);
+            sdi += 1;
+        }
+
+        let tick_stop = Arc::new(AtomicBool::new(false));
+        let tick_cluster = Arc::clone(&cluster);
+        let tick_stop_bg = Arc::clone(&tick_stop);
+        let tick_wake_bg = Arc::clone(&tick_wake);
+        let tick_handle = thread::spawn(move || {
+            run_tick_thread(tick_cluster, tick_stop_bg, tick_poller, tick_wake_bg);
+        });
+
+        let mut workers: Vec<JoinHandle<()>> = Vec::with_capacity(shard_count);
+        let mut ri: usize = 0;
+        while ri < shard_count {
+            let (Some(seed), Some(poller), Some(wake), Some(host_udp), Some(inbox)) = (
+                seeds.pop_front(),
+                pollers.pop_front(),
+                wakes.pop_front(),
+                host_udps.pop_front(),
+                shard_inboxes.pop_front(),
+            ) else {
+                break;
+            };
+            let mut initial_fx = Vec::new();
+            let kernel = Kernel::new(
+                opts.config.clone(),
+                server_key,
+                online_keys_enabled,
+                &seed,
+                clock,
+                &mut initial_fx,
+            );
+
+            let (shard_signals, signal_fd) = if ri == 0 {
+                let sig = signals.take();
+                let sfd = match &sig {
+                    Some(s) => {
+                        let raw = s.as_raw_fd();
+                        if raw >= 0 {
+                            let u = raw as u32;
+                            if poller
+                                .add(u, EPOLLIN, encode_token(Token::SignalFd))
+                                .is_ok()
+                            {
+                                Some(u)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                    None => None,
+                };
+                (sig, sfd)
+            } else {
+                (None, None)
+            };
+
+            let transports = TransportArena::new_sharded(server_key, host_udp, ri, shard_count);
+            let motd = cluster.motd_clone();
+            let motd_ver = cluster.motd_version();
+            let mut reactor = Reactor {
+                shard_idx: ri,
+                poller,
+                wake,
+                signals: shard_signals,
+                signal_fd,
+                tcp_listen: Arc::clone(&tcp_listen),
+                tcp_listen_open: true,
+                transports,
+                query_udp: None,
+                signal_conns: SignalingServer::new_sharded(
+                    ri,
+                    shard_count,
+                    match &tls_cfg {
+                        Some(c) => Some(Arc::clone(c)),
+                        None => None,
+                    },
+                ),
+                pings: if ri == 0 {
+                    Some(PingDriver::new())
+                } else {
+                    None
+                },
+                kernel: Some(kernel),
+                fx: Vec::new(),
+                deferred: Vec::new(),
+                motd_ver,
+                motd,
+                inbox,
+                cluster: Arc::clone(&cluster),
+                jwks: match &jwks {
+                    Some(j) => Some(Arc::clone(j)),
+                    None => None,
+                },
+                io: Arc::clone(&io),
+                compute: Arc::clone(&compute),
+                resolver: Arc::clone(&resolver),
+                control: match &control {
+                    Some(c) => Some(Arc::clone(c)),
+                    None => None,
+                },
+                server_key,
+                local_addr,
+                config_path: opts.config_path.clone(),
+                next_reseed_ms: clock.mono_ms.saturating_add(RESEED_INTERVAL_MS),
+                shutting_down: None,
+                needs_more_work: false,
+                client_udp_again: false,
+                query_udp_again: false,
+                listen_again: false,
+                leg_udp_again: Vec::new(),
+                leg_tcp_again: Vec::new(),
+                signal_again: Vec::new(),
+                pending_reload_console: Vec::new(),
+                pending_reload_notify: false,
+                leg_targets: Vec::new(),
+                pack_snapshots: Vec::new(),
+                players_dirty: false,
+            };
+            reactor.apply_initial_effects(clock, initial_fx);
+            workers.push(thread::spawn(move || {
+                reactor.run();
+            }));
+            ri += 1;
+        }
+
+        Ok(ProxyServer {
+            local_addr,
+            cluster,
+            bg: Mutex::new(Some(BackgroundHandles {
+                workers,
+                tick_stop,
+                tick_wake,
+                tick_handle: Some(tick_handle),
+                jwks,
+                metrics,
+                control,
+                resolver,
+                compute,
+                io,
+            })),
+        })
+    }
+
+    #[total]
+    pub const fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    #[total]
+    pub fn query_port(&self) -> Option<u16> {
+        self.cluster.query_bound_port()
+    }
+
+    #[total]
+    pub fn is_shutdown(&self) -> bool {
+        self.cluster.is_shutdown()
+    }
+
+    #[total]
+    pub fn player_count(&self) -> usize {
+        self.cluster.online_players()
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn execute_console_command(&self, line: &str) -> Vec<String> {
+        self.cluster.submit_console(line)
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn suggest_console_command(&self, input: &str) -> Vec<String> {
+        self.cluster.suggest_console(input)
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn dump_blackbox(&self, reason: &str) -> Result<String, String> {
+        self.cluster.dump_blackbox(reason, true)
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn join(&self) {
+        let taken = self.bg.lock().take();
+        let Some(mut bg) = taken else {
+            return;
+        };
+        while let Some(h) = bg.workers.pop() {
+            let _ = h.join();
+        }
+        bg.tick_stop.store(true, Ordering::Release);
+        let _ = bg.tick_wake.notify();
+        if let Some(th) = bg.tick_handle.take() {
+            let _ = th.join();
+        }
+        self.cluster.set_shutdown();
+        if let Some(ref c) = bg.control {
+            c.stop_and_join();
+        }
+        if let Some(ref j) = bg.jwks {
+            j.stop_and_join();
+        }
+        if let Some(ref m) = bg.metrics {
+            m.stop_and_join();
+        }
+        bg.resolver.stop_and_join();
+        bg.compute.stop_and_join();
+        bg.io.stop_and_join();
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn shutdown(&self) {
+        self.cluster.broadcast_shutdown();
+        self.join();
+    }
+}

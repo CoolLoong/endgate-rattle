@@ -1,0 +1,270 @@
+use endgate_wire::{ActorRuntimeID, ActorUniqueID, BStr, Bytes, Uuid};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlockPos {
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Vec3f {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChunkRef {
+    pub x: i32,
+    pub z: i32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompressionAlgo {
+    None,
+    Zlib,
+    Snappy,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NetworkSettings {
+    pub threshold: u16,
+    pub algorithm: CompressionAlgo,
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct LoginRequest {
+    pub protocol: i32,
+    pub connection_request: Bytes,
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct ServerHandshake {
+    pub token: BStr,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlayStatusCode(pub i32);
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct DisconnectInfo {
+    pub reason: i32,
+    pub message: Option<BStr>,
+}
+
+#[derive(Clone, Drop, PartialEq)]
+pub struct StartGameView {
+    pub entity_id: ActorUniqueID,
+    pub runtime_id: ActorRuntimeID,
+    pub entity_game_type: i32,
+    pub pos: Vec3f,
+    pub dimension: i32,
+    pub game_type: i32,
+    pub difficulty: i32,
+    pub default_spawn: BlockPos,
+    pub time: i32,
+    pub rain_level: f32,
+    pub lightning_level: f32,
+    pub commands_enabled: bool,
+    pub game_rules_raw: Bytes,
+    pub experiments: Vec<(BStr, bool)>,
+    pub server_auth_block_breaking: bool,
+    pub block_registry_checksum: u64,
+    pub block_network_ids_are_hashes: bool,
+    pub store_entry_point_raw: Option<Bytes>,
+    pub seed_span: (usize, usize),
+    pub client_side_generation_span: (usize, usize),
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct ResourcePackRef {
+    pub id: Uuid,
+    pub version: BStr,
+    pub subpack: BStr,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResourcePackStackView {
+    pub required_span: (usize, usize),
+    pub packs_span: (usize, usize),
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub enum ResourcePackResponseKind {
+    Cancel,
+    Downloading(Vec<BStr>),
+    DownloadingFinished,
+    StackFinished,
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct ResourcePackChunkReq {
+    pub resource_name: BStr,
+    pub chunk: i32,
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct TransferInfo {
+    pub host: BStr,
+    pub port: u16,
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub enum PlayerListDelta {
+    Add(Vec<Uuid>),
+    Remove(Vec<Uuid>),
+    Mixed {
+        add: Vec<Uuid>,
+        remove: Vec<Uuid>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RespawnStateCode {
+    Searching,
+    ReadyServer,
+    ReadyClient,
+    Other(u8),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RespawnInfo {
+    pub state: RespawnStateCode,
+    pub runtime_id: ActorRuntimeID,
+    pub pos: Vec3f,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BossBarOp {
+    Add,
+    Remove,
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BossBarEvent {
+    pub boss_id: ActorUniqueID,
+    pub op: BossBarOp,
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct ScoreEntry {
+    pub scoreboard_id: i64,
+    pub objective: Option<BStr>,
+    pub remove: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MobEffectEvent {
+    pub runtime_id: ActorRuntimeID,
+    pub remove: bool,
+    pub effect_id: i32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ContainerRef {
+    pub container_id: u8,
+    pub container_type: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShapeChange {
+    pub network_id: u64,
+    pub present: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ActorLinkRef {
+    pub a: ActorUniqueID,
+    pub b: ActorUniqueID,
+    pub removes: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PublisherUpdate {
+    pub x: i32,
+    pub z: i32,
+    pub radius: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpawnUpdate {
+    pub player_respawn: bool,
+    pub x: i32,
+    pub z: i32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChunkRadius {
+    pub radius: i32,
+    pub max_radius: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlayerActionKind {
+    Respawn,
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CameraFade {
+    pub fade_in: f32,
+    pub hold: f32,
+    pub fade_out: f32,
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct TextMessage {
+    pub message: BStr,
+}
+
+#[derive(Clone, Drop, PartialEq)]
+pub enum Clientbound {
+    NetworkSettings(NetworkSettings),
+    ServerHandshake(ServerHandshake),
+    PlayStatus(PlayStatusCode),
+    Disconnect(DisconnectInfo),
+    StartGame(StartGameView),
+    ResourcePacksInfo(Vec<ResourcePackRef>),
+    ResourcePackStack(ResourcePackStackView),
+    Registry { id: u32 },
+    BiomeOrActorIds,
+    Transfer(TransferInfo),
+    AvailableCommands,
+    PlayerList(PlayerListDelta),
+    ServerStoreInfo(Option<Bytes>),
+    Respawn(RespawnInfo),
+    AddActor(ActorUniqueID),
+    RemoveActor(ActorUniqueID),
+    ActorLink(ActorLinkRef),
+    InputLocks(u32),
+    BossBar(BossBarEvent),
+    DisplayObjective(BStr),
+    RemoveObjective(BStr),
+    Scores(Vec<ScoreEntry>),
+    MobEffect(MobEffectEvent),
+    ContainerOpen(ContainerRef),
+    ContainerClose,
+    Shapes(Vec<ShapeChange>),
+    LevelChunk(ChunkRef),
+    ChunkRadiusUpdated(i32),
+    Publisher(PublisherUpdate),
+    Spawn(SpawnUpdate),
+    ChangeDimension(i32),
+}
+
+#[derive(Clone, Drop, PartialEq)]
+pub enum Serverbound {
+    Login(LoginRequest),
+    ClientHandshake,
+    RequestChunkRadius(ChunkRadius),
+    CacheStatus(bool),
+    Respawn,
+    PlayerAction(PlayerActionKind),
+    CommandRequest(BStr),
+    AuthInputPos { x: f32, z: f32 },
+    ResourcePackClientResponse(ResourcePackResponseKind),
+    ResourcePackChunkRequest(ResourcePackChunkReq),
+    ResourcePacksReadyForValidation,
+}

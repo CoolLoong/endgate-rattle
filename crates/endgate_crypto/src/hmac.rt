@@ -1,0 +1,112 @@
+use crate::sha256::sha256;
+use crate::sha512::sha384;
+
+fn xor_pad_block(key_block: &[u8], pad_byte: u8) -> Vec<u8>
+    ensures { result ≡ specs.xor_bytes pad_byte key_block.now }
+{
+    let mut out: Vec<u8> = Vec::new();
+    let mut idx: usize = 0;
+    'xor: while idx < key_block.len() {
+        out.push(key_block[idx] ^ pad_byte);
+        idx += 1;
+    }
+    out
+}
+
+fn prepare_key_256(key: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.hmac_key_block_256 key.now }
+{
+    let mut kb: Vec<u8> = Vec::new();
+    if key.len() > 64 {
+        let digest = sha256(key);
+        kb.extend_from_copies(&digest);
+        kb.extend_with_copies(0u8, 32);
+    } else {
+        kb.extend_from_copies(key);
+        kb.extend_with_copies(0u8, 64 - key.len());
+    }
+    kb
+}
+
+pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32]
+    ensures { result ≡ specs.hmac_sha256 key.now msg.now }
+{
+    let kb = prepare_key_256(key);
+    let mut inner = xor_pad_block(kb.as_slice(), 0x36);
+    inner.extend_from_copies(msg);
+    let inner_hash = sha256(inner.as_slice());
+    let mut outer = xor_pad_block(kb.as_slice(), 0x5c);
+    outer.extend_from_copies(&inner_hash);
+    sha256(outer.as_slice())
+}
+
+fn prepare_key_384(key: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.hmac_key_block_384 key.now }
+{
+    let mut kb: Vec<u8> = Vec::new();
+    if key.len() > 128 {
+        let digest = sha384(key);
+        kb.extend_from_copies(&digest);
+        kb.extend_with_copies(0u8, 80);
+    } else {
+        kb.extend_from_copies(key);
+        kb.extend_with_copies(0u8, 128 - key.len());
+    }
+    kb
+}
+
+pub fn hmac_sha384(key: &[u8], msg: &[u8]) -> [u8; 48]
+    ensures { result ≡ specs.hmac_sha384 key.now msg.now }
+{
+    let kb = prepare_key_384(key);
+    let mut inner = xor_pad_block(kb.as_slice(), 0x36);
+    inner.extend_from_copies(msg);
+    let inner_hash = sha384(inner.as_slice());
+    let mut outer = xor_pad_block(kb.as_slice(), 0x5c);
+    outer.extend_from_copies(&inner_hash);
+    sha384(outer.as_slice())
+}
+
+pub fn hkdf_extract_sha256(salt: &[u8], ikm: &[u8]) -> [u8; 32]
+    ensures { result ≡ specs.hkdf_extract_sha256 salt.now ikm.now }
+{
+    if salt.is_empty() {
+        let mut zeros: Vec<u8> = Vec::new();
+        zeros.extend_with_copies(0u8, 32);
+        hmac_sha256(zeros.as_slice(), ikm)
+    } else {
+        hmac_sha256(salt, ikm)
+    }
+}
+
+fn hkdf_step(prk: &[u8; 32], info: &[u8], prev: &[u8], counter: u8) -> [u8; 32]
+    ensures { result ≡ specs.hkdf_step_block prk.now info.now prev.now counter }
+{
+    let mut buf: Vec<u8> = Vec::new();
+    buf.extend_from_copies(prev);
+    buf.extend_from_copies(info);
+    buf.push(counter);
+    hmac_sha256(prk, buf.as_slice())
+}
+
+pub fn hkdf_expand_sha256(prk: &[u8; 32], info: &[u8], out_len: usize) -> Option<Vec<u8>>
+    ensures exact { result ≡ specs.hkdf_expand_sha256 prk.now info.now out_len }
+    ensures len { (v : List ℕ) → result ≡ Some v → length v ≡ out_len }
+{
+    if out_len > 8160 {
+        return None;
+    }
+    let n = (out_len + 31) / 32;
+    let mut prev: Vec<u8> = Vec::new();
+    let mut acc: Vec<u8> = Vec::new();
+    let mut idx: usize = 0;
+    'expand: while idx < n {
+        let blk = hkdf_step(prk, info, prev.as_slice(), (idx + 1) as u8);
+        acc.extend_from_copies(&blk);
+        prev.clear();
+        prev.extend_from_copies(&blk);
+        idx += 1;
+    }
+    acc.truncate(out_len);
+    Some(acc)
+}

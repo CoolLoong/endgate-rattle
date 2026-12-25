@@ -1,0 +1,104 @@
+use crate::kernel::{Kernel, MAX_PARKED_OFFERS, PARKED_OFFER_TIMEOUT_MS, ParkedOffer};
+use endgate_auth::{OfferIdentity, OfferVerdict, verify_offer_identity};
+use endgate_session::{Clock, ComputeJob, Effect, OfferDecision};
+
+impl Kernel {
+    pub(crate) fn on_offer(
+        &mut self,
+        clock: Clock,
+        ticket: u64,
+        identity: OfferIdentity,
+        fx: &mut Vec<Effect>,
+    ) {
+        if !self.online {
+            let decision = match verify_offer_identity(&identity, None, clock.unix_s) {
+                OfferVerdict::Accept(check) => OfferDecision::Accept(check),
+                OfferVerdict::Reject | OfferVerdict::NeedKeys => OfferDecision::Reject,
+            };
+            fx.push(Effect::OfferVerdict { ticket, decision });
+            return;
+        }
+        if !identity.cpk_is_der || identity.self_signed {
+            fx.push(Effect::OfferVerdict {
+                ticket,
+                decision: OfferDecision::Reject,
+            });
+            return;
+        }
+        match self.jwks.snapshot() {
+            Some(snap) => {
+                fx.push(Effect::Compute(ComputeJob::VerifyOffer {
+                    ticket,
+                    identity,
+                    jwks: snap.clone(),
+                    now_unix: clock.unix_s,
+                    from_parked: false,
+                }));
+            }
+            None => {
+                if self.parked_offers.len() >= MAX_PARKED_OFFERS {
+                    fx.push(Effect::OfferVerdict {
+                        ticket,
+                        decision: OfferDecision::Reject,
+                    });
+                    return;
+                }
+                self.parked_offers.push(ParkedOffer {
+                    ticket,
+                    identity,
+                    deadline_ms: clock.mono_ms.saturating_add(PARKED_OFFER_TIMEOUT_MS),
+                });
+                let _ = self.jwks.request(clock.mono_ms, false, fx);
+            }
+        }
+    }
+
+    pub(crate) fn resume_parked_offers(&mut self, clock: Clock, fx: &mut Vec<Effect>) {
+        let parked = core::mem::replace(&mut self.parked_offers, Vec::new());
+        let mut i: usize = 0;
+        'ro_l: while i < parked.len() {
+            let p = &parked[i];
+            if !self.online {
+                let decision = match verify_offer_identity(&p.identity, None, clock.unix_s) {
+                    OfferVerdict::Accept(c) => OfferDecision::Accept(c),
+                    OfferVerdict::Reject | OfferVerdict::NeedKeys => OfferDecision::Reject,
+                };
+                fx.push(Effect::OfferVerdict {
+                    ticket: p.ticket,
+                    decision,
+                });
+            } else if !p.identity.cpk_is_der || p.identity.self_signed {
+                fx.push(Effect::OfferVerdict {
+                    ticket: p.ticket,
+                    decision: OfferDecision::Reject,
+                });
+            } else if let Some(snap) = self.jwks.snapshot() {
+                fx.push(Effect::Compute(ComputeJob::VerifyOffer {
+                    ticket: p.ticket,
+                    identity: p.identity.clone(),
+                    jwks: snap.clone(),
+                    now_unix: clock.unix_s,
+                    from_parked: true,
+                }));
+            } else {
+                fx.push(Effect::OfferVerdict {
+                    ticket: p.ticket,
+                    decision: OfferDecision::Reject,
+                });
+            }
+            i += 1;
+        }
+    }
+
+    pub(crate) fn reject_parked_offers(&mut self, fx: &mut Vec<Effect>) {
+        let parked = core::mem::replace(&mut self.parked_offers, Vec::new());
+        let mut i: usize = 0;
+        'rpo_l: while i < parked.len() {
+            fx.push(Effect::OfferVerdict {
+                ticket: parked[i].ticket,
+                decision: OfferDecision::Reject,
+            });
+            i += 1;
+        }
+    }
+}

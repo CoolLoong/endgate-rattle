@@ -1,0 +1,347 @@
+use core::marker::Model;
+
+pub const EPOLLIN: u32 = 0x001;
+pub const EPOLLPRI: u32 = 0x002;
+pub const EPOLLOUT: u32 = 0x004;
+pub const EPOLLERR: u32 = 0x008;
+pub const EPOLLHUP: u32 = 0x010;
+pub const EPOLLRDHUP: u32 = 0x2000;
+pub const EPOLLEXCLUSIVE: u32 = 0x1000_0000;
+pub const EPOLLONESHOT: u32 = 0x4000_0000;
+pub const EPOLLET: u32 = 0x8000_0000;
+
+pub const AF_INET: u16 = 2;
+pub const AF_INET6: u16 = 10;
+
+pub const NANOS_PER_SEC: u64 = 1_000_000_000;
+const MAX_SECS_U64: u64 = 18_446_744_073;
+
+#[total]
+fn slice_to_array2(src: &[u8]) -> [u8; 2]
+    requires { length src.now ≡ 2 }
+    ensures { result ≡ src.now }
+{
+    let mut out = [0u8; 2];
+    out.copy_from_slice(src);
+    out
+}
+
+#[total]
+fn slice_to_array4(src: &[u8]) -> [u8; 4]
+    requires { length src.now ≡ 4 }
+    ensures { result ≡ src.now }
+{
+    let mut out = [0u8; 4];
+    out.copy_from_slice(src);
+    out
+}
+
+#[total]
+fn slice_to_array8(src: &[u8]) -> [u8; 8]
+    requires { length src.now ≡ 8 }
+    ensures { result ≡ src.now }
+{
+    let mut out = [0u8; 8];
+    out.copy_from_slice(src);
+    out
+}
+
+#[total]
+fn slice_to_array16(src: &[u8]) -> [u8; 16]
+    requires { length src.now ≡ 16 }
+    ensures { result ≡ src.now }
+{
+    let mut out = [0u8; 16];
+    out.copy_from_slice(src);
+    out
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EpollEvent {
+    pub events: u32,
+    pub token: u64,
+}
+
+impl Model for EpollEvent {
+    ghost Value = { specs.EpollEventModel };
+    ghost EpollEvent = {
+        λ events token. record {
+            events = events;
+            token = token;
+        }
+    };
+}
+
+impl EpollEvent {
+    #[total]
+    pub const fn new(events: u32, token: u64) -> EpollEvent
+        ensures { result ≡ record { events = events; token = token } }
+    {
+        EpollEvent { events, token }
+    }
+
+    #[total]
+    pub fn encode(self) -> [u8; 12]
+        ensures layout { result ≡ specs.encode_epoll_event self }
+        ensures roundtrip { specs.decode_epoll_event result ≡ self }
+    {
+        let mut raw = [0u8; 12];
+        raw[..4].copy_from_slice(&self.events.to_le_bytes());
+        raw[4..12].copy_from_slice(&self.token.to_le_bytes());
+        raw
+    }
+
+    #[total]
+    pub fn decode(raw: [u8; 12]) -> EpollEvent
+        ensures exact { result ≡ specs.decode_epoll_event raw }
+        ensures roundtrip { specs.encode_epoll_event result ≡ raw }
+    {
+        let events = u32::from_le_bytes(slice_to_array4(&raw[..4]));
+        let token = u64::from_le_bytes(slice_to_array8(&raw[4..12]));
+        EpollEvent { events, token }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Itimerspec;
+
+impl Itimerspec {
+    #[total]
+    pub fn disarm() -> [u8; 32]
+        ensures layout { result ≡ specs.itimerspec_disarm }
+        ensures zero_value { specs.itimerspec_decode_value_ns result ≡ Some 0 }
+    {
+        [0u8; 32]
+    }
+
+    #[total]
+    pub fn one_shot_after_ns(delay_ns: u64) -> [u8; 32]
+        ensures layout { result ≡ specs.itimerspec_one_shot delay_ns }
+        ensures armed_positive { 0 < specs.arm_delay_ns delay_ns }
+        ensures roundtrip {
+            specs.itimerspec_decode_value_ns result ≡ Some (specs.arm_delay_ns delay_ns)
+        }
+        ensures exact_positive {
+            0 < delay_ns → specs.itimerspec_decode_value_ns result ≡ Some delay_ns
+        }
+    {
+        let armed = if delay_ns == 0 { 1 } else { delay_ns };
+        let sec = armed / NANOS_PER_SEC;
+        let nsec = armed % NANOS_PER_SEC;
+        let mut raw = [0u8; 32];
+        raw[16..24].copy_from_slice(&sec.to_le_bytes());
+        raw[24..32].copy_from_slice(&nsec.to_le_bytes());
+        raw
+    }
+
+    #[total]
+    pub fn decode_value_ns(raw: [u8; 32]) -> Option<u64>
+        ensures { result ≡ specs.itimerspec_decode_value_ns raw }
+    {
+        let sec = u64::from_le_bytes(slice_to_array8(&raw[16..24]));
+        let nsec = u64::from_le_bytes(slice_to_array8(&raw[24..32]));
+        if nsec < NANOS_PER_SEC && sec <= MAX_SECS_U64 {
+            let base = sec * NANOS_PER_SEC;
+            if nsec <= u64::MAX - base {
+                Some(base + nsec)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SockAddr {
+    V4 {
+        ip: [u8; 4],
+        port: u16,
+    },
+    V6 {
+        ip: [u8; 16],
+        port: u16,
+        flowinfo: u32,
+        scope_id: u32,
+    },
+}
+
+impl Model for SockAddr {
+    ghost Value = { specs.SockAddrModel };
+    ghost V4 = { λ ip port. specs.SockV4 ip port };
+    ghost V6 = { λ ip port flowinfo scope_id. specs.SockV6 ip port flowinfo scope_id };
+}
+
+impl SockAddr {
+    #[total]
+    pub const fn v4(ip: [u8; 4], port: u16) -> SockAddr
+        ensures { result ≡ specs.SockV4 ip port }
+    {
+        SockAddr::V4 { ip, port }
+    }
+
+    #[total]
+    pub const fn v6(ip: [u8; 16], port: u16, flowinfo: u32, scope_id: u32) -> SockAddr
+        ensures { result ≡ specs.SockV6 ip port flowinfo scope_id }
+    {
+        SockAddr::V6 {
+            ip,
+            port,
+            flowinfo,
+            scope_id,
+        }
+    }
+
+    #[total]
+    pub const fn port(self) -> u16
+        ensures { result ≡ specs.sockaddr_port self }
+    {
+        match self {
+            SockAddr::V4 { port, .. } => port,
+            SockAddr::V6 { port, .. } => port,
+        }
+    }
+
+    #[total]
+    pub const fn is_v6_unspecified(self) -> bool {
+        match self {
+            SockAddr::V4 { .. } => false,
+            SockAddr::V6 { ip, .. } => {
+                ip[0] == 0
+                    && ip[1] == 0
+                    && ip[2] == 0
+                    && ip[3] == 0
+                    && ip[4] == 0
+                    && ip[5] == 0
+                    && ip[6] == 0
+                    && ip[7] == 0
+                    && ip[8] == 0
+                    && ip[9] == 0
+                    && ip[10] == 0
+                    && ip[11] == 0
+                    && ip[12] == 0
+                    && ip[13] == 0
+                    && ip[14] == 0
+                    && ip[15] == 0
+            }
+        }
+    }
+
+    #[total]
+    pub const fn normalize_mapped_v4(self) -> SockAddr {
+        match self {
+            SockAddr::V4 { .. } => self,
+            SockAddr::V6 { ip, port, .. } => {
+                if ip[0] == 0
+                    && ip[1] == 0
+                    && ip[2] == 0
+                    && ip[3] == 0
+                    && ip[4] == 0
+                    && ip[5] == 0
+                    && ip[6] == 0
+                    && ip[7] == 0
+                    && ip[8] == 0
+                    && ip[9] == 0
+                    && ip[10] == 0xff
+                    && ip[11] == 0xff
+                {
+                    SockAddr::V4 {
+                        ip: [ip[12], ip[13], ip[14], ip[15]],
+                        port,
+                    }
+                } else {
+                    self
+                }
+            }
+        }
+    }
+
+    #[total]
+    pub const fn to_v4_mapped_v6(ip: [u8; 4], port: u16) -> SockAddr {
+        SockAddr::V6 {
+            ip: [
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, ip[0], ip[1], ip[2], ip[3],
+            ],
+            port,
+            flowinfo: 0,
+            scope_id: 0,
+        }
+    }
+
+    #[total]
+    pub fn encode_v4(ip: [u8; 4], port: u16) -> [u8; 16]
+        ensures { result ≡ specs.encode_sockaddr_v4 ip port }
+    {
+        let mut raw = [0u8; 16];
+        raw[..2].copy_from_slice(&AF_INET.to_le_bytes());
+        raw[2..4].copy_from_slice(&port.to_be_bytes());
+        raw[4..8].copy_from_slice(&ip);
+        raw
+    }
+
+    #[total]
+    pub fn encode_v6(
+        ip: [u8; 16],
+        port: u16,
+        flowinfo: u32,
+        scope_id: u32,
+    ) -> [u8; 28]
+        ensures { result ≡ specs.encode_sockaddr_v6 ip port flowinfo scope_id }
+    {
+        let mut raw = [0u8; 28];
+        raw[..2].copy_from_slice(&AF_INET6.to_le_bytes());
+        raw[2..4].copy_from_slice(&port.to_be_bytes());
+        raw[4..8].copy_from_slice(&flowinfo.to_le_bytes());
+        raw[8..24].copy_from_slice(&ip);
+        raw[24..28].copy_from_slice(&scope_id.to_le_bytes());
+        raw
+    }
+
+    #[total]
+    pub fn to_raw_128(self) -> ([u8; 128], [u8; 4])
+        ensures layout { result ≡ specs.sockaddr_to_raw_128 self }
+        ensures roundtrip { specs.decode_sockaddr result.0 result.1 ≡ Some self }
+    {
+        let mut buf = [0u8; 128];
+        match self {
+            SockAddr::V4 { ip, port } => {
+                buf[..16].copy_from_slice(&SockAddr::encode_v4(ip, port));
+                (buf, 16u32.to_le_bytes())
+            }
+            SockAddr::V6 {
+                ip,
+                port,
+                flowinfo,
+                scope_id,
+            } => {
+                buf[..28].copy_from_slice(&SockAddr::encode_v6(ip, port, flowinfo, scope_id));
+                (buf, 28u32.to_le_bytes())
+            }
+        }
+    }
+
+    #[total]
+    pub fn decode_sockaddr(buf: &[u8; 128], len_bytes: &[u8; 4]) -> Option<SockAddr>
+        ensures { result ≡ specs.decode_sockaddr buf.now len_bytes.now }
+    {
+        let addr_len = u32::from_le_bytes(*len_bytes);
+        let family = u16::from_le_bytes(slice_to_array2(&buf[..2]));
+        let port = u16::from_be_bytes(slice_to_array2(&buf[2..4]));
+        if family == AF_INET && addr_len >= 16 {
+            Some(SockAddr::V4 {
+                ip: slice_to_array4(&buf[4..8]),
+                port,
+            })
+        } else if family == AF_INET6 && addr_len >= 28 {
+            Some(SockAddr::V6 {
+                ip: slice_to_array16(&buf[8..24]),
+                port,
+                flowinfo: u32::from_le_bytes(slice_to_array4(&buf[4..8])),
+                scope_id: u32::from_le_bytes(slice_to_array4(&buf[24..28])),
+            })
+        } else {
+            None
+        }
+    }
+}

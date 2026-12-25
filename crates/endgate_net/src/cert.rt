@@ -1,0 +1,240 @@
+use core::str;
+use endgate_crypto::{P256SigningKey, P256VerifyingKey, ecdsa_p256_raw_to_der, sha256, sign_es256};
+use endgate_formats::from_unix_secs;
+
+pub(crate) fn ecdsa_p256_raw64_to_der(raw: &[u8; 64]) -> Vec<u8> {
+    let r: [u8; 32] = [
+        raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+        raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
+        raw[16], raw[17], raw[18], raw[19], raw[20], raw[21], raw[22], raw[23],
+        raw[24], raw[25], raw[26], raw[27], raw[28], raw[29], raw[30], raw[31],
+    ];
+    let s: [u8; 32] = [
+        raw[32], raw[33], raw[34], raw[35], raw[36], raw[37], raw[38], raw[39],
+        raw[40], raw[41], raw[42], raw[43], raw[44], raw[45], raw[46], raw[47],
+        raw[48], raw[49], raw[50], raw[51], raw[52], raw[53], raw[54], raw[55],
+        raw[56], raw[57], raw[58], raw[59], raw[60], raw[61], raw[62], raw[63],
+    ];
+    ecdsa_p256_raw_to_der(&r, &s)
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct DtlsCert {
+    pub signing_key: P256SigningKey,
+    pub verifying_key: P256VerifyingKey,
+    pub cert_der: Vec<u8>,
+    pub fingerprint_bytes: [u8; 32],
+    pub fingerprint_line: String,
+}
+
+fn push_der_len(out: &mut Vec<u8>, len: usize) {
+    if len < 128 {
+        out.push(len as u8);
+    } else if len < 256 {
+        out.push(0x81);
+        out.push(len as u8);
+    } else if len < 65536 {
+        out.push(0x82);
+        out.push(((len >> 8) & 0xff) as u8);
+        out.push((len & 0xff) as u8);
+    } else {
+        out.push(0x83);
+        out.push(((len >> 16) & 0xff) as u8);
+        out.push(((len >> 8) & 0xff) as u8);
+        out.push((len & 0xff) as u8);
+    }
+}
+
+fn wrap_der(tag: u8, body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(body.len() + 5);
+    out.push(tag);
+    push_der_len(&mut out, body.len());
+    out.extend_from_copies(body);
+    out
+}
+
+fn encode_utc_time(unix_secs: u64) -> [u8; 15] {
+    let (yy, mo, da, hh, mi, sc) = match from_unix_secs(unix_secs) {
+        Some(dt) => (
+            (dt.year % 100) as u8,
+            dt.month,
+            dt.day,
+            dt.hour,
+            dt.minute,
+            dt.second,
+        ),
+        None => (26u8, 1u8, 1u8, 0u8, 0u8, 0u8),
+    };
+    [
+        0x17,
+        0x0d,
+        b'0' + (yy / 10),
+        b'0' + (yy % 10),
+        b'0' + (mo / 10),
+        b'0' + (mo % 10),
+        b'0' + (da / 10),
+        b'0' + (da % 10),
+        b'0' + (hh / 10),
+        b'0' + (hh % 10),
+        b'0' + (mi / 10),
+        b'0' + (mi % 10),
+        b'0' + (sc / 10),
+        b'0' + (sc % 10),
+        b'Z',
+    ]
+}
+
+const fn hex_upper_char(n: u8) -> u8 {
+    let v = n & 0x0f;
+    if v < 10 { b'0' + v } else { b'A' + (v - 10) }
+}
+
+pub fn format_sha256_fingerprint(digest: &[u8; 32]) -> String {
+    let mut bytes = Vec::with_capacity(103);
+    bytes.extend_from_copies(b"sha-256 ");
+    let mut i: usize = 0;
+    'fp_f: while i < 32 {
+        if i > 0 {
+            bytes.push(b':');
+        }
+        bytes.push(hex_upper_char((digest[i] >> 4) & 0x0f));
+        bytes.push(hex_upper_char(digest[i] & 0x0f));
+        i += 1;
+    }
+    match str::from_utf8(bytes.as_slice()) {
+        Ok(s) => String::from(s),
+        Err(_) => String::new(),
+    }
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= b'0' && b <= b'9' {
+        Some(b - b'0')
+    } else if b >= b'a' && b <= b'f' {
+        Some(b - b'a' + 10)
+    } else if b >= b'A' && b <= b'F' {
+        Some(b - b'A' + 10)
+    } else {
+        None
+    }
+}
+
+pub fn parse_sha256_fingerprint(text: &str) -> Option<[u8; 32]> {
+    let b = text.as_bytes();
+    let hex_part = if b.len() >= 8
+        && (b[0] == b's' || b[0] == b'S')
+        && (b[1] == b'h' || b[1] == b'H')
+        && (b[2] == b'a' || b[2] == b'A')
+        && b[3] == b'-'
+        && b[4] == b'2'
+        && b[5] == b'5'
+        && b[6] == b'6'
+        && b[7] == b' '
+    {
+        &b[8..b.len()]
+    } else {
+        b
+    };
+    if hex_part.len() != 95 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    let mut i: usize = 0;
+    'fp_p: while i < 32 {
+        let base = i * 3;
+        let hi = hex_nibble(hex_part[base])?;
+        let lo = hex_nibble(hex_part[base + 1])?;
+        if i < 31 && hex_part[base + 2] != b':' {
+            return None;
+        }
+        out[i] = (hi << 4) | lo;
+        i += 1;
+    }
+    Some(out)
+}
+
+pub fn generate_libwebrtc_cert(
+    key_seed: &[u8; 32],
+    serial_seed: &[u8; 8],
+    now_unix_secs: u64,
+) -> Option<DtlsCert> {
+    let mut priv_bytes = *key_seed;
+    priv_bytes[0] = priv_bytes[0] & 0x7f;
+    let signing_key = match P256SigningKey::from_bytes(priv_bytes) {
+        Some(k) => k,
+        None => {
+            let mut one = [0u8; 32];
+            one[31] = 1;
+            P256SigningKey::from_bytes(one)?
+        }
+    };
+    let verifying_key = signing_key.verifying_key()?;
+    let spki = verifying_key.to_spki_der();
+
+    let mut serial = [0u8; 9];
+    serial[0] = 0x00;
+    serial[1] = serial_seed[0] | 0x80;
+    serial[2] = serial_seed[1];
+    serial[3] = serial_seed[2];
+    serial[4] = serial_seed[3];
+    serial[5] = serial_seed[4];
+    serial[6] = serial_seed[5];
+    serial[7] = serial_seed[6];
+    serial[8] = serial_seed[7];
+    let serial_tlv = wrap_der(0x02, &serial);
+
+    let sig_alg: [u8; 12] = [0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
+    let cn_name: [u8; 19] = [
+        0x30, 0x11, 0x31, 0x0f, 0x30, 0x0d, 0x06, 0x03, 0x55, 0x04, 0x03, 0x0c, 0x06, b'W', b'e',
+        b'b', b'R', b'T', b'C',
+    ];
+
+    let not_before_s = if now_unix_secs >= 86400 { now_unix_secs - 86400 } else { 0 };
+    let not_after_s = now_unix_secs.saturating_add(30 * 86400);
+    let nb = encode_utc_time(not_before_s);
+    let na = encode_utc_time(not_after_s);
+    let mut val_body = Vec::with_capacity(30);
+    val_body.extend_from_copies(&nb);
+    val_body.extend_from_copies(&na);
+    let validity = wrap_der(0x30, val_body.as_slice());
+
+    let version_v3: [u8; 5] = [0xa0, 0x03, 0x02, 0x01, 0x02];
+    let mut tbs_body = Vec::with_capacity(200);
+    tbs_body.extend_from_copies(&version_v3);
+    tbs_body.extend_from_copies(serial_tlv.as_slice());
+    tbs_body.extend_from_copies(&sig_alg);
+    tbs_body.extend_from_copies(&cn_name);
+    tbs_body.extend_from_copies(validity.as_slice());
+    tbs_body.extend_from_copies(&cn_name);
+    tbs_body.extend_from_copies(&spki);
+    let tbs_der = wrap_der(0x30, tbs_body.as_slice());
+
+    let raw_sig = sign_es256(&signing_key, tbs_der.as_slice())?;
+    let der_sig = ecdsa_p256_raw64_to_der(&raw_sig);
+    let mut sig_bits = Vec::with_capacity(der_sig.len() + 1);
+    sig_bits.push(0x00);
+    sig_bits.extend_from_copies(der_sig.as_slice());
+    let sig_bitstring = wrap_der(0x03, sig_bits.as_slice());
+
+    let mut cert_body = Vec::with_capacity(
+        tbs_der
+            .len()
+            .saturating_add(sig_alg.len())
+            .saturating_add(sig_bitstring.len()),
+    );
+    cert_body.extend_from_copies(tbs_der.as_slice());
+    cert_body.extend_from_copies(&sig_alg);
+    cert_body.extend_from_copies(sig_bitstring.as_slice());
+    let cert_der = wrap_der(0x30, cert_body.as_slice());
+
+    let fingerprint_bytes = sha256(cert_der.as_slice());
+    let fingerprint_line = format_sha256_fingerprint(&fingerprint_bytes);
+
+    Some(DtlsCert {
+        signing_key,
+        verifying_key,
+        cert_der,
+        fingerprint_bytes,
+        fingerprint_line,
+    })
+}

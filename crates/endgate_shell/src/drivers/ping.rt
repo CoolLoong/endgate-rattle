@@ -1,0 +1,379 @@
+use crate::addr::parse_ip_literal;
+use crate::os::{
+    EAGAIN, EINTR, EPOLLERR, EPOLLHUP, EPOLLIN, EPOLLOUT, EpollPoller, SockAddr, TcpStreamOs,
+};
+use crate::resolver::{ResolveReq, ResolverHandle};
+use crate::tokens::{Token, encode_token};
+use endgate_net::{PingClient, PingProgress};
+use endgate_session::ServerTarget;
+
+const PING_TIMEOUT_MS: u64 = 1000;
+
+enum PingSlotStage {
+    Resolving,
+    Running {
+        client: PingClient,
+        stream: TcpStreamOs,
+        write_interest: bool,
+    },
+}
+
+impl Drop for PingSlotStage {
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn drop(&mut self) {}
+}
+
+struct PingSlot {
+    name: String,
+    host: String,
+    port: u16,
+    stage: PingSlotStage,
+}
+
+impl Drop for PingSlot {
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn drop(&mut self) {}
+}
+
+pub struct PingDriver {
+    slots: Vec<Option<PingSlot>>,
+    results: Vec<(String, Vec<u8>)>,
+    deadline_ms: Option<u64>,
+    in_flight: bool,
+}
+
+impl Drop for PingDriver {
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn drop(&mut self) {}
+}
+
+#[partial]
+#[unconfined]
+fn start_ping_stream(
+    slot_u32: u32,
+    host: &str,
+    port: u16,
+    addr: SockAddr,
+    poller: &EpollPoller,
+    now_ms: u64,
+) -> Option<PingSlotStage> {
+    let stream = TcpStreamOs::connect(addr).ok()?;
+    let tok = encode_token(Token::PingTcp(slot_u32));
+    if poller.add(stream.raw_fd(), EPOLLIN | EPOLLOUT, tok).is_err() {
+        return None;
+    }
+    let client = PingClient::new(host, port, now_ms, PING_TIMEOUT_MS);
+    Some(PingSlotStage::Running {
+        client,
+        stream,
+        write_interest: true,
+    })
+}
+
+impl PingDriver {
+    #[total]
+    pub fn new() -> PingDriver {
+        PingDriver {
+            slots: Vec::new(),
+            results: Vec::new(),
+            deadline_ms: None,
+            in_flight: false,
+        }
+    }
+
+    #[total]
+    pub const fn deadline_ms(&self) -> Option<u64> {
+        self.deadline_ms
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn start(
+        &mut self,
+        targets: Vec<ServerTarget>,
+        poller: &EpollPoller,
+        resolver: &ResolverHandle,
+        now_ms: u64,
+    ) {
+        if self.in_flight {
+            return;
+        }
+        self.clear(poller);
+        self.results.clear();
+        self.in_flight = true;
+        self.deadline_ms = Some(now_ms.saturating_add(PING_TIMEOUT_MS));
+
+        let mut i: usize = 0;
+        while i < targets.len() {
+            if self.slots.len() >= 256 {
+                break;
+            }
+            let t = &targets[i];
+            let slot_u32 = self.slots.len() as u32;
+            let direct = match parse_ip_literal(t.host.as_str(), t.port) {
+                Some(sa) => Some(sa),
+                None => {
+                    if t.host.as_str() == "localhost" {
+                        Some(SockAddr::v4([127, 0, 0, 1], t.port))
+                    } else {
+                        None
+                    }
+                }
+            };
+            match direct {
+                Some(sa) => {
+                    if let Some(stage) = start_ping_stream(
+                        slot_u32,
+                        t.host.as_str(),
+                        t.port,
+                        sa,
+                        poller,
+                        now_ms,
+                    ) {
+                        self.slots.push(Some(PingSlot {
+                            name: t.name.clone(),
+                            host: t.host.clone(),
+                            port: t.port,
+                            stage,
+                        }));
+                    } else {
+                        self.slots.push(None);
+                    }
+                }
+                None => {
+                    resolver.submit(ResolveReq::Ping {
+                        slot: slot_u32,
+                        host: t.host.clone(),
+                        port: t.port,
+                    });
+                    self.slots.push(Some(PingSlot {
+                        name: t.name.clone(),
+                        host: t.host.clone(),
+                        port: t.port,
+                        stage: PingSlotStage::Resolving,
+                    }));
+                }
+            }
+            i += 1;
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn on_resolved(
+        &mut self,
+        slot: u32,
+        addr: Option<SockAddr>,
+        poller: &EpollPoller,
+        now_ms: u64,
+    ) {
+        let idx = slot as usize;
+        if idx >= self.slots.len() {
+            return;
+        }
+        let Some(mut item) = self.slots[idx].take() else {
+            return;
+        };
+        let is_resolving = match &item.stage {
+            PingSlotStage::Resolving => true,
+            PingSlotStage::Running { .. } => false,
+        };
+        if !is_resolving {
+            self.slots[idx] = Some(item);
+            return;
+        }
+        let Some(sa) = addr else {
+            return;
+        };
+        if let Some(stage) = start_ping_stream(
+            slot,
+            item.host.as_str(),
+            item.port,
+            sa,
+            poller,
+            now_ms,
+        ) {
+            item.stage = stage;
+            self.slots[idx] = Some(item);
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn on_ready(&mut self, slot: u32, events: u32, poller: &EpollPoller) {
+        let idx = slot as usize;
+        if idx >= self.slots.len() {
+            return;
+        }
+        let Some(mut item) = self.slots[idx].take() else {
+            return;
+        };
+        let mut finish_body: Option<Vec<u8>> = None;
+        let mut keep = true;
+        match &mut item.stage {
+            PingSlotStage::Resolving => {}
+            PingSlotStage::Running {
+                client,
+                stream,
+                write_interest,
+            } => {
+                let mut wg: usize = 0;
+                while wg < 16 && !client.pending_output().is_empty() {
+                    wg += 1;
+                    let pending = client.pending_output();
+                    match stream.write(pending) {
+                        Ok(0) => {
+                            keep = false;
+                            break;
+                        }
+                        Ok(n) => {
+                            client.advance_output(n);
+                        }
+                        Err(e) => {
+                            if e == EAGAIN || e == EINTR {
+                                break;
+                            }
+                            keep = false;
+                            break;
+                        }
+                    }
+                }
+                if keep && client.pending_output().is_empty() && *write_interest {
+                    let tok = encode_token(Token::PingTcp(slot));
+                    let _ = poller.modify(stream.raw_fd(), EPOLLIN, tok);
+                    *write_interest = false;
+                }
+                if keep {
+                    let mut buf = [0u8; 4096];
+                    let mut rg: usize = 0;
+                    while rg < 16 {
+                        rg += 1;
+                        match stream.read(&mut buf) {
+                            Ok(0) => {
+                                match client.on_eof() {
+                                    PingProgress::Body(b) => {
+                                        finish_body = Some(b);
+                                        keep = false;
+                                    }
+                                    PingProgress::Failed(_) | PingProgress::Pending => {
+                                        keep = false;
+                                    }
+                                }
+                                break;
+                            }
+                            Ok(n) => {
+                                let lim = if n <= buf.len() { n } else { buf.len() };
+                                match client.on_bytes(&buf[0..lim]) {
+                                    PingProgress::Pending => {}
+                                    PingProgress::Body(b) => {
+                                        finish_body = Some(b);
+                                        keep = false;
+                                        break;
+                                    }
+                                    PingProgress::Failed(_) => {
+                                        keep = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                if e == EAGAIN || e == EINTR {
+                                    break;
+                                }
+                                keep = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if keep && (events & (EPOLLERR | EPOLLHUP)) != 0 {
+                    match client.on_eof() {
+                        PingProgress::Body(b) => {
+                            finish_body = Some(b);
+                        }
+                        _ => {}
+                    }
+                    keep = false;
+                }
+                if !keep {
+                    let _ = poller.delete(stream.raw_fd());
+                    stream.close();
+                }
+            }
+        }
+        if let Some(body) = finish_body {
+            self.results.push((item.name.clone(), body));
+        }
+        if keep {
+            self.slots[idx] = Some(item);
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn expire(&mut self, now_ms: u64, poller: &EpollPoller) -> Option<Vec<(String, Vec<u8>)>> {
+        if !self.in_flight {
+            return None;
+        }
+        let round_expired = match self.deadline_ms {
+            Some(d) => now_ms >= d,
+            None => true,
+        };
+        let mut active: usize = 0;
+        let mut i: usize = 0;
+        while i < self.slots.len() {
+            let mut drop_slot = round_expired;
+            if let Some(ref mut item) = self.slots[i] {
+                if let PingSlotStage::Running { client, .. } = &mut item.stage {
+                    if let PingProgress::Failed(_) = client.on_timeout(now_ms) {
+                        drop_slot = true;
+                    }
+                }
+                if drop_slot {
+                    if let PingSlotStage::Running { stream, .. } = &mut item.stage {
+                        let _ = poller.delete(stream.raw_fd());
+                        stream.close();
+                    }
+                } else {
+                    active = active.saturating_add(1);
+                }
+            }
+            if drop_slot {
+                self.slots[i] = None;
+            }
+            i += 1;
+        }
+        if active == 0 || round_expired {
+            self.clear(poller);
+            self.in_flight = false;
+            self.deadline_ms = None;
+            let out = core::mem::replace(&mut self.results, Vec::new());
+            return Some(out);
+        }
+        None
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn clear(&mut self, poller: &EpollPoller) {
+        let mut i: usize = 0;
+        while i < self.slots.len() {
+            if let Some(mut item) = self.slots[i].take() {
+                if let PingSlotStage::Running { ref mut stream, .. } = item.stage {
+                    let _ = poller.delete(stream.raw_fd());
+                    stream.close();
+                }
+            }
+            i += 1;
+        }
+        self.slots.clear();
+        self.deadline_ms = None;
+        self.in_flight = false;
+    }
+}

@@ -1,0 +1,688 @@
+use std::simd::cmp::SimdPartialOrd;
+use std::simd::{Select, Simd, ToBytes};
+
+ghost { from Prim.Native.Nat use bit_xor };
+ghost { from native.List use drop, get_or, length, replicate, take };
+ghost { from std.List use map };
+
+const SBOX: [u8; 256] = [
+    0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76,
+    0xca, 0x82, 0xc9, 0x7d, 0xfa, 0x59, 0x47, 0xf0, 0xad, 0xd4, 0xa2, 0xaf, 0x9c, 0xa4, 0x72, 0xc0,
+    0xb7, 0xfd, 0x93, 0x26, 0x36, 0x3f, 0xf7, 0xcc, 0x34, 0xa5, 0xe5, 0xf1, 0x71, 0xd8, 0x31, 0x15,
+    0x04, 0xc7, 0x23, 0xc3, 0x18, 0x96, 0x05, 0x9a, 0x07, 0x12, 0x80, 0xe2, 0xeb, 0x27, 0xb2, 0x75,
+    0x09, 0x83, 0x2c, 0x1a, 0x1b, 0x6e, 0x5a, 0xa0, 0x52, 0x3b, 0xd6, 0xb3, 0x29, 0xe3, 0x2f, 0x84,
+    0x53, 0xd1, 0x00, 0xed, 0x20, 0xfc, 0xb1, 0x5b, 0x6a, 0xcb, 0xbe, 0x39, 0x4a, 0x4c, 0x58, 0xcf,
+    0xd0, 0xef, 0xaa, 0xfb, 0x43, 0x4d, 0x33, 0x85, 0x45, 0xf9, 0x02, 0x7f, 0x50, 0x3c, 0x9f, 0xa8,
+    0x51, 0xa3, 0x40, 0x8f, 0x92, 0x9d, 0x38, 0xf5, 0xbc, 0xb6, 0xda, 0x21, 0x10, 0xff, 0xf3, 0xd2,
+    0xcd, 0x0c, 0x13, 0xec, 0x5f, 0x97, 0x44, 0x17, 0xc4, 0xa7, 0x7e, 0x3d, 0x64, 0x5d, 0x19, 0x73,
+    0x60, 0x81, 0x4f, 0xdc, 0x22, 0x2a, 0x90, 0x88, 0x46, 0xee, 0xb8, 0x14, 0xde, 0x5e, 0x0b, 0xdb,
+    0xe0, 0x32, 0x3a, 0x0a, 0x49, 0x06, 0x24, 0x5c, 0xc2, 0xd3, 0xac, 0x62, 0x91, 0x95, 0xe4, 0x79,
+    0xe7, 0xc8, 0x37, 0x6d, 0x8d, 0xd5, 0x4e, 0xa9, 0x6c, 0x56, 0xf4, 0xea, 0x65, 0x7a, 0xae, 0x08,
+    0xba, 0x78, 0x25, 0x2e, 0x1c, 0xa6, 0xb4, 0xc6, 0xe8, 0xdd, 0x74, 0x1f, 0x4b, 0xbd, 0x8b, 0x8a,
+    0x70, 0x3e, 0xb5, 0x66, 0x48, 0x03, 0xf6, 0x0e, 0x61, 0x35, 0x57, 0xb9, 0x86, 0xc1, 0x1d, 0x9e,
+    0xe1, 0xf8, 0x98, 0x11, 0x69, 0xd9, 0x8e, 0x94, 0x9b, 0x1e, 0x87, 0xe9, 0xce, 0x55, 0x28, 0xdf,
+    0x8c, 0xa1, 0x89, 0x0d, 0xbf, 0xe6, 0x42, 0x68, 0x41, 0x99, 0x2d, 0x0f, 0xb0, 0x54, 0xbb, 0x16,
+];
+
+const RCON: [u8; 10] = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36];
+
+const HMB_IPT_LO: [u8; 16] = [
+    0x00, 0x10, 0xe2, 0xf2, 0x94, 0x84, 0x76, 0x66, 0x34, 0x24, 0xd6, 0xc6, 0xa0, 0xb0, 0x42, 0x52,
+];
+const HMB_IPT_HI: [u8; 16] = [
+    0x00, 0x53, 0x0d, 0x5e, 0xd3, 0x80, 0xde, 0x8d, 0x9e, 0xcd, 0x93, 0xc0, 0x4d, 0x1e, 0x40, 0x13,
+];
+const HMB_INV: [u8; 16] = [
+    0x80, 0x01, 0x09, 0x0e, 0x0d, 0x0b, 0x07, 0x06, 0x0f, 0x02, 0x0c, 0x05, 0x0a, 0x04, 0x03, 0x08,
+];
+const HMB_INVA: [u8; 16] = [
+    0x80, 0x02, 0x01, 0x0f, 0x09, 0x05, 0x0e, 0x0c, 0x0d, 0x04, 0x0b, 0x0a, 0x07, 0x08, 0x06, 0x03,
+];
+const HMB_SBOU: [u8; 16] = [
+    0x00, 0x7d, 0x34, 0xa0, 0xd3, 0x3a, 0x94, 0xe9, 0xdd, 0x0e, 0xae, 0x9a, 0x47, 0xe7, 0x73, 0x49,
+];
+const HMB_SBOT: [u8; 16] = [
+    0x00, 0x62, 0x1d, 0x8f, 0x51, 0xa1, 0x92, 0xf0, 0xed, 0xbc, 0x33, 0x2e, 0xc3, 0x4c, 0xde, 0x7f,
+];
+const VPAES_SHIFT_ROWS: [u8; 16] = [0, 5, 10, 15, 4, 9, 14, 3, 8, 13, 2, 7, 12, 1, 6, 11];
+const VPAES_SR_ROT1: [u8; 16] = [5, 10, 15, 0, 9, 14, 3, 4, 13, 2, 7, 8, 1, 6, 11, 12];
+const VPAES_ROT2: [u8; 16] = [2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13];
+
+const GHASH_R8: [u16; 256] = [
+    0x0000, 0x01c2, 0x0384, 0x0246, 0x0708, 0x06ca, 0x048c, 0x054e, 0x0e10, 0x0fd2, 0x0d94, 0x0c56, 0x0918, 0x08da, 0x0a9c, 0x0b5e,
+    0x1c20, 0x1de2, 0x1fa4, 0x1e66, 0x1b28, 0x1aea, 0x18ac, 0x196e, 0x1230, 0x13f2, 0x11b4, 0x1076, 0x1538, 0x14fa, 0x16bc, 0x177e,
+    0x3840, 0x3982, 0x3bc4, 0x3a06, 0x3f48, 0x3e8a, 0x3ccc, 0x3d0e, 0x3650, 0x3792, 0x35d4, 0x3416, 0x3158, 0x309a, 0x32dc, 0x331e,
+    0x2460, 0x25a2, 0x27e4, 0x2626, 0x2368, 0x22aa, 0x20ec, 0x212e, 0x2a70, 0x2bb2, 0x29f4, 0x2836, 0x2d78, 0x2cba, 0x2efc, 0x2f3e,
+    0x7080, 0x7142, 0x7304, 0x72c6, 0x7788, 0x764a, 0x740c, 0x75ce, 0x7e90, 0x7f52, 0x7d14, 0x7cd6, 0x7998, 0x785a, 0x7a1c, 0x7bde,
+    0x6ca0, 0x6d62, 0x6f24, 0x6ee6, 0x6ba8, 0x6a6a, 0x682c, 0x69ee, 0x62b0, 0x6372, 0x6134, 0x60f6, 0x65b8, 0x647a, 0x663c, 0x67fe,
+    0x48c0, 0x4902, 0x4b44, 0x4a86, 0x4fc8, 0x4e0a, 0x4c4c, 0x4d8e, 0x46d0, 0x4712, 0x4554, 0x4496, 0x41d8, 0x401a, 0x425c, 0x439e,
+    0x54e0, 0x5522, 0x5764, 0x56a6, 0x53e8, 0x522a, 0x506c, 0x51ae, 0x5af0, 0x5b32, 0x5974, 0x58b6, 0x5df8, 0x5c3a, 0x5e7c, 0x5fbe,
+    0xe100, 0xe0c2, 0xe284, 0xe346, 0xe608, 0xe7ca, 0xe58c, 0xe44e, 0xef10, 0xeed2, 0xec94, 0xed56, 0xe818, 0xe9da, 0xeb9c, 0xea5e,
+    0xfd20, 0xfce2, 0xfea4, 0xff66, 0xfa28, 0xfbea, 0xf9ac, 0xf86e, 0xf330, 0xf2f2, 0xf0b4, 0xf176, 0xf438, 0xf5fa, 0xf7bc, 0xf67e,
+    0xd940, 0xd882, 0xdac4, 0xdb06, 0xde48, 0xdf8a, 0xddcc, 0xdc0e, 0xd750, 0xd692, 0xd4d4, 0xd516, 0xd058, 0xd19a, 0xd3dc, 0xd21e,
+    0xc560, 0xc4a2, 0xc6e4, 0xc726, 0xc268, 0xc3aa, 0xc1ec, 0xc02e, 0xcb70, 0xcab2, 0xc8f4, 0xc936, 0xcc78, 0xcdba, 0xcffc, 0xce3e,
+    0x9180, 0x9042, 0x9204, 0x93c6, 0x9688, 0x974a, 0x950c, 0x94ce, 0x9f90, 0x9e52, 0x9c14, 0x9dd6, 0x9898, 0x995a, 0x9b1c, 0x9ade,
+    0x8da0, 0x8c62, 0x8e24, 0x8fe6, 0x8aa8, 0x8b6a, 0x892c, 0x88ee, 0x83b0, 0x8272, 0x8034, 0x81f6, 0x84b8, 0x857a, 0x873c, 0x86fe,
+    0xa9c0, 0xa802, 0xaa44, 0xab86, 0xaec8, 0xaf0a, 0xad4c, 0xac8e, 0xa7d0, 0xa612, 0xa454, 0xa596, 0xa0d8, 0xa11a, 0xa35c, 0xa29e,
+    0xb5e0, 0xb422, 0xb664, 0xb7a6, 0xb2e8, 0xb32a, 0xb16c, 0xb0ae, 0xbbf0, 0xba32, 0xb874, 0xb9b6, 0xbcf8, 0xbd3a, 0xbf7c, 0xbebe,
+];
+
+fn next_round_key(prev: [u8; 16], r: usize) -> [u8; 16]
+    requires { r < 10 }
+    ensures { result ≡ specs.aes_next_rk prev r }
+{
+    let n0 = prev[0] ^ SBOX[prev[13] as usize] ^ RCON[r];
+    let n1 = prev[1] ^ SBOX[prev[14] as usize];
+    let n2 = prev[2] ^ SBOX[prev[15] as usize];
+    let n3 = prev[3] ^ SBOX[prev[12] as usize];
+    let n4 = prev[4] ^ n0;
+    let n5 = prev[5] ^ n1;
+    let n6 = prev[6] ^ n2;
+    let n7 = prev[7] ^ n3;
+    let n8 = prev[8] ^ n4;
+    let n9 = prev[9] ^ n5;
+    let n10 = prev[10] ^ n6;
+    let n11 = prev[11] ^ n7;
+    let n12 = prev[12] ^ n8;
+    let n13 = prev[13] ^ n9;
+    let n14 = prev[14] ^ n10;
+    let n15 = prev[15] ^ n11;
+    [n0, n1, n2, n3, n4, n5, n6, n7, n8, n9, n10, n11, n12, n13, n14, n15]
+}
+
+pub fn aes128_expand_key(key: &[u8; 16]) -> [[u8; 16]; 11]
+    ensures { result ≡ specs.aes128_expand_spec key.now }
+{
+    let k0 = *key;
+    let k1 = next_round_key(k0, 0);
+    let k2 = next_round_key(k1, 1);
+    let k3 = next_round_key(k2, 2);
+    let k4 = next_round_key(k3, 3);
+    let k5 = next_round_key(k4, 4);
+    let k6 = next_round_key(k5, 5);
+    let k7 = next_round_key(k6, 6);
+    let k8 = next_round_key(k7, 7);
+    let k9 = next_round_key(k8, 8);
+    let k10 = next_round_key(k9, 9);
+    [k0, k1, k2, k3, k4, k5, k6, k7, k8, k9, k10]
+}
+
+#[inline(always)]
+fn simd_xor16(a: Simd<u8, 16>, b: Simd<u8, 16>) -> Simd<u8, 16>
+    ensures { result ≡ specs.xor_bytes_list a b }
+{
+    a ^ b
+}
+
+#[inline(always)]
+fn xor16(a: &[u8; 16], b: &[u8; 16]) -> [u8; 16]
+    ensures { result ≡ specs.xor_bytes_list a.now b.now }
+{
+    simd_xor16(Simd::from_array(*a), Simd::from_array(*b)).to_array()
+}
+
+#[inline(always)]
+fn simd_shr4_u8(v: Simd<u8, 16>) -> Simd<u8, 16>
+    ensures { result ≡ map (λ x. x / 16) v }
+{
+    let w = Simd::<u32, 4>::from_le_bytes(v);
+    let shifted = w >> Simd::splat(4u32);
+    shifted.to_le_bytes() & Simd::splat(0x0fu8)
+}
+
+#[inline(always)]
+fn hamburg_sub_lin(s: Simd<u8, 16>) -> Simd<u8, 16>
+    ensures { result ≡ map (λ b. bit_xor (specs.aes_sbox_at b) 0x63) s }
+{
+    let lo_mask = Simd::splat(0x0fu8);
+    let ipt_lo = Simd::from_array(HMB_IPT_LO);
+    let ipt_hi = Simd::from_array(HMB_IPT_HI);
+    let inv = Simd::from_array(HMB_INV);
+    let inva = Simd::from_array(HMB_INVA);
+    let sbou = Simd::from_array(HMB_SBOU);
+    let sbot = Simd::from_array(HMB_SBOT);
+
+    let t = ipt_lo.swizzle_dyn(s & lo_mask) ^ ipt_hi.swizzle_dyn(simd_shr4_u8(s));
+    let k = t & lo_mask;
+    let i = simd_shr4_u8(t);
+    let j = i ^ k;
+    let ak = inva.swizzle_dyn(k);
+    let iak = inv.swizzle_dyn(i) ^ ak;
+    let jak = inv.swizzle_dyn(j) ^ ak;
+    let u = inv.swizzle_dyn(iak) ^ j;
+    let v = inv.swizzle_dyn(jak) ^ i;
+    sbou.swizzle_dyn(u) ^ sbot.swizzle_dyn(v)
+}
+
+#[inline(always)]
+fn simd_xtime(d: Simd<u8, 16>) -> Simd<u8, 16>
+    ensures { result ≡ map specs.aes_xtime d }
+{
+    let neg = d.cast_signed().simd_lt(Simd::splat(0i8));
+    let red = neg.select(Simd::splat(0x1bu8), Simd::splat(0u8));
+    (d + d) ^ red
+}
+
+#[inline(always)]
+fn vpaes_sub_sr_mc_c63(s: Simd<u8, 16>) -> Simd<u8, 16>
+    ensures { result ≡ specs.xor_bytes_list (specs.aes_mix_columns (specs.aes_sub_shift s)) (replicate 16 0x63) }
+{
+    let sub = hamburg_sub_lin(s);
+    let u = sub.swizzle_dyn(Simd::from_array(VPAES_SHIFT_ROWS));
+    let r1 = sub.swizzle_dyn(Simd::from_array(VPAES_SR_ROT1));
+    let t = u ^ r1;
+    let r2t = t.swizzle_dyn(Simd::from_array(VPAES_ROT2));
+    simd_xtime(t) ^ r1 ^ r2t
+}
+
+#[inline(always)]
+fn vpaes_sub_sr_c63(s: Simd<u8, 16>) -> Simd<u8, 16>
+    ensures { result ≡ specs.xor_bytes_list (specs.aes_sub_shift s) (replicate 16 0x63) }
+{
+    hamburg_sub_lin(s).swizzle_dyn(Simd::from_array(VPAES_SHIFT_ROWS))
+}
+
+#[inline(always)]
+fn vpaes_round_c63(s: Simd<u8, 16>, rk_c63: Simd<u8, 16>) -> Simd<u8, 16>
+    ensures {
+        (rk : List ℕ) → length rk ≡ 16 → rk_c63 ≡ specs.xor_bytes_list rk (replicate 16 0x63) →
+            result ≡ specs.xor_bytes_list (specs.aes_mix_columns (specs.aes_sub_shift s)) rk
+    }
+{
+    simd_xor16(vpaes_sub_sr_mc_c63(s), rk_c63)
+}
+
+#[inline(always)]
+fn vpaes_final_round_c63(s: Simd<u8, 16>, rk_c63: Simd<u8, 16>) -> Simd<u8, 16>
+    ensures {
+        (rk : List ℕ) → length rk ≡ 16 → rk_c63 ≡ specs.xor_bytes_list rk (replicate 16 0x63) →
+            result ≡ specs.xor_bytes_list (specs.aes_sub_shift s) rk
+    }
+{
+    simd_xor16(vpaes_sub_sr_c63(s), rk_c63)
+}
+
+pub fn aes128_encrypt_block(rk: &[[u8; 16]; 11], block: &[u8; 16]) -> [u8; 16]
+    ensures { result ≡ specs.aes128_block_spec rk.now block.now }
+{
+    let c63 = Simd::splat(0x63u8);
+    let s0 = simd_xor16(Simd::from_array(*block), Simd::from_array(rk[0]));
+    let s1 = vpaes_round_c63(s0, simd_xor16(Simd::from_array(rk[1]), c63));
+    let s2 = vpaes_round_c63(s1, simd_xor16(Simd::from_array(rk[2]), c63));
+    let s3 = vpaes_round_c63(s2, simd_xor16(Simd::from_array(rk[3]), c63));
+    let s4 = vpaes_round_c63(s3, simd_xor16(Simd::from_array(rk[4]), c63));
+    let s5 = vpaes_round_c63(s4, simd_xor16(Simd::from_array(rk[5]), c63));
+    let s6 = vpaes_round_c63(s5, simd_xor16(Simd::from_array(rk[6]), c63));
+    let s7 = vpaes_round_c63(s6, simd_xor16(Simd::from_array(rk[7]), c63));
+    let s8 = vpaes_round_c63(s7, simd_xor16(Simd::from_array(rk[8]), c63));
+    let s9 = vpaes_round_c63(s8, simd_xor16(Simd::from_array(rk[9]), c63));
+    vpaes_final_round_c63(s9, simd_xor16(Simd::from_array(rk[10]), c63)).to_array()
+}
+
+#[inline]
+fn aes128_encrypt_2blocks(
+    rk: &[[u8; 16]; 11],
+    b0: &[u8; 16],
+    b1: &[u8; 16],
+) -> ([u8; 16], [u8; 16])
+    ensures {
+        (result.0 ≡ specs.aes128_block_spec rk.now b0.now)
+        × (result.1 ≡ specs.aes128_block_spec rk.now b1.now)
+    }
+{
+    let c63 = Simd::splat(0x63u8);
+    let k0 = Simd::from_array(rk[0]);
+    let a0 = simd_xor16(Simd::from_array(*b0), k0);
+    let c0 = simd_xor16(Simd::from_array(*b1), k0);
+    let k1 = simd_xor16(Simd::from_array(rk[1]), c63);
+    let a1 = vpaes_round_c63(a0, k1);
+    let c1 = vpaes_round_c63(c0, k1);
+    let k2 = simd_xor16(Simd::from_array(rk[2]), c63);
+    let a2 = vpaes_round_c63(a1, k2);
+    let c2 = vpaes_round_c63(c1, k2);
+    let k3 = simd_xor16(Simd::from_array(rk[3]), c63);
+    let a3 = vpaes_round_c63(a2, k3);
+    let c3 = vpaes_round_c63(c2, k3);
+    let k4 = simd_xor16(Simd::from_array(rk[4]), c63);
+    let a4 = vpaes_round_c63(a3, k4);
+    let c4 = vpaes_round_c63(c3, k4);
+    let k5 = simd_xor16(Simd::from_array(rk[5]), c63);
+    let a5 = vpaes_round_c63(a4, k5);
+    let c5 = vpaes_round_c63(c4, k5);
+    let k6 = simd_xor16(Simd::from_array(rk[6]), c63);
+    let a6 = vpaes_round_c63(a5, k6);
+    let c6 = vpaes_round_c63(c5, k6);
+    let k7 = simd_xor16(Simd::from_array(rk[7]), c63);
+    let a7 = vpaes_round_c63(a6, k7);
+    let c7 = vpaes_round_c63(c6, k7);
+    let k8 = simd_xor16(Simd::from_array(rk[8]), c63);
+    let a8 = vpaes_round_c63(a7, k8);
+    let c8 = vpaes_round_c63(c7, k8);
+    let k9 = simd_xor16(Simd::from_array(rk[9]), c63);
+    let a9 = vpaes_round_c63(a8, k9);
+    let c9 = vpaes_round_c63(c8, k9);
+    let k10 = simd_xor16(Simd::from_array(rk[10]), c63);
+    (
+        vpaes_final_round_c63(a9, k10).to_array(),
+        vpaes_final_round_c63(c9, k10).to_array(),
+    )
+}
+
+#[inline(always)]
+const fn ghash_mul_x(v: u128) -> u128
+    ensures { result ≡ specs.ghash_mul_x_spec v }
+{
+    let lsb = (v & 1) != 0;
+    let s = v >> 1;
+    if lsb {
+        s ^ 0xe100_0000_0000_0000_0000_0000_0000_0000_u128
+    } else {
+        s
+    }
+}
+
+fn build_ghash_tables(h: u128) -> ([u128; 16], [u128; 16])
+    ensures { specs.ghash_table_valid h result.0 result.1 }
+{
+    let hi8 = h;
+    let hi4 = ghash_mul_x(hi8);
+    let hi2 = ghash_mul_x(hi4);
+    let hi1 = ghash_mul_x(hi2);
+    let hi3 = hi2 ^ hi1;
+    let hi5 = hi4 ^ hi1;
+    let hi6 = hi4 ^ hi2;
+    let hi7 = hi4 ^ hi3;
+    let hi9 = hi8 ^ hi1;
+    let hi10 = hi8 ^ hi2;
+    let hi11 = hi8 ^ hi3;
+    let hi12 = hi8 ^ hi4;
+    let hi13 = hi8 ^ hi5;
+    let hi14 = hi8 ^ hi6;
+    let hi15 = hi8 ^ hi7;
+    let h_hi = [
+        0, hi1, hi2, hi3, hi4, hi5, hi6, hi7, hi8, hi9, hi10, hi11, hi12, hi13, hi14, hi15,
+    ];
+
+    let lo8 = ghash_mul_x(hi1);
+    let lo4 = ghash_mul_x(lo8);
+    let lo2 = ghash_mul_x(lo4);
+    let lo1 = ghash_mul_x(lo2);
+    let lo3 = lo2 ^ lo1;
+    let lo5 = lo4 ^ lo1;
+    let lo6 = lo4 ^ lo2;
+    let lo7 = lo4 ^ lo3;
+    let lo9 = lo8 ^ lo1;
+    let lo10 = lo8 ^ lo2;
+    let lo11 = lo8 ^ lo3;
+    let lo12 = lo8 ^ lo4;
+    let lo13 = lo8 ^ lo5;
+    let lo14 = lo8 ^ lo6;
+    let lo15 = lo8 ^ lo7;
+    let h_lo = [
+        0, lo1, lo2, lo3, lo4, lo5, lo6, lo7, lo8, lo9, lo10, lo11, lo12, lo13, lo14, lo15,
+    ];
+    (h_hi, h_lo)
+}
+
+#[inline]
+fn ghash_mul_fast(x: u128, h_hi: &[u128; 16], h_lo: &[u128; 16]) -> u128
+    ensures {
+        (h : ℕ) → specs.ghash_table_valid h h_hi.now h_lo.now →
+            result ≡ specs.ghash_mul_spec x h
+    }
+{
+    let mut z: u128 = 0;
+    let mut cur: u128 = x;
+    let mut k: usize = 0;
+    'gm_fast: while k < 16 {
+        let b = (cur & 0xff) as usize;
+        let rem = (z & 0xff) as usize;
+        z = (z >> 8) ^ ((GHASH_R8[rem] as u128) << 112) ^ h_hi[b >> 4] ^ h_lo[b & 0x0f];
+        cur = cur >> 8;
+        k += 1;
+    }
+    z
+}
+
+fn ghash_update_slice_fast(
+    mut acc: u128,
+    h_hi: &[u128; 16],
+    h_lo: &[u128; 16],
+    data: &[u8],
+) -> u128
+    ensures {
+        (h : ℕ) → specs.ghash_table_valid h h_hi.now h_lo.now →
+            result ≡ specs.ghash_blocks_fuel acc h data.now 0 (length data.now)
+    }
+{
+    let len = data.len();
+    let mut off: usize = 0;
+    'gh_full: while len - off >= 16 {
+        let blk = [
+            data[off], data[off + 1], data[off + 2], data[off + 3],
+            data[off + 4], data[off + 5], data[off + 6], data[off + 7],
+            data[off + 8], data[off + 9], data[off + 10], data[off + 11],
+            data[off + 12], data[off + 13], data[off + 14], data[off + 15],
+        ];
+        let x = u128::from_be_bytes(blk);
+        acc = ghash_mul_fast(acc ^ x, h_hi, h_lo);
+        off += 16;
+    }
+    if off < len {
+        let mut blk = [0u8; 16];
+        let rem = len - off;
+        let mut j: usize = 0;
+        'gh_cp: while j < rem {
+            blk[j] = data[off + j];
+            j += 1;
+        }
+        let x = u128::from_be_bytes(blk);
+        acc = ghash_mul_fast(acc ^ x, h_hi, h_lo);
+    }
+    acc
+}
+
+#[inline]
+fn ghash_mul4_slice(acc: u128, blk: &[u8], key: &Aes128GcmKey) -> u128
+    requires { length blk.now ≡ 64 }
+    ensures {
+        (h : ℕ) → specs.ghash_tables4_valid h
+            key.now.h_hi key.now.h_lo key.now.h2_hi key.now.h2_lo
+            key.now.h3_hi key.now.h3_lo key.now.h4_hi key.now.h4_lo →
+            let x0 = bit_xor acc (specs.of_big_endian (take 16 blk.now)) in
+            let x1 = specs.of_big_endian (take 16 (drop 16 blk.now)) in
+            let x2 = specs.of_big_endian (take 16 (drop 32 blk.now)) in
+            let x3 = specs.of_big_endian (take 16 (drop 48 blk.now)) in
+            let a1 = specs.ghash_mul_spec x0 h in
+            let a2 = specs.ghash_mul_spec (bit_xor a1 x1) h in
+            let a3 = specs.ghash_mul_spec (bit_xor a2 x2) h in
+            result ≡ specs.ghash_mul_spec (bit_xor a3 x3) h
+    }
+{
+    let a = acc.to_be_bytes();
+    let mut z: u128 = 0;
+    let mut k: usize = 0;
+    'gm4: while k < 16 {
+        let idx = 15 - k;
+        let b0 = (a[idx] ^ blk[idx]) as usize;
+        let b1 = blk[16 + idx] as usize;
+        let b2 = blk[32 + idx] as usize;
+        let b3 = blk[48 + idx] as usize;
+        let rem = (z & 0xff) as usize;
+        z = (z >> 8)
+            ^ ((GHASH_R8[rem] as u128) << 112)
+            ^ key.h4_hi[b0 >> 4]
+            ^ key.h4_lo[b0 & 0x0f]
+            ^ key.h3_hi[b1 >> 4]
+            ^ key.h3_lo[b1 & 0x0f]
+            ^ key.h2_hi[b2 >> 4]
+            ^ key.h2_lo[b2 & 0x0f]
+            ^ key.h_hi[b3 >> 4]
+            ^ key.h_lo[b3 & 0x0f];
+        k += 1;
+    }
+    z
+}
+
+fn ghash_update_slice_fast4(mut acc: u128, key: &Aes128GcmKey, data: &[u8]) -> u128
+    ensures {
+        (h : ℕ) → specs.ghash_tables4_valid h
+            key.now.h_hi key.now.h_lo key.now.h2_hi key.now.h2_lo
+            key.now.h3_hi key.now.h3_lo key.now.h4_hi key.now.h4_lo →
+            result ≡ specs.ghash_blocks_fuel acc h data.now 0 (length data.now)
+    }
+{
+    let len = data.len();
+    let mut off: usize = 0;
+    'gh4: while len - off >= 64 {
+        acc = ghash_mul4_slice(acc, &data[off..off + 64], key);
+        off += 64;
+    }
+    ghash_update_slice_fast(acc, &key.h_hi, &key.h_lo, &data[off..len])
+}
+
+fn ghash_compute_fast(key: &Aes128GcmKey, aad: &[u8], ct: &[u8]) -> [u8; 16]
+    ensures {
+        (h : ℕ) → specs.ghash_tables4_valid h
+            key.now.h_hi key.now.h_lo key.now.h2_hi key.now.h2_lo
+            key.now.h3_hi key.now.h3_lo key.now.h4_hi key.now.h4_lo →
+            result ≡ specs.ghash_compute_spec h aad.now ct.now
+    }
+{
+    let acc = ghash_update_slice_fast(0, &key.h_hi, &key.h_lo, aad);
+    let acc = ghash_update_slice_fast4(acc, key, ct);
+    let aad_bits = (aad.len() as u64).saturating_mul(8);
+    let ct_bits = (ct.len() as u64).saturating_mul(8);
+    let len_blk = ((aad_bits as u128) << 64) + (ct_bits as u128);
+    let final_acc = ghash_mul_fast(acc ^ len_blk, &key.h_hi, &key.h_lo);
+    final_acc.to_be_bytes()
+}
+
+#[inline(always)]
+fn make_counter_block(nonce: &[u8; 12], counter: u32) -> [u8; 16]
+    ensures { result ≡ specs.ctr_block_spec nonce.now counter }
+{
+    let cb = counter.to_be_bytes();
+    [
+        nonce[0], nonce[1], nonce[2], nonce[3], nonce[4], nonce[5], nonce[6], nonce[7], nonce[8],
+        nonce[9], nonce[10], nonce[11], cb[0], cb[1], cb[2], cb[3],
+    ]
+}
+
+#[inline(always)]
+fn xor_block16_in_place(buf: &mut [u8], off: usize, ks: &[u8; 16])
+    requires { off + 16 ≤ length buf.old }
+    ensures {
+        (length buf.new ≡ length buf.old)
+        × (take off buf.new ≡ take off buf.old)
+        × (take 16 (drop off buf.new) ≡ specs.xor_bytes_list (take 16 (drop off buf.old)) ks.now)
+        × (drop (off + 16) buf.new ≡ drop (off + 16) buf.old)
+    }
+{
+    let v = simd_xor16(
+        Simd::<u8, 16>::from_slice(&buf[off..off + 16]),
+        Simd::<u8, 16>::from_array(*ks),
+    );
+    v.copy_to_slice(&mut buf[off..off + 16]);
+}
+
+fn ctr_xor_in_place(rk: &[[u8; 16]; 11], nonce: &[u8; 12], buf: &mut [u8])
+    ensures {
+        (length buf.new ≡ length buf.old)
+        × (buf.new ≡ specs.xor_bytes_list buf.old (specs.gcm_keystream_spec rk.now nonce.now (length buf.old)))
+    }
+{
+    let len = buf.len();
+    let mut off: usize = 0;
+    let mut counter: u32 = 2;
+    'ctr2: while len - off >= 32 {
+        let b0 = make_counter_block(nonce, counter);
+        let b1 = make_counter_block(nonce, counter.wrapping_add(1));
+        let (ks0, ks1) = aes128_encrypt_2blocks(rk, &b0, &b1);
+        xor_block16_in_place(buf, off, &ks0);
+        xor_block16_in_place(buf, off + 16, &ks1);
+        off += 32;
+        counter = counter.wrapping_add(2);
+    }
+    if len - off >= 16 {
+        let ks = aes128_encrypt_block(rk, &make_counter_block(nonce, counter));
+        xor_block16_in_place(buf, off, &ks);
+        off += 16;
+        counter = counter.wrapping_add(1);
+    }
+    if off < len {
+        let ks = aes128_encrypt_block(rk, &make_counter_block(nonce, counter));
+        let rem = len - off;
+        let mut j: usize = 0;
+        'ctr_tail: while j < rem {
+            buf[off + j] = buf[off + j] ^ ks[j];
+            j += 1;
+        }
+    }
+}
+
+fn ct_eq_16(a: &[u8; 16], b: &[u8; 16]) -> bool
+    ensures { (result ≡ true) ↔ (a.now ≡ b.now) }
+{
+    let mut i: usize = 0;
+    let mut ok = true;
+    'eq16: while i < 16 {
+        if a[i] != b[i] {
+            ok = false;
+        }
+        i += 1;
+    }
+    ok
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct Aes128GcmKey {
+    rk: [[u8; 16]; 11],
+    h: u128,
+    h_hi: [u128; 16],
+    h_lo: [u128; 16],
+    h2_hi: [u128; 16],
+    h2_lo: [u128; 16],
+    h3_hi: [u128; 16],
+    h3_lo: [u128; 16],
+    h4_hi: [u128; 16],
+    h4_lo: [u128; 16],
+}
+
+impl Aes128GcmKey {
+    pub fn new(key: &[u8; 16]) -> Aes128GcmKey
+        ensures {
+            specs.gcm_key_valid key.now result.rk result.h
+                result.h_hi result.h_lo result.h2_hi result.h2_lo
+                result.h3_hi result.h3_lo result.h4_hi result.h4_lo
+        }
+    {
+        let rk = aes128_expand_key(key);
+        let h_bytes = aes128_encrypt_block(&rk, &[0u8; 16]);
+        let h = u128::from_be_bytes(h_bytes);
+        let (h_hi, h_lo) = build_ghash_tables(h);
+        let h2 = ghash_mul_fast(h, &h_hi, &h_lo);
+        let (h2_hi, h2_lo) = build_ghash_tables(h2);
+        let h3 = ghash_mul_fast(h2, &h_hi, &h_lo);
+        let (h3_hi, h3_lo) = build_ghash_tables(h3);
+        let h4 = ghash_mul_fast(h3, &h_hi, &h_lo);
+        let (h4_hi, h4_lo) = build_ghash_tables(h4);
+        Aes128GcmKey {
+            rk,
+            h,
+            h_hi,
+            h_lo,
+            h2_hi,
+            h2_lo,
+            h3_hi,
+            h3_lo,
+            h4_hi,
+            h4_lo,
+        }
+    }
+
+    pub fn seal_in_place(&self, nonce: &[u8; 12], aad: &[u8], buf: &mut [u8]) -> [u8; 16]
+        ensures {
+            (length buf.new ≡ length buf.old)
+            × (specs.ghash_tables4_valid self.now.h
+                    self.now.h_hi self.now.h_lo self.now.h2_hi self.now.h2_lo
+                    self.now.h3_hi self.now.h3_lo self.now.h4_hi self.now.h4_lo →
+                (buf.new ≡ specs.xor_bytes_list buf.old (specs.gcm_keystream_spec self.now.rk nonce.now (length buf.old)))
+                × (result ≡ specs.xor_bytes_list
+                    (specs.ghash_compute_spec self.now.h aad.now buf.new)
+                    (specs.aes128_block_spec self.now.rk (specs.ctr_block_spec nonce.now 1))))
+        }
+    {
+        let j0 = make_counter_block(nonce, 1);
+        let s0 = aes128_encrypt_block(&self.rk, &j0);
+        ctr_xor_in_place(&self.rk, nonce, buf);
+        let gh = ghash_compute_fast(self, aad, buf);
+        xor16(&gh, &s0)
+    }
+
+    pub fn open_in_place(
+        &self,
+        nonce: &[u8; 12],
+        aad: &[u8],
+        buf: &mut [u8],
+        tag: &[u8; 16],
+    ) -> bool
+        ensures {
+            (length buf.new ≡ length buf.old)
+            × (specs.ghash_tables4_valid self.now.h
+                    self.now.h_hi self.now.h_lo self.now.h2_hi self.now.h2_lo
+                    self.now.h3_hi self.now.h3_lo self.now.h4_hi self.now.h4_lo →
+                let expected = specs.xor_bytes_list
+                    (specs.ghash_compute_spec self.now.h aad.now buf.old)
+                    (specs.aes128_block_spec self.now.rk (specs.ctr_block_spec nonce.now 1)) in
+                ((result ≡ true) ↔ (tag.now ≡ expected))
+                × (tag.now ≡ expected →
+                    buf.new ≡ specs.xor_bytes_list buf.old
+                        (specs.gcm_keystream_spec self.now.rk nonce.now (length buf.old))))
+        }
+    {
+        let j0 = make_counter_block(nonce, 1);
+        let s0 = aes128_encrypt_block(&self.rk, &j0);
+        let gh = ghash_compute_fast(self, aad, buf);
+        let expected = xor16(&gh, &s0);
+        if !ct_eq_16(&expected, tag) {
+            return false;
+        }
+        ctr_xor_in_place(&self.rk, nonce, buf);
+        true
+    }
+}
+
+pub fn aes128_gcm_seal(
+    key: &[u8; 16],
+    nonce: &[u8; 12],
+    aad: &[u8],
+    plaintext: &[u8],
+) -> (Vec<u8>, [u8; 16])
+    ensures {
+        (result ≡ specs.gcm_seal_spec key.now nonce.now aad.now plaintext.now)
+        × (length result.0 ≡ length plaintext.now)
+    }
+{
+    let k = Aes128GcmKey::new(key);
+    let mut ct = Vec::with_capacity(plaintext.len());
+    ct.extend_from_copies(plaintext);
+    let tag = k.seal_in_place(nonce, aad, ct.as_mut_slice());
+    (ct, tag)
+}
+
+pub fn aes128_gcm_open(
+    key: &[u8; 16],
+    nonce: &[u8; 12],
+    aad: &[u8],
+    ciphertext: &[u8],
+    tag: &[u8; 16],
+) -> Option<Vec<u8>>
+    ensures {
+        (tag.now ≡ specs.gcm_tag_spec key.now nonce.now aad.now ciphertext.now →
+            result ≡ Some (specs.xor_bytes_list ciphertext.now
+                (specs.gcm_keystream_spec (specs.aes128_expand_spec key.now) nonce.now (length ciphertext.now))))
+        × (tag.now ≢ specs.gcm_tag_spec key.now nonce.now aad.now ciphertext.now →
+            result ≡ None)
+    }
+{
+    let k = Aes128GcmKey::new(key);
+    let mut pt = Vec::with_capacity(ciphertext.len());
+    pt.extend_from_copies(ciphertext);
+    if !k.open_in_place(nonce, aad, pt.as_mut_slice(), tag) {
+        return None;
+    }
+    Some(pt)
+}
+
+pub fn aes128_gcm_roundtrip(
+    key: &[u8; 16],
+    nonce: &[u8; 12],
+    aad: &[u8],
+    plaintext: &[u8],
+) -> Option<Vec<u8>>
+    ensures { result ≡ Some plaintext.now }
+{
+    let (ct, tag) = aes128_gcm_seal(key, nonce, aad, plaintext);
+    aes128_gcm_open(key, nonce, aad, ct.as_slice(), &tag)
+}

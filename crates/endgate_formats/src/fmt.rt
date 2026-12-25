@@ -1,0 +1,114 @@
+fn dec_digit_str(d: u8) -> &'static str
+    ensures { result.now ≡ [ 48 + (d % 10) ] }
+{
+    match d % 10 {
+        0 => "0",
+        1 => "1",
+        2 => "2",
+        3 => "3",
+        4 => "4",
+        5 => "5",
+        6 => "6",
+        7 => "7",
+        8 => "8",
+        _ => "9",
+    }
+}
+
+fn hex_digit_str(d: u8) -> &'static str
+    ensures { result.now ≡ [ specs.hex_nibble_byte (d % 16) ] }
+{
+    match d % 16 {
+        0 => "0",
+        1 => "1",
+        2 => "2",
+        3 => "3",
+        4 => "4",
+        5 => "5",
+        6 => "6",
+        7 => "7",
+        8 => "8",
+        9 => "9",
+        10 => "a",
+        11 => "b",
+        12 => "c",
+        13 => "d",
+        14 => "e",
+        _ => "f",
+    }
+}
+
+fn push_u64_dec_step(out: &mut String, v: u64, fuel: u8)
+    ensures { out.new ≡ out.old ++ specs.dec_digits_fuel fuel v }
+{
+    if fuel > 0 && v >= 10 {
+        push_u64_dec_step(out, v / 10, fuel - 1);
+    }
+    out.push_str(dec_digit_str((v % 10) as u8));
+}
+
+pub fn push_u64_dec(out: &mut String, v: u64)
+    ensures { out.new ≡ out.old ++ specs.dec_digits v }
+{
+    push_u64_dec_step(out, v, 19);
+}
+
+pub fn push_i64_dec(out: &mut String, v: i64)
+    ensures { out.new ≡ out.old ++ specs.dec_digits_signed v }
+{
+    if v >= 0 {
+        push_u64_dec(out, v as u64);
+    } else {
+        out.push_str("-");
+        let mag = (-(v + 1)) as u64 + 1;
+        push_u64_dec(out, mag);
+    }
+}
+
+pub fn push_u16_hex(out: &mut String, v: u16)
+    ensures { out.new ≡ out.old ++ specs.hex_digits_lower v }
+{
+    if v >= 4096 {
+        out.push_str(hex_digit_str(((v / 4096) % 16) as u8));
+    }
+    if v >= 256 {
+        out.push_str(hex_digit_str(((v / 256) % 16) as u8));
+    }
+    if v >= 16 {
+        out.push_str(hex_digit_str(((v / 16) % 16) as u8));
+    }
+    out.push_str(hex_digit_str((v % 16) as u8));
+}
+
+pub fn format_ip_port(ip: &[u8], is_v6: bool, port: u16) -> String {
+    let mut out = String::with_capacity(48);
+    if !is_v6 && ip.len() == 4 {
+        push_u64_dec(&mut out, ip[0] as u64);
+        out.push_str(".");
+        push_u64_dec(&mut out, ip[1] as u64);
+        out.push_str(".");
+        push_u64_dec(&mut out, ip[2] as u64);
+        out.push_str(".");
+        push_u64_dec(&mut out, ip[3] as u64);
+        out.push_str(":");
+        push_u64_dec(&mut out, port as u64);
+    } else if is_v6 && ip.len() == 16 {
+        out.push_str("[");
+        let mut g: usize = 0;
+        'v6g: while g < 8 {
+            if g > 0 {
+                out.push_str(":");
+            }
+            let hi = ip[g * 2] as u16;
+            let lo = ip[g * 2 + 1] as u16;
+            push_u16_hex(&mut out, (hi << 8) | lo);
+            g += 1;
+        }
+        out.push_str("]:");
+        push_u64_dec(&mut out, port as u64);
+    } else {
+        out.push_str("unknown:");
+        push_u64_dec(&mut out, port as u64);
+    }
+    out
+}

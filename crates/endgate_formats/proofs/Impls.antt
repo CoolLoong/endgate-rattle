@@ -1,0 +1,289 @@
+mod impl_proofs {𝓁} where
+
+from Prim.Native.Nat use ℕ
+use Rattle.core.specs.Lemmas.Traits.Cmp as laws
+use Rattle.core.specs.Lemmas.Traits.PartialCmp as partial_laws
+use Rattle.core.specs.Traits.Cmp as cmp
+use Rattle.endgate_formats.specs as specs
+from Rattle.endgate_formats.types use
+    json-JsonValue as JsonValue,
+    json-JsonValue-Object-pair as JsonPair,
+    json-JsonValue-Object-pair-list as JsonPairList,
+    json-JsonValue-list as JsonList,
+    toml-TomlValue as TomlValue,
+    toml-TomlValue-Table-pair as TomlPair,
+    toml-TomlValue-Table-pair-list as TomlPairList,
+    toml-TomlValue-list as TomlList
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+equiv_of_sound :
+    {A : Type 0} (eq : A → A → Bool)
+    → ((x : A) → eq x x ≡ true)
+    → ((x y : A) → eq x y ≡ true → x ≡ y)
+    → cmp.IsEquivalence eq
+equiv_of_sound eq rfl snd = record {
+  refl = rfl;
+  symm = λ x y.
+      laws.by_bool (eq x y)
+        (λ hx. hx ∙ sym (rfl x) ∙ ap (λ u. eq u x) (snd x y hx))
+        (λ hx.
+          laws.by_bool (eq y x)
+            (λ hy. absurd (cc only (hx, ap (λ u. eq x u) (snd y x hy) ∙ rfl x)))
+            (λ hy. hx ∙ sym hy));
+  congr = λ x y z h. ap (λ u. eq u z) (snd x y h);
+}
+
+bool_eq_refl : (a : Bool) → cmp.is_eq (cmp.bool_cmp a a) ≡ true
+bool_eq_refl = (laws.ties laws.bool_total).refl
+
+int_eq_refl : (a : ℤ) → cmp.is_eq (cmp.int_cmp a a) ≡ true
+int_eq_refl = (laws.ties laws.int_total).refl
+
+nat_eq_refl : (a : ℕ) → cmp.is_eq (cmp.nat_cmp a a) ≡ true
+nat_eq_refl = (laws.ties laws.nat_total).refl
+
+bytes_eq_refl : (a : List ℕ) → specs.bytes_eq a a ≡ true
+bytes_eq_refl = (laws.list_equal (laws.ties laws.nat_total)).refl
+
+bool_eq_sound : (a b : Bool) → cmp.is_eq (cmp.bool_cmp a b) ≡ true → a ≡ b
+bool_eq_sound true true _ = refl
+bool_eq_sound true false h = absurd (cc only h)
+bool_eq_sound false true h = absurd (cc only h)
+bool_eq_sound false false _ = refl
+
+nat_eq_sound : (a b : ℕ) → cmp.is_eq (cmp.nat_cmp a b) ≡ true → a ≡ b
+nat_eq_sound _ _ h = grind_qf only h
+
+int_eq_sound : (a b : ℤ) → cmp.is_eq (cmp.int_cmp a b) ≡ true → a ≡ b
+int_eq_sound (pos m) (pos n) h = ap pos (grind_qf only h)
+int_eq_sound (pos _) (negsuc _) h = absurd (grind_qf only h)
+int_eq_sound (negsuc _) (pos _) h = absurd (grind_qf only h)
+int_eq_sound (negsuc m) (negsuc n) h = ap negsuc (grind_qf only h)
+
+bytes_eq_sound : (a b : List ℕ) → specs.bytes_eq a b ≡ true → a ≡ b
+bytes_eq_sound [] [] _ = refl
+bytes_eq_sound [] (_ ∷ _) h = absurd (cc only h)
+bytes_eq_sound (_ ∷ _) [] h = absurd (cc only h)
+bytes_eq_sound (x ∷ xs) (y ∷ ys) h =
+    let hx : cmp.is_eq (cmp.nat_cmp x y) ≡ true = grind_qf only h in
+    let hxs : specs.bytes_eq xs ys ≡ true = grind_qf only h in
+    let px = nat_eq_sound x y hx in
+    let pxs = bytes_eq_sound xs ys hxs in
+    λ i. px i ∷ pxs i
+
+mutual
+  json_eq_refl : (v : JsonValue) → specs.json_eq v v ≡ true
+  json_eq_refl JsonValue.Null = refl
+  json_eq_refl (JsonValue.Bool b) = bool_eq_refl b
+  json_eq_refl (JsonValue.Int n) = int_eq_refl n
+  json_eq_refl (JsonValue.Uint u) = nat_eq_refl u
+  json_eq_refl (JsonValue.FloatBits u) = nat_eq_refl u
+  json_eq_refl (JsonValue.Str s) = bytes_eq_refl s
+  json_eq_refl (JsonValue.Array xs) = json_list_eq_refl xs
+  json_eq_refl (JsonValue.Object ps) = json_pairs_eq_refl ps
+
+  json_list_eq_refl : (xs : JsonList) → specs.json_list_eq xs xs ≡ true
+  json_list_eq_refl JsonList.json-JsonValue-list-nil = refl
+  json_list_eq_refl (JsonList.json-JsonValue-list-cons v rest) =
+      let hv = json_eq_refl v in
+      let hr = json_list_eq_refl rest in
+      grind_qf only (hv, hr)
+
+  json_pair_eq_refl : (p : JsonPair) → specs.json_pair_eq p p ≡ true
+  json_pair_eq_refl (JsonPair.json-JsonValue-Object-pair-make k v) =
+      let hk = bytes_eq_refl k in
+      let hv = json_eq_refl v in
+      grind_qf only (hk, hv)
+
+  json_pairs_eq_refl : (ps : JsonPairList) → specs.json_pairs_eq ps ps ≡ true
+  json_pairs_eq_refl JsonPairList.json-JsonValue-Object-pair-list-nil = refl
+  json_pairs_eq_refl (JsonPairList.json-JsonValue-Object-pair-list-cons p rest) =
+      let hp = json_pair_eq_refl p in
+      let hr = json_pairs_eq_refl rest in
+      grind_qf only (hp, hr)
+
+mutual
+  json_eq_sound : (a b : JsonValue) → specs.json_eq a b ≡ true → a ≡ b
+  json_eq_sound JsonValue.Null JsonValue.Null _ = refl
+  json_eq_sound JsonValue.Null (JsonValue.Bool _) h = absurd (cc only h)
+  json_eq_sound JsonValue.Null (JsonValue.Int _) h = absurd (cc only h)
+  json_eq_sound JsonValue.Null (JsonValue.Uint _) h = absurd (cc only h)
+  json_eq_sound JsonValue.Null (JsonValue.FloatBits _) h = absurd (cc only h)
+  json_eq_sound JsonValue.Null (JsonValue.Str _) h = absurd (cc only h)
+  json_eq_sound JsonValue.Null (JsonValue.Array _) h = absurd (cc only h)
+  json_eq_sound JsonValue.Null (JsonValue.Object _) h = absurd (cc only h)
+  json_eq_sound (JsonValue.Bool _) JsonValue.Null h = absurd (cc only h)
+  json_eq_sound (JsonValue.Bool a) (JsonValue.Bool b) h = ap JsonValue.Bool (bool_eq_sound a b h)
+  json_eq_sound (JsonValue.Bool _) (JsonValue.Int _) h = absurd (cc only h)
+  json_eq_sound (JsonValue.Bool _) (JsonValue.Uint _) h = absurd (cc only h)
+  json_eq_sound (JsonValue.Bool _) (JsonValue.FloatBits _) h = absurd (cc only h)
+  json_eq_sound (JsonValue.Bool _) (JsonValue.Str _) h = absurd (cc only h)
+  json_eq_sound (JsonValue.Bool _) (JsonValue.Array _) h = absurd (cc only h)
+  json_eq_sound (JsonValue.Bool _) (JsonValue.Object _) h = absurd (cc only h)
+  json_eq_sound (JsonValue.Int _) JsonValue.Null h = absurd (cc only h)
+  json_eq_sound (JsonValue.Int _) (JsonValue.Bool _) h = absurd (cc only h)
+  json_eq_sound (JsonValue.Int a) (JsonValue.Int b) h = ap JsonValue.Int (int_eq_sound a b h)
+  json_eq_sound (JsonValue.Int _) (JsonValue.Uint _) h = absurd (cc only h)
+  json_eq_sound (JsonValue.Int _) (JsonValue.FloatBits _) h = absurd (cc only h)
+  json_eq_sound (JsonValue.Int _) (JsonValue.Str _) h = absurd (cc only h)
+  json_eq_sound (JsonValue.Int _) (JsonValue.Array _) h = absurd (cc only h)
+  json_eq_sound (JsonValue.Int _) (JsonValue.Object _) h = absurd (cc only h)
+  json_eq_sound (JsonValue.Uint _) JsonValue.Null h = absurd (cc only h)
+  json_eq_sound (JsonValue.Uint _) (JsonValue.Bool _) h = absurd (cc only h)
+  json_eq_sound (JsonValue.Uint _) (JsonValue.Int _) h = absurd (cc only h)
+  json_eq_sound (JsonValue.Uint a) (JsonValue.Uint b) h = ap JsonValue.Uint (nat_eq_sound a b h)
+  json_eq_sound (JsonValue.Uint _) (JsonValue.FloatBits _) h = absurd (cc only h)
+  json_eq_sound (JsonValue.Uint _) (JsonValue.Str _) h = absurd (cc only h)
+  json_eq_sound (JsonValue.Uint _) (JsonValue.Array _) h = absurd (cc only h)
+  json_eq_sound (JsonValue.Uint _) (JsonValue.Object _) h = absurd (cc only h)
+  json_eq_sound (JsonValue.FloatBits _) JsonValue.Null h = absurd (cc only h)
+  json_eq_sound (JsonValue.FloatBits _) (JsonValue.Bool _) h = absurd (cc only h)
+  json_eq_sound (JsonValue.FloatBits _) (JsonValue.Int _) h = absurd (cc only h)
+  json_eq_sound (JsonValue.FloatBits _) (JsonValue.Uint _) h = absurd (cc only h)
+  json_eq_sound (JsonValue.FloatBits a) (JsonValue.FloatBits b) h = ap JsonValue.FloatBits (nat_eq_sound a b h)
+  json_eq_sound (JsonValue.FloatBits _) (JsonValue.Str _) h = absurd (cc only h)
+  json_eq_sound (JsonValue.FloatBits _) (JsonValue.Array _) h = absurd (cc only h)
+  json_eq_sound (JsonValue.FloatBits _) (JsonValue.Object _) h = absurd (cc only h)
+  json_eq_sound (JsonValue.Str _) JsonValue.Null h = absurd (cc only h)
+  json_eq_sound (JsonValue.Str _) (JsonValue.Bool _) h = absurd (cc only h)
+  json_eq_sound (JsonValue.Str _) (JsonValue.Int _) h = absurd (cc only h)
+  json_eq_sound (JsonValue.Str _) (JsonValue.Uint _) h = absurd (cc only h)
+  json_eq_sound (JsonValue.Str _) (JsonValue.FloatBits _) h = absurd (cc only h)
+  json_eq_sound (JsonValue.Str a) (JsonValue.Str b) h = ap JsonValue.Str (bytes_eq_sound a b h)
+  json_eq_sound (JsonValue.Str _) (JsonValue.Array _) h = absurd (cc only h)
+  json_eq_sound (JsonValue.Str _) (JsonValue.Object _) h = absurd (cc only h)
+  json_eq_sound (JsonValue.Array _) JsonValue.Null h = absurd (cc only h)
+  json_eq_sound (JsonValue.Array _) (JsonValue.Bool _) h = absurd (cc only h)
+  json_eq_sound (JsonValue.Array _) (JsonValue.Int _) h = absurd (cc only h)
+  json_eq_sound (JsonValue.Array _) (JsonValue.Uint _) h = absurd (cc only h)
+  json_eq_sound (JsonValue.Array _) (JsonValue.FloatBits _) h = absurd (cc only h)
+  json_eq_sound (JsonValue.Array _) (JsonValue.Str _) h = absurd (cc only h)
+  json_eq_sound (JsonValue.Array a) (JsonValue.Array b) h = ap JsonValue.Array (json_list_eq_sound a b h)
+  json_eq_sound (JsonValue.Array _) (JsonValue.Object _) h = absurd (cc only h)
+  json_eq_sound (JsonValue.Object _) JsonValue.Null h = absurd (cc only h)
+  json_eq_sound (JsonValue.Object _) (JsonValue.Bool _) h = absurd (cc only h)
+  json_eq_sound (JsonValue.Object _) (JsonValue.Int _) h = absurd (cc only h)
+  json_eq_sound (JsonValue.Object _) (JsonValue.Uint _) h = absurd (cc only h)
+  json_eq_sound (JsonValue.Object _) (JsonValue.FloatBits _) h = absurd (cc only h)
+  json_eq_sound (JsonValue.Object _) (JsonValue.Str _) h = absurd (cc only h)
+  json_eq_sound (JsonValue.Object _) (JsonValue.Array _) h = absurd (cc only h)
+  json_eq_sound (JsonValue.Object a) (JsonValue.Object b) h = ap JsonValue.Object (json_pairs_eq_sound a b h)
+
+  json_list_eq_sound : (a b : JsonList) → specs.json_list_eq a b ≡ true → a ≡ b
+  json_list_eq_sound JsonList.json-JsonValue-list-nil JsonList.json-JsonValue-list-nil _ = refl
+  json_list_eq_sound JsonList.json-JsonValue-list-nil (JsonList.json-JsonValue-list-cons _ _) h = absurd (cc only h)
+  json_list_eq_sound (JsonList.json-JsonValue-list-cons _ _) JsonList.json-JsonValue-list-nil h = absurd (cc only h)
+  json_list_eq_sound (JsonList.json-JsonValue-list-cons x xs) (JsonList.json-JsonValue-list-cons y ys) h =
+      let px = json_eq_sound x y (grind_qf only h) in
+      let pxs = json_list_eq_sound xs ys (grind_qf only h) in
+      λ i. JsonList.json-JsonValue-list-cons (px i) (pxs i)
+
+  json_pair_eq_sound : (a b : JsonPair) → specs.json_pair_eq a b ≡ true → a ≡ b
+  json_pair_eq_sound (JsonPair.json-JsonValue-Object-pair-make k1 v1) (JsonPair.json-JsonValue-Object-pair-make k2 v2) h =
+      let pk = bytes_eq_sound k1 k2 (grind_qf only h) in
+      let pv = json_eq_sound v1 v2 (grind_qf only h) in
+      λ i. JsonPair.json-JsonValue-Object-pair-make (pk i) (pv i)
+
+  json_pairs_eq_sound : (a b : JsonPairList) → specs.json_pairs_eq a b ≡ true → a ≡ b
+  json_pairs_eq_sound JsonPairList.json-JsonValue-Object-pair-list-nil JsonPairList.json-JsonValue-Object-pair-list-nil _ = refl
+  json_pairs_eq_sound JsonPairList.json-JsonValue-Object-pair-list-nil (JsonPairList.json-JsonValue-Object-pair-list-cons _ _) h = absurd (cc only h)
+  json_pairs_eq_sound (JsonPairList.json-JsonValue-Object-pair-list-cons _ _) JsonPairList.json-JsonValue-Object-pair-list-nil h = absurd (cc only h)
+  json_pairs_eq_sound (JsonPairList.json-JsonValue-Object-pair-list-cons p ps) (JsonPairList.json-JsonValue-Object-pair-list-cons q qs) h =
+      let pp = json_pair_eq_sound p q (grind_qf only h) in
+      let pps = json_pairs_eq_sound ps qs (grind_qf only h) in
+      λ i. JsonPairList.json-JsonValue-Object-pair-list-cons (pp i) (pps i)
+
+mutual
+  toml_eq_refl : (v : TomlValue) → specs.toml_eq v v ≡ true
+  toml_eq_refl (TomlValue.Str s) = bytes_eq_refl s
+  toml_eq_refl (TomlValue.Int n) = int_eq_refl n
+  toml_eq_refl (TomlValue.Bool b) = bool_eq_refl b
+  toml_eq_refl (TomlValue.Array xs) = toml_list_eq_refl xs
+  toml_eq_refl (TomlValue.Table ps) = toml_pairs_eq_refl ps
+
+  toml_list_eq_refl : (xs : TomlList) → specs.toml_list_eq xs xs ≡ true
+  toml_list_eq_refl TomlList.toml-TomlValue-list-nil = refl
+  toml_list_eq_refl (TomlList.toml-TomlValue-list-cons v rest) =
+      let hv = toml_eq_refl v in
+      let hr = toml_list_eq_refl rest in
+      grind_qf only (hv, hr)
+
+  toml_pair_eq_refl : (p : TomlPair) → specs.toml_pair_eq p p ≡ true
+  toml_pair_eq_refl (TomlPair.toml-TomlValue-Table-pair-make k v) =
+      let hk = bytes_eq_refl k in
+      let hv = toml_eq_refl v in
+      grind_qf only (hk, hv)
+
+  toml_pairs_eq_refl : (ps : TomlPairList) → specs.toml_pairs_eq ps ps ≡ true
+  toml_pairs_eq_refl TomlPairList.toml-TomlValue-Table-pair-list-nil = refl
+  toml_pairs_eq_refl (TomlPairList.toml-TomlValue-Table-pair-list-cons p rest) =
+      let hp = toml_pair_eq_refl p in
+      let hr = toml_pairs_eq_refl rest in
+      grind_qf only (hp, hr)
+
+mutual
+  toml_eq_sound : (a b : TomlValue) → specs.toml_eq a b ≡ true → a ≡ b
+  toml_eq_sound (TomlValue.Str a) (TomlValue.Str b) h = ap TomlValue.Str (bytes_eq_sound a b h)
+  toml_eq_sound (TomlValue.Str _) (TomlValue.Int _) h = absurd (cc only h)
+  toml_eq_sound (TomlValue.Str _) (TomlValue.Bool _) h = absurd (cc only h)
+  toml_eq_sound (TomlValue.Str _) (TomlValue.Array _) h = absurd (cc only h)
+  toml_eq_sound (TomlValue.Str _) (TomlValue.Table _) h = absurd (cc only h)
+  toml_eq_sound (TomlValue.Int _) (TomlValue.Str _) h = absurd (cc only h)
+  toml_eq_sound (TomlValue.Int a) (TomlValue.Int b) h = ap TomlValue.Int (int_eq_sound a b h)
+  toml_eq_sound (TomlValue.Int _) (TomlValue.Bool _) h = absurd (cc only h)
+  toml_eq_sound (TomlValue.Int _) (TomlValue.Array _) h = absurd (cc only h)
+  toml_eq_sound (TomlValue.Int _) (TomlValue.Table _) h = absurd (cc only h)
+  toml_eq_sound (TomlValue.Bool _) (TomlValue.Str _) h = absurd (cc only h)
+  toml_eq_sound (TomlValue.Bool _) (TomlValue.Int _) h = absurd (cc only h)
+  toml_eq_sound (TomlValue.Bool a) (TomlValue.Bool b) h = ap TomlValue.Bool (bool_eq_sound a b h)
+  toml_eq_sound (TomlValue.Bool _) (TomlValue.Array _) h = absurd (cc only h)
+  toml_eq_sound (TomlValue.Bool _) (TomlValue.Table _) h = absurd (cc only h)
+  toml_eq_sound (TomlValue.Array _) (TomlValue.Str _) h = absurd (cc only h)
+  toml_eq_sound (TomlValue.Array _) (TomlValue.Int _) h = absurd (cc only h)
+  toml_eq_sound (TomlValue.Array _) (TomlValue.Bool _) h = absurd (cc only h)
+  toml_eq_sound (TomlValue.Array a) (TomlValue.Array b) h = ap TomlValue.Array (toml_list_eq_sound a b h)
+  toml_eq_sound (TomlValue.Array _) (TomlValue.Table _) h = absurd (cc only h)
+  toml_eq_sound (TomlValue.Table _) (TomlValue.Str _) h = absurd (cc only h)
+  toml_eq_sound (TomlValue.Table _) (TomlValue.Int _) h = absurd (cc only h)
+  toml_eq_sound (TomlValue.Table _) (TomlValue.Bool _) h = absurd (cc only h)
+  toml_eq_sound (TomlValue.Table _) (TomlValue.Array _) h = absurd (cc only h)
+  toml_eq_sound (TomlValue.Table a) (TomlValue.Table b) h = ap TomlValue.Table (toml_pairs_eq_sound a b h)
+
+  toml_list_eq_sound : (a b : TomlList) → specs.toml_list_eq a b ≡ true → a ≡ b
+  toml_list_eq_sound TomlList.toml-TomlValue-list-nil TomlList.toml-TomlValue-list-nil _ = refl
+  toml_list_eq_sound TomlList.toml-TomlValue-list-nil (TomlList.toml-TomlValue-list-cons _ _) h = absurd (cc only h)
+  toml_list_eq_sound (TomlList.toml-TomlValue-list-cons _ _) TomlList.toml-TomlValue-list-nil h = absurd (cc only h)
+  toml_list_eq_sound (TomlList.toml-TomlValue-list-cons x xs) (TomlList.toml-TomlValue-list-cons y ys) h =
+      let px = toml_eq_sound x y (grind_qf only h) in
+      let pxs = toml_list_eq_sound xs ys (grind_qf only h) in
+      λ i. TomlList.toml-TomlValue-list-cons (px i) (pxs i)
+
+  toml_pair_eq_sound : (a b : TomlPair) → specs.toml_pair_eq a b ≡ true → a ≡ b
+  toml_pair_eq_sound (TomlPair.toml-TomlValue-Table-pair-make k1 v1) (TomlPair.toml-TomlValue-Table-pair-make k2 v2) h =
+      let pk = bytes_eq_sound k1 k2 (grind_qf only h) in
+      let pv = toml_eq_sound v1 v2 (grind_qf only h) in
+      λ i. TomlPair.toml-TomlValue-Table-pair-make (pk i) (pv i)
+
+  toml_pairs_eq_sound : (a b : TomlPairList) → specs.toml_pairs_eq a b ≡ true → a ≡ b
+  toml_pairs_eq_sound TomlPairList.toml-TomlValue-Table-pair-list-nil TomlPairList.toml-TomlValue-Table-pair-list-nil _ = refl
+  toml_pairs_eq_sound TomlPairList.toml-TomlValue-Table-pair-list-nil (TomlPairList.toml-TomlValue-Table-pair-list-cons _ _) h = absurd (cc only h)
+  toml_pairs_eq_sound (TomlPairList.toml-TomlValue-Table-pair-list-cons _ _) TomlPairList.toml-TomlValue-Table-pair-list-nil h = absurd (cc only h)
+  toml_pairs_eq_sound (TomlPairList.toml-TomlValue-Table-pair-list-cons p ps) (TomlPairList.toml-TomlValue-Table-pair-list-cons q qs) h =
+      let pp = toml_pair_eq_sound p q (grind_qf only h) in
+      let pps = toml_pairs_eq_sound ps qs (grind_qf only h) in
+      λ i. TomlPairList.toml-TomlValue-Table-pair-list-cons (pp i) (pps i)
+
+pub json-impl-Eq-for-JsonValue-laws : cmp.IsEquivalence specs.json_eq
+json-impl-Eq-for-JsonValue-laws = equiv_of_sound specs.json_eq json_eq_refl json_eq_sound
+
+pub json-impl-PartialEq-for-JsonValue-laws : cmp.IsPartialEquivalence specs.json_eq
+json-impl-PartialEq-for-JsonValue-laws = partial_laws.of_equivalence json-impl-Eq-for-JsonValue-laws
+
+pub toml-impl-Eq-for-TomlValue-laws : cmp.IsEquivalence specs.toml_eq
+toml-impl-Eq-for-TomlValue-laws = equiv_of_sound specs.toml_eq toml_eq_refl toml_eq_sound
+
+pub toml-impl-PartialEq-for-TomlValue-laws : cmp.IsPartialEquivalence specs.toml_eq
+toml-impl-PartialEq-for-TomlValue-laws = partial_laws.of_equivalence toml-impl-Eq-for-TomlValue-laws

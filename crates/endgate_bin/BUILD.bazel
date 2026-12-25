@@ -1,0 +1,42 @@
+load("//bazel:defs.bzl", "endgate_wrapped_binary", "rattle_binary")
+
+_DEPS = [
+    "//crates/endgate_formats",
+    "//crates/endgate_kernel",
+    "//crates/endgate_shell",
+    "@rattle//library/std",
+]
+
+rattle_binary(
+    name = "endgate_core",
+    proved = False,
+    tags = ["manual"],
+    deps = _DEPS,
+)
+
+rattle_binary(
+    name = "endgate_core.o3",
+    fallback = False,
+    o3 = True,
+    processor = "x86-64-v3",
+    proved = True,
+    tags = ["manual"],
+    whole_program = True,
+    deps = _DEPS,
+)
+
+endgate_wrapped_binary(
+    name = "endgate",
+    core = ":endgate_core",
+    launcher = "launcher/main.c",
+    tags = ["manual"],
+    visibility = ["//visibility:public"],
+)
+
+endgate_wrapped_binary(
+    name = "endgate.o3",
+    core = ":endgate_core.o3",
+    launcher = "launcher/main.c",
+    tags = ["manual"],
+    visibility = ["//visibility:public"],
+)

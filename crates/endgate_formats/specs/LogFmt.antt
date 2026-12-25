@@ -1,0 +1,79 @@
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌/◌
+from Rattle.endgate_formats.specs.Time use format_hms, format_ymd
+from Rattle.endgate_formats.types use time-UtcDateTime as UtcDateTime
+from Rattle.endgate_formats.specs.Levels use level_str
+from Rattle.endgate_formats.types use levels-Level as Level
+from native.Bool use eqb, leb
+from native.List use get_or, length, take
+from std.Bool use Bool, cond
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+abbrev pub format_console_line : UtcDateTime → Level → List ℕ → List ℕ
+format_console_line dt lv msg =
+    (((([ 91 ] ++ format_hms dt) ++ [ 32 ]) ++ level_str lv) ++ [ 93, 58, 32 ]) ++ msg
+
+abbrev pub ansi_yellow : List ℕ
+ansi_yellow = [ 27, 91, 51, 51, 109 ]
+
+abbrev pub ansi_red : List ℕ
+ansi_red = [ 27, 91, 51, 49, 109 ]
+
+abbrev pub ansi_cyan : List ℕ
+ansi_cyan = [ 27, 91, 51, 54, 109 ]
+
+abbrev pub ansi_gray : List ℕ
+ansi_gray = [ 27, 91, 57, 48, 109 ]
+
+abbrev pub ansi_reset : List ℕ
+ansi_reset = [ 27, 91, 109 ]
+
+abbrev pub format_console_line_colored : UtcDateTime → Level → List ℕ → Bool → List ℕ
+format_console_line_colored dt lv msg colors =
+    let line = format_console_line dt lv msg in
+    cond colors
+      (elim lv [
+        | Level.Warn ↦ (ansi_yellow ++ line) ++ ansi_reset
+        | Level.Error ↦ (ansi_red ++ line) ++ ansi_reset
+        | Level.Debug ↦ (ansi_cyan ++ line) ++ ansi_reset
+        | Level.Trace ↦ (ansi_gray ++ line) ++ ansi_reset
+        | _ ↦ line
+      ])
+      line
+
+abbrev pub format_file_line : UtcDateTime → List ℕ → Level → List ℕ → List ℕ → List ℕ
+format_file_line dt thread lv logger msg =
+    ((((((((([ 91 ] ++ format_hms dt) ++ [ 93, 32, 91 ]) ++ thread) ++ [ 47 ]) ++ level_str lv) ++ [ 93, 32, 91 ]) ++ logger) ++ [ 93, 58, 32 ]) ++ msg) ++ [ 10 ]
+
+abbrev pub u16_decimal : ℕ → List ℕ
+u16_decimal n =
+    let d4 = cond (leb 10000 n) [ 48 + ((n / 10000) % 10) ] [] in
+    let d3 = cond (leb 1000 n) (d4 ++ [ 48 + ((n / 1000) % 10) ]) d4 in
+    let d2 = cond (leb 100 n) (d3 ++ [ 48 + ((n / 100) % 10) ]) d3 in
+    let d1 = cond (leb 10 n) (d2 ++ [ 48 + ((n / 10) % 10) ]) d2 in
+    d1 ++ [ 48 + (n % 10) ]
+
+abbrev pub rfind_slash_prefix : List ℕ → ℕ → Option ℕ
+rfind_slash_prefix _ zero = none
+rfind_slash_prefix bs (suc k) =
+    cond (eqb (get_or bs k 0) 47)
+      (some k)
+      (rfind_slash_prefix bs k)
+
+abbrev pub parent_dir_bytes : List ℕ → List ℕ
+parent_dir_bytes path =
+    elim (rfind_slash_prefix path (length path)) [
+      | none ↦ []
+      | some idx ↦ take idx path
+    ]
+
+abbrev pub log_gz_ext : List ℕ
+log_gz_ext = [ 46, 108, 111, 103, 46, 103, 122 ]
+
+abbrev pub archive_filename_spec : List ℕ → UtcDateTime → ℕ → List ℕ
+archive_filename_spec base dt idx =
+    cond (eqb idx 0)
+      base
+      (let dir = parent_dir_bytes base in
+       let pref = cond (eqb (length dir) 0) [] (dir ++ [ 47 ]) in
+       ((((pref ++ format_ymd dt) ++ [ 45 ]) ++ u16_decimal idx) ++ log_gz_ext))

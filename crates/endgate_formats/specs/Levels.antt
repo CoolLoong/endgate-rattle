@@ -1,0 +1,194 @@
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌
+from Rattle.core.specs.Text.Str use in_lowercase
+from Rattle.core.specs.Traits.Cmp use is_eq, list_eq, nat_cmp
+from Rattle.endgate_formats.types use
+    levels-Level as Level,
+    levels-LevelFilter as LevelFilter,
+    levels-Levels as Levels
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_or, length, take
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+abbrev pub byte_at : List ℕ → ℕ → ℕ
+byte_at xs i = get_or xs i 0
+
+abbrev pub bytes_eq : List ℕ → List ℕ → Bool
+bytes_eq a b = list_eq (λ x y. is_eq (nat_cmp x y)) a b
+
+abbrev pub level_rank : Level → ℕ
+level_rank Level.Error = 1
+level_rank Level.Warn = 2
+level_rank Level.Info = 3
+level_rank Level.Debug = 4
+level_rank Level.Trace = 5
+
+abbrev pub level_str : Level → List ℕ
+level_str Level.Error = [ 69, 82, 82, 79, 82 ]
+level_str Level.Warn = [ 87, 65, 82, 78 ]
+level_str Level.Info = [ 73, 78, 70, 79 ]
+level_str Level.Debug = [ 68, 69, 66, 85, 71 ]
+level_str Level.Trace = [ 84, 82, 65, 67, 69 ]
+
+abbrev pub filter_rank : LevelFilter → ℕ
+filter_rank LevelFilter.Off = 0
+filter_rank LevelFilter.Error = 1
+filter_rank LevelFilter.Warn = 2
+filter_rank LevelFilter.Info = 3
+filter_rank LevelFilter.Debug = 4
+filter_rank LevelFilter.Trace = 5
+
+abbrev pub filter_min : LevelFilter → LevelFilter → LevelFilter
+filter_min a b = cond (leb (filter_rank a) (filter_rank b)) a b
+
+abbrev pub filter_max : LevelFilter → LevelFilter → LevelFilter
+filter_max a b = cond (leb (filter_rank b) (filter_rank a)) a b
+
+abbrev pub is_ws_byte : ℕ → Bool
+is_ws_byte b = eqb b 32 || eqb b 9 || eqb b 10 || eqb b 13 || eqb b 12
+
+abbrev pub trim_left_idx : List ℕ → ℕ → ℕ → ℕ
+trim_left_idx _ idx zero = idx
+trim_left_idx bs idx (suc rem) =
+    cond (is_ws_byte (get_or bs idx 0))
+      (trim_left_idx bs (idx + 1) rem)
+      idx
+
+abbrev pub trim_right_idx : List ℕ → ℕ → ℕ → ℕ
+trim_right_idx _ start zero = start
+trim_right_idx bs start (suc rem) =
+    let end = start + suc rem in
+    cond (is_ws_byte (get_or bs (end - 1) 0))
+      (trim_right_idx bs start rem)
+      end
+
+abbrev pub trim_ws : List ℕ → List ℕ
+trim_ws bs =
+    let start = trim_left_idx bs 0 (length bs) in
+    let end = trim_right_idx bs start (length bs - start) in
+    drop start (take end bs)
+
+abbrev pub s_trace : List ℕ
+s_trace = [ 116, 114, 97, 99, 101 ]
+
+abbrev pub s_debug : List ℕ
+s_debug = [ 100, 101, 98, 117, 103 ]
+
+abbrev pub s_info : List ℕ
+s_info = [ 105, 110, 102, 111 ]
+
+abbrev pub s_warn : List ℕ
+s_warn = [ 119, 97, 114, 110 ]
+
+abbrev pub s_warning : List ℕ
+s_warning = [ 119, 97, 114, 110, 105, 110, 103 ]
+
+abbrev pub s_err : List ℕ
+s_err = [ 101, 114, 114 ]
+
+abbrev pub s_error : List ℕ
+s_error = [ 101, 114, 114, 111, 114 ]
+
+abbrev pub s_critical : List ℕ
+s_critical = [ 99, 114, 105, 116, 105, 99, 97, 108 ]
+
+abbrev pub s_off : List ℕ
+s_off = [ 111, 102, 102 ]
+
+abbrev pub parse_filter_name : List ℕ → Option LevelFilter
+parse_filter_name raw =
+    let s = in_lowercase (trim_ws raw) in
+    cond (bytes_eq s s_trace) (some LevelFilter.Trace)
+      (cond (bytes_eq s s_debug) (some LevelFilter.Debug)
+        (cond (bytes_eq s s_info) (some LevelFilter.Info)
+          (cond (bytes_eq s s_warn || bytes_eq s s_warning) (some LevelFilter.Warn)
+            (cond (bytes_eq s s_err || bytes_eq s s_error || bytes_eq s s_critical) (some LevelFilter.Error)
+              (cond (bytes_eq s s_off) (some LevelFilter.Off) none)))))
+
+abbrev pub find_byte_rem : List ℕ → ℕ → ℕ → ℕ → Option ℕ
+find_byte_rem _ _ _ zero = none
+find_byte_rem bs target idx (suc rem) =
+    cond (eqb (get_or bs idx 0) target)
+      (some idx)
+      (find_byte_rem bs target (idx + 1) rem)
+
+abbrev pub find_byte_in : List ℕ → ℕ → ℕ → Option ℕ
+find_byte_in bs target start =
+    find_byte_rem bs target start (length bs - start)
+
+abbrev pub has_double_colon_from : List ℕ → ℕ → ℕ → Bool
+has_double_colon_from _ _ zero = false
+has_double_colon_from bs idx (suc rem) =
+    cond (eqb (get_or bs idx 0) 58 && eqb (get_or bs (idx + 1) 0) 58)
+      true
+      (has_double_colon_from bs (idx + 1) rem)
+
+abbrev pub has_double_colon : List ℕ → Bool
+has_double_colon bs =
+    cond (ltb (length bs) 2)
+      false
+      (has_double_colon_from bs 0 (length bs - 1))
+
+abbrev pub default_levels : Levels
+default_levels = record {
+  default = LevelFilter.Info;
+  loggers = [];
+}
+
+abbrev pub apply_level_item : List ℕ → Levels → Levels
+apply_level_item item lv =
+    let trimmed = trim_ws item in
+    cond (eqb (length trimmed) 0)
+      lv
+      (elim (find_byte_in trimmed 61 0) [
+        | some eq_idx ↦
+            let lname = trim_ws (take eq_idx trimmed) in
+            let rval = drop (eq_idx + 1) trimmed in
+            elim (parse_filter_name rval) [
+              | none ↦ lv
+              | some f ↦ record lv { loggers = lv.loggers ++ [ (lname, f) ]; }
+            ]
+        | none ↦
+            elim (parse_filter_name trimmed) [
+              | none ↦ lv
+              | some f ↦ record lv { default = f; }
+            ]
+      ])
+
+unfoldable pub parse_levels_fuel : ℕ → List ℕ → Levels → Levels
+parse_levels_fuel zero rest lv = apply_level_item rest lv
+parse_levels_fuel (suc k) rest lv =
+    elim (find_byte_in rest 44 0) [
+      | none ↦ apply_level_item rest lv
+      | some comma_idx ↦
+          parse_levels_fuel k (drop (comma_idx + 1) rest)
+            (apply_level_item (take comma_idx rest) lv)
+    ]
+
+abbrev pub parse_levels : List ℕ → Levels
+parse_levels spec = parse_levels_fuel (length spec) spec default_levels
+
+abbrev pub rfind_logger_prefix : List (List ℕ × LevelFilter) → List ℕ → ℕ → Option LevelFilter
+rfind_logger_prefix _ _ zero = none
+rfind_logger_prefix entries logger (suc k) =
+    let entry = get_or entries k ([], LevelFilter.Off) in
+    cond (bytes_eq entry.0 logger)
+      (some entry.1)
+      (rfind_logger_prefix entries logger k)
+
+abbrev pub levels_allows : Levels → List ℕ → Level → Bool
+levels_allows lv logger level =
+    let filter : LevelFilter =
+      elim (rfind_logger_prefix lv.loggers logger (length lv.loggers)) [
+        | some f ↦ f
+        | none ↦ cond (has_double_colon logger) (filter_min lv.default LevelFilter.Warn) lv.default
+      ] in
+    leb (level_rank level) (filter_rank filter)
+
+abbrev pub most_verbose_acc : List (List ℕ × LevelFilter) → LevelFilter → LevelFilter
+most_verbose_acc [] best = best
+most_verbose_acc (kv ∷ rest) best = most_verbose_acc rest (filter_max best kv.1)
+
+abbrev pub levels_most_verbose : Levels → LevelFilter
+levels_most_verbose lv = most_verbose_acc lv.loggers lv.default

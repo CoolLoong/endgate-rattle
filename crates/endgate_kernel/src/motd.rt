@@ -1,0 +1,36 @@
+use crate::config::ProxyConfig;
+use crate::ping::{ServerPing, construct_local_ping, select_initial_ping, server_ping_to_json};
+use endgate_session::MotdTable;
+
+pub fn build_motd(
+    cfg: &ProxyConfig,
+    online_count: usize,
+    cached_pings: &[(String, ServerPing)],
+) -> MotdTable {
+    let mode = cfg.get_ping_passthrough();
+    let base_fallback = construct_local_ping(cfg.get_motd(), cfg.get_show_max_players(), online_count);
+    let default_ping = select_initial_ping(
+        mode,
+        base_fallback.clone(),
+        cfg.get_attempt_connection_order(),
+        cached_pings,
+    );
+    let default_json = server_ping_to_json(&default_ping);
+    let hosts = cfg.get_forced_hosts();
+    let mut forced: Vec<(String, String)> = Vec::with_capacity(hosts.len());
+    let mut i: usize = 0;
+    'motd_fh: while i < hosts.len() {
+        let p = select_initial_ping(
+            mode,
+            base_fallback.clone(),
+            hosts[i].1.as_slice(),
+            cached_pings,
+        );
+        forced.push((hosts[i].0.clone(), server_ping_to_json(&p)));
+        i += 1;
+    }
+    MotdTable {
+        default_json,
+        forced,
+    }
+}

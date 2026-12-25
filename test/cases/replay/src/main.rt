@@ -1,0 +1,938 @@
+#![targets("x86_64-linux")]
+#![total(derives)]
+#![never_panics]
+
+use endgate_protocol::{
+    ActorRuntimeID, ActorUniqueID, Bytes, EntityMap, PacketClass, ProtocolVersion, RawPacket,
+    RewriteOutcome, encode, ids, plan_frame, rewrite_frame,
+};
+use endgate_testkit::{
+    BackendConfig, CaptureFixture, DIR_C2S, DIR_S2C, TestBackend, TestClient, build_proxy_config,
+    contains_bytes, contains_encoded_id, decode_raw_text, load_capture_fixture, make_p384_key,
+    run_case, start_proxy_with_capture, write_stdout, write_stdout_u64,
+};
+use std::os::linux;
+use std::thread;
+use std::time::Duration;
+
+const CAPTURE_PROTOCOL: ProtocolVersion = ProtocolVersion::V2259;
+const ALPHA_RID: u64 = 1;
+const ALPHA_UID: i64 = -8589934591;
+const BETA_RID: u64 = 6;
+const BETA_UID: i64 = -8589934586;
+const ALT_RID: u64 = 7777;
+const ALT_UID: i64 = -7777777;
+const FEATURE_REGISTRY_PACKET: u32 = 191;
+const TICKING_AREAS_LOAD_STATUS_PACKET: u32 = 179;
+
+#[partial]
+#[unconfined]
+fn make_real_start_game(fx: &CaptureFixture, to_rid: u64, to_uid: i64) -> Option<Vec<u8>> {
+    let raw = fx.first_frame(DIR_S2C, ids::START_GAME_PACKET)?;
+    if to_rid == ALPHA_RID && to_uid == ALPHA_UID {
+        return Some(raw);
+    }
+    let v = CAPTURE_PROTOCOL;
+    let pkt = RawPacket::parse(v, Bytes::from_vec(raw.clone())).ok()?;
+    let map = EntityMap {
+        client_runtime: ActorRuntimeID(to_rid),
+        client_unique: ActorUniqueID(to_uid),
+        server_runtime: ActorRuntimeID(ALPHA_RID),
+        server_unique: ActorUniqueID(ALPHA_UID),
+    };
+    match rewrite_frame(&pkt, &map) {
+        RewriteOutcome::Patched(b) => Some(b.into_vec()),
+        RewriteOutcome::Unchanged => Some(raw),
+        RewriteOutcome::Malformed(_) => None,
+    }
+}
+
+#[total]
+fn should_skip_s2c_replay(pid: u32) -> bool {
+    pid == ids::PLAY_STATUS_PACKET
+        || pid == ids::SERVER_TO_CLIENT_HANDSHAKE_PACKET
+        || pid == ids::DISCONNECT_PACKET
+        || pid == ids::RESOURCE_PACKS_INFO_PACKET
+        || pid == ids::RESOURCE_PACK_STACK_PACKET
+        || pid == ids::START_GAME_PACKET
+        || pid == ids::TRANSFER_PACKET
+        || pid == ids::NETWORK_SETTINGS_PACKET
+        || pid == ids::AVAILABLE_ACTOR_IDENTIFIERS_PACKET
+        || pid == ids::BIOME_DEFINITION_LIST_PACKET
+        || pid == ids::ITEM_REGISTRY_PACKET
+        || pid == ids::DIMENSION_DATA_PACKET
+        || pid == ids::CHANGE_DIMENSION_PACKET
+}
+
+#[total]
+fn should_skip_c2s_replay(pid: u32) -> bool {
+    pid == ids::LOGIN_PACKET
+        || pid == ids::CLIENT_TO_SERVER_HANDSHAKE_PACKET
+        || pid == ids::RESOURCE_PACK_CLIENT_RESPONSE_PACKET
+        || pid == ids::REQUEST_NETWORK_SETTINGS_PACKET
+        || pid == ids::DISCONNECT_PACKET
+}
+
+#[partial]
+#[unconfined]
+fn frame_id(frame: &[u8]) -> Option<u32> {
+    let v = CAPTURE_PROTOCOL;
+    let mut copy = Vec::with_capacity(frame.len());
+    copy.extend_from_copies(frame);
+    let plan = plan_frame(v, &Bytes::from_vec(copy)).ok()?;
+    Some(plan.id)
+}
+
+#[partial]
+#[unconfined]
+fn frame_class(frame: &[u8]) -> Option<PacketClass> {
+    let v = CAPTURE_PROTOCOL;
+    let mut copy = Vec::with_capacity(frame.len());
+    copy.extend_from_copies(frame);
+    let plan = plan_frame(v, &Bytes::from_vec(copy)).ok()?;
+    Some(plan.class)
+}
+
+#[partial]
+#[unconfined]
+fn has_pid(frames: &[Vec<u8>], want: u32) -> bool {
+    let mut i: usize = 0;
+    while i < frames.len() {
+        if frame_id(frames[i].as_slice()) == Some(want) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+#[partial]
+#[unconfined]
+fn count_pid(frames: &[Vec<u8>], want: u32) -> usize {
+    let mut n: usize = 0;
+    let mut i: usize = 0;
+    while i < frames.len() {
+        if frame_id(frames[i].as_slice()) == Some(want) {
+            n = n.saturating_add(1);
+        }
+        i += 1;
+    }
+    n
+}
+
+#[partial]
+#[unconfined]
+fn nth_frame_for_pid(frames: &[Vec<u8>], want: u32, idx: usize) -> Option<&[u8]> {
+    let mut seen: usize = 0;
+    let mut i: usize = 0;
+    while i < frames.len() {
+        if frame_id(frames[i].as_slice()) == Some(want) {
+            if seen == idx {
+                return Some(frames[i].as_slice());
+            }
+            seen = seen.saturating_add(1);
+        }
+        i += 1;
+    }
+    None
+}
+
+#[partial]
+#[unconfined]
+fn test_fixture_integrity(fx: &CaptureFixture) -> bool {
+    let v = CAPTURE_PROTOCOL;
+    if fx.protocol != (v.get_protocol() as u32) {
+        return false;
+    }
+    let uniq = fx.count_unique_all();
+    let c2s_u = fx.count_unique(DIR_C2S);
+    let s2c_u = fx.count_unique(DIR_S2C);
+    if uniq < 180 || c2s_u < 60 || s2c_u < 130 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < fx.frames.len() {
+        let Some(pid) = frame_id(fx.frames[i].raw_frame.as_slice()) else {
+            return false;
+        };
+        if pid != fx.frames[i].packet_id {
+            return false;
+        }
+        i += 1;
+    }
+    write_stdout("  fixture frames=");
+    write_stdout_u64(fx.frames.len() as u64);
+    write_stdout(" unique=");
+    write_stdout_u64(uniq as u64);
+    write_stdout(" c2s=");
+    write_stdout_u64(c2s_u as u64);
+    write_stdout(" s2c=");
+    write_stdout_u64(s2c_u as u64);
+    write_stdout("\n");
+    true
+}
+
+#[partial]
+#[unconfined]
+fn test_real_join_and_command_injection(fx: &CaptureFixture) -> bool {
+    let Some(sk) = make_p384_key(0xb1) else {
+        return false;
+    };
+    let mut bcfg = BackendConfig::simple("lobby", sk, ALPHA_RID, ALPHA_UID, 0, 0x31);
+    bcfg.protocol = CAPTURE_PROTOCOL;
+    bcfg.echo_text = false;
+    bcfg.start_game_raw = fx.first_frame(DIR_S2C, ids::START_GAME_PACKET);
+    bcfg.item_registry_raw = fx.first_frame(DIR_S2C, ids::ITEM_REGISTRY_PACKET);
+    bcfg.commands_raw = fx.first_frame(DIR_S2C, ids::AVAILABLE_COMMANDS_PACKET);
+    let extra_ids = [
+        ids::BIOME_DEFINITION_LIST_PACKET,
+        ids::AVAILABLE_ACTOR_IDENTIFIERS_PACKET,
+        ids::DIMENSION_DATA_PACKET,
+        FEATURE_REGISTRY_PACKET,
+        TICKING_AREAS_LOAD_STATUS_PACKET,
+    ];
+    let mut ei: usize = 0;
+    while ei < extra_ids.len() {
+        if let Some(fr) = fx.first_frame(DIR_S2C, extra_ids[ei]) {
+            bcfg.extra_join_raw.push(fr);
+        }
+        ei += 1;
+    }
+
+    let Some(mut lobby) = TestBackend::start(bcfg) else {
+        return false;
+    };
+    let Some(pcfg) = build_proxy_config("ReplayJoin", &[("lobby", lobby.addr.port())]) else {
+        lobby.shutdown();
+        return false;
+    };
+    let Some((proxy, log)) = start_proxy_with_capture(pcfg, 0xb2, "replay_join") else {
+        lobby.shutdown();
+        return false;
+    };
+
+    let Some(mut cli) = TestClient::connect_with_protocol(
+        proxy.local_addr().port(),
+        "JoinBot",
+        0xb3,
+        0xb4,
+        11,
+        CAPTURE_PROTOCOL,
+    ) else {
+        write_stdout("  join failed\n");
+        proxy.shutdown();
+        lobby.shutdown();
+        return false;
+    };
+
+    let id_ok = cli.client_rid == ALPHA_RID && cli.client_uid == ALPHA_UID;
+    let mut all_seen = true;
+    let must_see = [
+        ids::START_GAME_PACKET,
+        ids::ITEM_REGISTRY_PACKET,
+        ids::AVAILABLE_COMMANDS_PACKET,
+        ids::BIOME_DEFINITION_LIST_PACKET,
+        ids::AVAILABLE_ACTOR_IDENTIFIERS_PACKET,
+        ids::DIMENSION_DATA_PACKET,
+        FEATURE_REGISTRY_PACKET,
+        TICKING_AREAS_LOAD_STATUS_PACKET,
+    ];
+    let mut mi: usize = 0;
+    while mi < must_see.len() {
+        if !has_pid(cli.join_frames.as_slice(), must_see[mi]) {
+            write_stdout("  missing join pid=");
+            write_stdout_u64(must_see[mi] as u64);
+            write_stdout("\n");
+            all_seen = false;
+        }
+        mi += 1;
+    }
+
+    let cmd_injected = match nth_frame_for_pid(cli.join_frames.as_slice(), ids::AVAILABLE_COMMANDS_PACKET, 0) {
+        Some(raw) => contains_bytes(raw, b"server"),
+        None => false,
+    };
+
+    cli.close();
+    proxy.shutdown();
+    lobby.shutdown();
+
+    let malformed = log.has_malformed();
+    if malformed {
+        write_stdout("  malformed logs:\n");
+        write_stdout(log.read_all().as_str());
+    }
+    id_ok && all_seen && cmd_injected && !malformed
+}
+
+#[partial]
+#[unconfined]
+fn test_real_s2c_replay_with_id_rewrite(fx: &CaptureFixture) -> bool {
+    let v = CAPTURE_PROTOCOL;
+    let Some(sk1) = make_p384_key(0xc1) else {
+        return false;
+    };
+    let Some(sk2) = make_p384_key(0xc2) else {
+        return false;
+    };
+    let item_reg = fx.first_frame(DIR_S2C, ids::ITEM_REGISTRY_PACKET);
+    let dim_data = fx.first_frame(DIR_S2C, ids::DIMENSION_DATA_PACKET);
+
+    let mut lobby_cfg = BackendConfig::simple("lobby", sk1, ALT_RID, ALT_UID, 0, 0x41);
+    lobby_cfg.protocol = CAPTURE_PROTOCOL;
+    lobby_cfg.echo_text = false;
+    lobby_cfg.start_game_raw = make_real_start_game(fx, ALT_RID, ALT_UID);
+    lobby_cfg.item_registry_raw = item_reg.clone();
+    if let Some(ref dd) = dim_data {
+        lobby_cfg.extra_join_raw.push(dd.clone());
+    }
+
+    let mut hub_cfg = BackendConfig::simple("hub", sk2, ALPHA_RID, ALPHA_UID, 0, 0x42);
+    hub_cfg.protocol = CAPTURE_PROTOCOL;
+    hub_cfg.echo_text = false;
+    hub_cfg.start_game_raw = make_real_start_game(fx, ALPHA_RID, ALPHA_UID);
+    hub_cfg.item_registry_raw = item_reg;
+    if let Some(dd) = dim_data {
+        hub_cfg.extra_join_raw.push(dd);
+    }
+
+    let Some(mut lobby) = TestBackend::start(lobby_cfg) else {
+        return false;
+    };
+    let Some(mut hub) = TestBackend::start(hub_cfg) else {
+        lobby.shutdown();
+        return false;
+    };
+    let Some(pcfg) = build_proxy_config(
+        "ReplayS2C",
+        &[("lobby", lobby.addr.port()), ("hub", hub.addr.port())],
+    ) else {
+        lobby.shutdown();
+        hub.shutdown();
+        return false;
+    };
+    let Some((proxy, log)) = start_proxy_with_capture(pcfg, 0xc3, "replay_s2c") else {
+        lobby.shutdown();
+        hub.shutdown();
+        return false;
+    };
+
+    let Some(mut cli) = TestClient::connect_with_protocol(
+        proxy.local_addr().port(),
+        "S2CBot",
+        0xc4,
+        0xc5,
+        12,
+        CAPTURE_PROTOCOL,
+    ) else {
+        proxy.shutdown();
+        lobby.shutdown();
+        hub.shutdown();
+        return false;
+    };
+
+    if cli.switch_server("hub", &hub, "SW_S2C_OK").is_none() {
+        write_stdout("  switch lobby->hub failed\n");
+        cli.close();
+        proxy.shutdown();
+        lobby.shutdown();
+        hub.shutdown();
+        return false;
+    }
+
+    let mut sent_frames: Vec<Vec<u8>> = Vec::new();
+    let mut fi: usize = 0;
+    while fi < fx.frames.len() {
+        if fx.frames[fi].dir == DIR_S2C && !should_skip_s2c_replay(fx.frames[fi].packet_id) {
+            let fr = fx.frames[fi].raw_frame.clone();
+            sent_frames.push(fr.clone());
+            hub.send_raw(fr);
+            if sent_frames.len() % 4 == 0 {
+                let _ = cli.pump();
+                let _ = thread::try_sleep(Duration::from_millis(2));
+            }
+        }
+        fi += 1;
+    }
+
+    let sentinel = "PKC_S2C_SENTINEL";
+    hub.send_raw(encode::encode_text(v, sentinel).into_vec());
+
+    let mut got_frames: Vec<Vec<u8>> = Vec::new();
+    let mut got_sentinel = false;
+    let mut spins: usize = 0;
+    while spins < 4000 && !got_sentinel {
+        spins += 1;
+        if !cli.pump() {
+            break;
+        }
+        let batch_in = cli.drain_inbox();
+        let mut bi: usize = 0;
+        while bi < batch_in.len() {
+            let fr = batch_in[bi].clone();
+            let mut is_sent = false;
+            if let Ok(rp) = RawPacket::parse(v, Bytes::from_vec(fr.clone())) {
+                if rp.id() == ids::TEXT_PACKET {
+                    if let Some(tm) = decode_raw_text(rp.body()) {
+                        if tm.as_bytes() == sentinel.as_bytes() {
+                            is_sent = true;
+                        }
+                    }
+                }
+            }
+            if is_sent {
+                got_sentinel = true;
+            } else {
+                got_frames.push(fr);
+            }
+            bi += 1;
+        }
+        let _ = thread::try_sleep(Duration::from_millis(2));
+    }
+
+    cli.close();
+    proxy.shutdown();
+    lobby.shutdown();
+    hub.shutdown();
+
+    if !got_sentinel {
+        write_stdout("  s2c sentinel missing, got=");
+        write_stdout_u64(got_frames.len() as u64);
+        write_stdout(" of ");
+        write_stdout_u64(sent_frames.len() as u64);
+        write_stdout("\n");
+        return false;
+    }
+    if log.has_malformed() {
+        write_stdout("  s2c malformed logs:\n");
+        write_stdout(log.read_all().as_str());
+        return false;
+    }
+
+    let mut pass_exact: u64 = 0;
+    let mut rewritten: u64 = 0;
+    let mut bad: u64 = 0;
+    let mut pid_cursor: Vec<(u32, usize)> = Vec::new();
+
+    let mut si: usize = 0;
+    while si < sent_frames.len() {
+        let sent = sent_frames[si].as_slice();
+        let Some(pid) = frame_id(sent) else {
+            bad = bad.saturating_add(1);
+            si += 1;
+            continue;
+        };
+        let mut occ: usize = 0;
+        let mut found_c = false;
+        let mut ci: usize = 0;
+        while ci < pid_cursor.len() {
+            if pid_cursor[ci].0 == pid {
+                occ = pid_cursor[ci].1;
+                pid_cursor[ci].1 = occ.saturating_add(1);
+                found_c = true;
+                break;
+            }
+            ci += 1;
+        }
+        if !found_c {
+            pid_cursor.push((pid, 1));
+        }
+        let Some(got) = nth_frame_for_pid(got_frames.as_slice(), pid, occ) else {
+            write_stdout("  s2c dropped pid=");
+            write_stdout_u64(pid as u64);
+            write_stdout("\n");
+            bad = bad.saturating_add(1);
+            si += 1;
+            continue;
+        };
+        match frame_class(sent) {
+            Some(PacketClass::Pass) => {
+                if sent == got {
+                    pass_exact = pass_exact.saturating_add(1);
+                } else {
+                    write_stdout("  s2c pass modified pid=");
+                    write_stdout_u64(pid as u64);
+                    write_stdout("\n");
+                    bad = bad.saturating_add(1);
+                }
+            }
+            Some(PacketClass::Id) | Some(PacketClass::ControlId) => {
+                if sent != got {
+                    if contains_encoded_id(got, ALT_RID, ALT_UID) {
+                        rewritten = rewritten.saturating_add(1);
+                    } else {
+                        write_stdout("  s2c rewritten without target ID pid=");
+                        write_stdout_u64(pid as u64);
+                        write_stdout("\n");
+                        bad = bad.saturating_add(1);
+                    }
+                }
+            }
+            _ => {}
+        }
+        si += 1;
+    }
+
+    write_stdout("  s2c sent=");
+    write_stdout_u64(sent_frames.len() as u64);
+    write_stdout(" pass_exact=");
+    write_stdout_u64(pass_exact);
+    write_stdout(" rewritten=");
+    write_stdout_u64(rewritten);
+    write_stdout(" bad=");
+    write_stdout_u64(bad);
+    write_stdout("\n");
+    bad == 0 && rewritten >= 5
+}
+
+#[partial]
+#[unconfined]
+fn test_real_c2s_replay_with_id_rewrite(fx: &CaptureFixture) -> bool {
+    let v = CAPTURE_PROTOCOL;
+    let Some(sk1) = make_p384_key(0xd1) else {
+        return false;
+    };
+    let Some(sk2) = make_p384_key(0xd2) else {
+        return false;
+    };
+    let item_reg = fx.first_frame(DIR_S2C, ids::ITEM_REGISTRY_PACKET);
+
+    let mut lobby_cfg = BackendConfig::simple("lobby", sk1, ALPHA_RID, ALPHA_UID, 0, 0x51);
+    lobby_cfg.protocol = CAPTURE_PROTOCOL;
+    lobby_cfg.echo_text = false;
+    lobby_cfg.start_game_raw = make_real_start_game(fx, ALPHA_RID, ALPHA_UID);
+    lobby_cfg.item_registry_raw = item_reg.clone();
+
+    let mut hub_cfg = BackendConfig::simple("hub", sk2, ALT_RID, ALT_UID, 0, 0x52);
+    hub_cfg.protocol = CAPTURE_PROTOCOL;
+    hub_cfg.echo_text = false;
+    hub_cfg.start_game_raw = make_real_start_game(fx, ALT_RID, ALT_UID);
+    hub_cfg.item_registry_raw = item_reg;
+
+    let Some(mut lobby) = TestBackend::start(lobby_cfg) else {
+        return false;
+    };
+    let Some(mut hub) = TestBackend::start(hub_cfg) else {
+        lobby.shutdown();
+        return false;
+    };
+    let Some(pcfg) = build_proxy_config(
+        "ReplayC2S",
+        &[("lobby", lobby.addr.port()), ("hub", hub.addr.port())],
+    ) else {
+        lobby.shutdown();
+        hub.shutdown();
+        return false;
+    };
+    let Some((proxy, log)) = start_proxy_with_capture(pcfg, 0xd3, "replay_c2s") else {
+        lobby.shutdown();
+        hub.shutdown();
+        return false;
+    };
+
+    let Some(mut cli) = TestClient::connect_with_protocol(
+        proxy.local_addr().port(),
+        "C2SBot",
+        0xd4,
+        0xd5,
+        13,
+        CAPTURE_PROTOCOL,
+    ) else {
+        proxy.shutdown();
+        lobby.shutdown();
+        hub.shutdown();
+        return false;
+    };
+
+    if cli.switch_server("hub", &hub, "SW_C2S_OK").is_none() {
+        write_stdout("  c2s switch lobby->hub failed\n");
+        cli.close();
+        proxy.shutdown();
+        lobby.shutdown();
+        hub.shutdown();
+        return false;
+    }
+    hub.clear_inbox();
+
+    let mut sent_frames: Vec<Vec<u8>> = Vec::new();
+    let mut fi: usize = 0;
+    while fi < fx.frames.len() {
+        if fx.frames[fi].dir == DIR_C2S && !should_skip_c2s_replay(fx.frames[fi].packet_id) {
+            let fr = fx.frames[fi].raw_frame.clone();
+            if fx.frames[fi].packet_id == ids::COMMAND_REQUEST_PACKET
+                && contains_bytes(fr.as_slice(), b"server")
+            {
+                fi += 1;
+                continue;
+            }
+            sent_frames.push(fr.clone());
+            cli.send_raw(fr);
+            if sent_frames.len() % 4 == 0 {
+                let _ = thread::try_sleep(Duration::from_millis(2));
+            }
+        }
+        fi += 1;
+    }
+
+    let sentinel = "PKC_C2S_SENTINEL";
+    cli.send_raw(encode::encode_text(v, sentinel).into_vec());
+
+    let mut got_frames: Vec<Vec<u8>> = Vec::new();
+    let mut got_sentinel = false;
+    let mut spins: usize = 0;
+    while spins < 4000 && !got_sentinel {
+        spins += 1;
+        let _ = cli.pump();
+        let batch_in = hub.drain_inbox();
+        let mut bi: usize = 0;
+        while bi < batch_in.len() {
+            let fr = batch_in[bi].clone();
+            let mut is_sent = false;
+            if let Ok(rp) = RawPacket::parse(v, Bytes::from_vec(fr.clone())) {
+                if rp.id() == ids::TEXT_PACKET {
+                    if let Some(tm) = decode_raw_text(rp.body()) {
+                        if tm.as_bytes() == sentinel.as_bytes() {
+                            is_sent = true;
+                        }
+                    }
+                }
+            }
+            if is_sent {
+                got_sentinel = true;
+            } else {
+                got_frames.push(fr);
+            }
+            bi += 1;
+        }
+        let _ = thread::try_sleep(Duration::from_millis(2));
+    }
+
+    cli.close();
+    proxy.shutdown();
+    lobby.shutdown();
+    hub.shutdown();
+
+    if !got_sentinel {
+        write_stdout("  c2s sentinel missing, got=");
+        write_stdout_u64(got_frames.len() as u64);
+        write_stdout(" of ");
+        write_stdout_u64(sent_frames.len() as u64);
+        write_stdout("\n");
+        return false;
+    }
+    if log.has_malformed() {
+        write_stdout("  c2s malformed logs:\n");
+        write_stdout(log.read_all().as_str());
+        return false;
+    }
+
+    let mut pass_exact: u64 = 0;
+    let mut rewritten: u64 = 0;
+    let mut bad: u64 = 0;
+    let mut pid_cursor: Vec<(u32, usize)> = Vec::new();
+
+    let mut si: usize = 0;
+    while si < sent_frames.len() {
+        let sent = sent_frames[si].as_slice();
+        let Some(pid) = frame_id(sent) else {
+            bad = bad.saturating_add(1);
+            si += 1;
+            continue;
+        };
+        let mut occ: usize = 0;
+        let mut found_c = false;
+        let mut ci: usize = 0;
+        while ci < pid_cursor.len() {
+            if pid_cursor[ci].0 == pid {
+                occ = pid_cursor[ci].1;
+                pid_cursor[ci].1 = occ.saturating_add(1);
+                found_c = true;
+                break;
+            }
+            ci += 1;
+        }
+        if !found_c {
+            pid_cursor.push((pid, 1));
+        }
+        let Some(got) = nth_frame_for_pid(got_frames.as_slice(), pid, occ) else {
+            write_stdout("  c2s dropped pid=");
+            write_stdout_u64(pid as u64);
+            write_stdout("\n");
+            bad = bad.saturating_add(1);
+            si += 1;
+            continue;
+        };
+        match frame_class(sent) {
+            Some(PacketClass::Pass) => {
+                if sent == got {
+                    pass_exact = pass_exact.saturating_add(1);
+                } else {
+                    write_stdout("  c2s pass modified pid=");
+                    write_stdout_u64(pid as u64);
+                    write_stdout("\n");
+                    bad = bad.saturating_add(1);
+                }
+            }
+            Some(PacketClass::Id) | Some(PacketClass::ControlId) => {
+                if sent != got {
+                    if contains_encoded_id(got, ALT_RID, ALT_UID) {
+                        rewritten = rewritten.saturating_add(1);
+                    } else {
+                        write_stdout("  c2s rewritten without target ID pid=");
+                        write_stdout_u64(pid as u64);
+                        write_stdout("\n");
+                        bad = bad.saturating_add(1);
+                    }
+                }
+            }
+            _ => {}
+        }
+        si += 1;
+    }
+
+    write_stdout("  c2s sent=");
+    write_stdout_u64(sent_frames.len() as u64);
+    write_stdout(" pass_exact=");
+    write_stdout_u64(pass_exact);
+    write_stdout(" rewritten=");
+    write_stdout_u64(rewritten);
+    write_stdout(" bad=");
+    write_stdout_u64(bad);
+    write_stdout("\n");
+    bad == 0 && rewritten >= 3
+}
+
+#[partial]
+#[unconfined]
+fn test_real_world_cleanup_and_transfer(fx: &CaptureFixture) -> bool {
+    let v = CAPTURE_PROTOCOL;
+    let Some(sk1) = make_p384_key(0xe1) else {
+        return false;
+    };
+    let Some(sk2) = make_p384_key(0xe2) else {
+        return false;
+    };
+    let item_reg = fx.first_frame(DIR_S2C, ids::ITEM_REGISTRY_PACKET);
+
+    let mut lobby_cfg = BackendConfig::simple("lobby", sk1, ALT_RID, ALT_UID, 0, 0x61);
+    lobby_cfg.protocol = CAPTURE_PROTOCOL;
+    lobby_cfg.echo_text = false;
+    lobby_cfg.start_game_raw = make_real_start_game(fx, ALT_RID, ALT_UID);
+    lobby_cfg.item_registry_raw = item_reg.clone();
+
+    let mut hub_cfg = BackendConfig::simple("hub", sk2, BETA_RID, BETA_UID, 0, 0x62);
+    hub_cfg.protocol = CAPTURE_PROTOCOL;
+    hub_cfg.echo_text = false;
+    hub_cfg.start_game_raw = make_real_start_game(fx, BETA_RID, BETA_UID);
+    hub_cfg.item_registry_raw = item_reg;
+
+    let Some(mut lobby) = TestBackend::start(lobby_cfg) else {
+        return false;
+    };
+    let Some(mut hub) = TestBackend::start(hub_cfg) else {
+        lobby.shutdown();
+        return false;
+    };
+    let Some(pcfg) = build_proxy_config(
+        "ReplayCleanup",
+        &[("lobby", lobby.addr.port()), ("hub", hub.addr.port())],
+    ) else {
+        lobby.shutdown();
+        hub.shutdown();
+        return false;
+    };
+    let Some((proxy, log)) = start_proxy_with_capture(pcfg, 0xe3, "replay_cleanup") else {
+        lobby.shutdown();
+        hub.shutdown();
+        return false;
+    };
+
+    let Some(mut cli) = TestClient::connect_with_protocol(
+        proxy.local_addr().port(),
+        "CleanBot",
+        0xe4,
+        0xe5,
+        14,
+        CAPTURE_PROTOCOL,
+    ) else {
+        proxy.shutdown();
+        lobby.shutdown();
+        hub.shutdown();
+        return false;
+    };
+
+    if cli.switch_server("hub", &hub, "SW_TO_HUB").is_none() {
+        cli.close();
+        proxy.shutdown();
+        lobby.shutdown();
+        hub.shutdown();
+        return false;
+    }
+
+    let seed_pids = [
+        ids::ADD_ACTOR_PACKET,
+        ids::ADD_PLAYER_PACKET,
+        ids::ADD_ITEM_ACTOR_PACKET,
+        ids::ADD_PAINTING_PACKET,
+        ids::SET_DISPLAY_OBJECTIVE_PACKET,
+        ids::SET_SCORE_PACKET,
+        ids::BOSS_EVENT_PACKET,
+        ids::PLAYER_LIST_PACKET,
+        ids::LEVEL_CHUNK_PACKET,
+    ];
+    let mut si: usize = 0;
+    while si < seed_pids.len() {
+        if let Some(fr) = fx.first_frame(DIR_S2C, seed_pids[si]) {
+            hub.send_raw(fr);
+        }
+        si += 1;
+    }
+    let mut mi: usize = 0;
+    while mi < fx.frames.len() {
+        if fx.frames[mi].dir == DIR_S2C && fx.frames[mi].packet_id == ids::MOB_EFFECT_PACKET {
+            hub.send_raw(fx.frames[mi].raw_frame.clone());
+        }
+        mi += 1;
+    }
+    hub.send_raw(encode::encode_text(v, "SEED_DONE").into_vec());
+
+    let mut seeded = false;
+    let mut spins: usize = 0;
+    while spins < 1200 && !seeded {
+        spins += 1;
+        if !cli.pump() {
+            break;
+        }
+        let batch_in = cli.drain_inbox();
+        let mut bi: usize = 0;
+        while bi < batch_in.len() {
+            if let Ok(rp) = RawPacket::parse(v, Bytes::from_vec(batch_in[bi].clone())) {
+                if rp.id() == ids::TEXT_PACKET {
+                    if let Some(tm) = decode_raw_text(rp.body()) {
+                        if tm.as_bytes() == b"SEED_DONE" {
+                            seeded = true;
+                        }
+                    }
+                }
+            }
+            bi += 1;
+        }
+        let _ = thread::try_sleep(Duration::from_millis(2));
+    }
+    if !seeded {
+        cli.close();
+        proxy.shutdown();
+        lobby.shutdown();
+        hub.shutdown();
+        return false;
+    }
+
+    let Some(sw_frames) = cli.switch_server("lobby", &lobby, "SW_BACK_LOBBY") else {
+        cli.close();
+        proxy.shutdown();
+        lobby.shutdown();
+        hub.shutdown();
+        return false;
+    };
+
+    let rm_actor = count_pid(sw_frames.as_slice(), ids::REMOVE_ACTOR_PACKET);
+    let rm_obj = count_pid(sw_frames.as_slice(), ids::REMOVE_OBJECTIVE_PACKET);
+    let rm_boss = count_pid(sw_frames.as_slice(), ids::BOSS_EVENT_PACKET);
+    let rm_eff = count_pid(sw_frames.as_slice(), ids::MOB_EFFECT_PACKET);
+    let rm_plist = count_pid(sw_frames.as_slice(), ids::PLAYER_LIST_PACKET);
+    let cleanup_ok = rm_actor > 0 && rm_obj > 0 && rm_boss > 0 && rm_eff > 0 && rm_plist > 0;
+
+    let Some(tr_raw) = fx.first_frame(DIR_S2C, ids::TRANSFER_PACKET) else {
+        cli.close();
+        proxy.shutdown();
+        lobby.shutdown();
+        hub.shutdown();
+        return false;
+    };
+    lobby.send_raw(tr_raw);
+    let mut got_transfer = false;
+    let mut tspins: usize = 0;
+    while tspins < 800 && !got_transfer {
+        tspins += 1;
+        if !cli.pump() {
+            break;
+        }
+        let batch_in = cli.drain_inbox();
+        if has_pid(batch_in.as_slice(), ids::TRANSFER_PACKET) {
+            got_transfer = true;
+        }
+        let _ = thread::try_sleep(Duration::from_millis(2));
+    }
+
+    cli.close();
+    proxy.shutdown();
+    lobby.shutdown();
+    hub.shutdown();
+
+    let malformed = log.has_malformed();
+    if malformed {
+        write_stdout("  cleanup malformed logs:\n");
+        write_stdout(log.read_all().as_str());
+    }
+    if !cleanup_ok {
+        write_stdout("  cleanup counts rm_actor=");
+        write_stdout_u64(rm_actor as u64);
+        write_stdout(" rm_obj=");
+        write_stdout_u64(rm_obj as u64);
+        write_stdout(" rm_boss=");
+        write_stdout_u64(rm_boss as u64);
+        write_stdout(" rm_eff=");
+        write_stdout_u64(rm_eff as u64);
+        write_stdout(" rm_plist=");
+        write_stdout_u64(rm_plist as u64);
+        write_stdout("\n");
+    }
+    cleanup_ok && got_transfer && !malformed
+}
+
+#[partial]
+#[unconfined]
+fn main() {
+    let Some(fx) = load_capture_fixture() else {
+        write_stdout("FAIL load_capture_fixture\n");
+        linux::exit_group(1);
+    };
+
+    let mut passed: usize = 0;
+    let mut failed: usize = 0;
+    run_case(
+        "fixture_integrity",
+        test_fixture_integrity(&fx),
+        &mut passed,
+        &mut failed,
+    );
+    run_case(
+        "real_join_and_command_injection",
+        test_real_join_and_command_injection(&fx),
+        &mut passed,
+        &mut failed,
+    );
+    run_case(
+        "real_s2c_replay_with_id_rewrite",
+        test_real_s2c_replay_with_id_rewrite(&fx),
+        &mut passed,
+        &mut failed,
+    );
+    run_case(
+        "real_c2s_replay_with_id_rewrite",
+        test_real_c2s_replay_with_id_rewrite(&fx),
+        &mut passed,
+        &mut failed,
+    );
+    run_case(
+        "real_world_cleanup_and_transfer",
+        test_real_world_cleanup_and_transfer(&fx),
+        &mut passed,
+        &mut failed,
+    );
+    if failed > 0 {
+        write_stdout("FAILED\n");
+        linux::exit_group(1);
+    }
+    write_stdout("ALL_PASSED 5/5\n");
+}

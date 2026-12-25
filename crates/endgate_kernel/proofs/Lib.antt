@@ -1,0 +1,857 @@
+from RattleGenerated.Prelude use Some, ThisTarget, inl, inr, ◌⊎◌
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_exact_clones, with_lists
+from Rattle.core.specs.Lemmas.Text.Str use after_ascii, before_ascii
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_take, drop_at, drop_next, has_some, is_nil, take_next
+from Rattle.core.specs.Traits.Cmp use is_eq, list_cmp, list_eq, nat_cmp
+from Rattle.endgate_kernel.crate.needs use
+    arena-impl-GenerationalArena-T-destroy-unreachable!abort-allowed-goal,
+    config-config-apply_advanced-returns-goal,
+    config-config-apply_advanced_entry-returns-else-eq-goal,
+    config-config-impl-ProxyConfig-from_toml_value-returns-goal,
+    config-server_info-contains_scheme_sep-returns-then-bytes-eq47-goal,
+    config-server_info-contains_scheme_sep-sep_scan-preserved-goal,
+    config-server_info-find_byte-find_loop-preserved-goal,
+    config-server_info-find_byte-returns-then-bytes-target-goal,
+    config-server_info-impl-ServerInfo-parse-split_at_ascii_byte-h-requires-goal,
+    config-server_info-impl-ServerInfo-parse-split_at_ascii_byte-h-then-requires-goal,
+    config-server_info-parse_port_bytes-port_digits-preserved-goal,
+    config-server_info-parse_port_bytes-returns-then-acc-gt65535-goal,
+    config-server_info-parse_port_bytes-returns-then-b-gt57-goal,
+    config-server_info-rfind_byte-returns-then-bytes-target-goal,
+    config-server_info-rfind_byte-rfind_loop-preserved-goal,
+    config-server_info-split_at_ascii_byte-split_at-rest-allowed-goal,
+    config-server_info-starts_with_bytes-prefix_cmp-preserved-goal,
+    config-server_info-starts_with_bytes-returns-then-haystack-prefix-goal,
+    config-server_info-strip_ascii_prefix-split_at-rest-allowed-goal,
+    handlers-client-impl-Kernel-on_authenticated-au_dup-smaller-goal,
+    kernel-impl-Kernel-next_deadline-nd_o-init-goal,
+    kernel-impl-Kernel-next_deadline-nd_o-preserved-goal,
+    kernel-impl-Kernel-next_deadline-nd_p-preserved-goal,
+    kernel-impl-Kernel-next_deadline-returns-goal,
+    registry-impl-Registry-contains_id-reg_cid-preserved-goal,
+    registry-impl-Registry-find-reg_find-preserved-goal,
+    registry-impl-Registry-find-returns-clause-miss-goal,
+    registry-impl-Registry-remove-invariant_of-self-goal,
+    registry-impl-Registry-remove-reg_rm-preserved-goal
+use Rattle.endgate_kernel.specs as specs
+use Rattle.endgate_kernel.specs.Config as cspecs
+from Rattle.endgate_kernel.types use
+    arena-Entry as Entry,
+    kernel-ParkedOffer as ParkedOffer,
+    kernel-PlayerEntry as PlayerEntry,
+    registry-RegEntry as RegEntry
+from Rattle.endgate_session.specs use min_opt, player_deadline
+from Rattle.endgate_session.types use types-PlayerId as PlayerId
+from native.Bool use eqb
+from native.List use drop, drop-take, elements, get_elem?, get_or, length, lengths, set, take, take-length
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], append-nil, append_assoc, map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub sum_counts_append_one : (xs : List (ℕ × ℕ)) (x : ℕ × ℕ)
+    → specs.sum_counts (xs ++ [ x ]) ≡ specs.sum_counts xs + x.1
+sum_counts_append_one [] _ = omega
+sum_counts_append_one (_ ∷ ys) x =
+    let ih = sum_counts_append_one ys x in
+    omega only ih
+
+split_last : (xs : List (ℕ × ℕ)) (last : ℕ × ℕ)
+    → get_elem? xs (length xs - 1) ≡ some last
+    → xs ≡ take (length xs - 1) xs ++ [ last ]
+split_last xs last found =
+    let bound = at_bound xs (length xs - 1) found in
+    let idx_eq : (length xs - 1) + 1 ≡ length xs = omega only bound in
+    sym (take-length xs) ∙ ap (λ n. take n xs) (sym idx_eq) ∙ take_next xs (length xs - 1) found
+
+pub last_le_sum : (xs : List (ℕ × ℕ)) (last : ℕ × ℕ)
+    → get_elem? xs (length xs - 1) ≡ some last
+    → last.1 ≤ specs.sum_counts xs
+last_le_sum xs last found =
+    let eq1 = ap specs.sum_counts (split_last xs last found) in
+    let eq2 = sum_counts_append_one (take (length xs - 1) xs) last in
+    omega only (eq1, eq2)
+
+pub coalesce_sum_eq : (xs : List (ℕ × ℕ)) (last : ℕ × ℕ) (at_ms added : ℕ)
+    → get_elem? xs (length xs - 1) ≡ some last
+    → specs.sum_counts (take (length xs - 1) xs ++ [ (at_ms, last.1 + added) ])
+      ≡ specs.sum_counts xs + added
+coalesce_sum_eq xs last at_ms added found =
+    let eq1 = ap specs.sum_counts (split_last xs last found) in
+    let eq2 = sum_counts_append_one (take (length xs - 1) xs) last in
+    let eq3 = sum_counts_append_one (take (length xs - 1) xs) (at_ms, last.1 + added) in
+    omega only (eq1, eq2, eq3)
+
+bool_and_false : (b : Bool) → (b && false) ≡ false
+bool_and_false false = refl
+bool_and_false true = refl
+
+pub has_active_filter : {K : Type 0} (eq : K → K → Bool) (q : K) (w t : ℕ) (xs : List (K × ℕ))
+    → specs.has_active_entry eq q w t (specs.filter_active w t xs)
+      ≡ specs.has_active_entry eq q w t xs
+has_active_filter _ _ _ _ [] = refl
+has_active_filter eq q w t (_ ∷ xs) =
+    let ih = has_active_filter eq q w t xs in
+    grind (bool_and_false, ih)
+
+pub count_live_append : {T : Type 0} (xs ys : List (Entry T))
+    → specs.count_live (xs ++ ys) ≡ specs.count_live xs + specs.count_live ys
+count_live_append [] _ = omega
+count_live_append (_ ∷ xs) ys =
+    let ih = count_live_append xs ys in
+    omega only ih
+
+pub count_taken_append : {T : Type 0} (xs ys : List (Entry T))
+    → specs.count_taken (xs ++ ys) ≡ specs.count_taken xs + specs.count_taken ys
+count_taken_append [] _ = omega
+count_taken_append (_ ∷ xs) ys =
+    let ih = count_taken_append xs ys in
+    omega only ih
+
+pub count_live_ge_elem : {T : Type 0} (xs : List (Entry T)) (i : ℕ) (e : Entry T)
+    → get_elem? xs i ≡ some e
+    → specs.entry_is_live e ≤ specs.count_live xs
+count_live_ge_elem [] _ _ h = absurd (grind only h)
+count_live_ge_elem (_ ∷ _) zero _ h = grind only h
+count_live_ge_elem (_ ∷ xs) (suc i) e h =
+    let ih = count_live_ge_elem xs i e h in
+    omega only ih
+
+pub count_taken_ge_elem : {T : Type 0} (xs : List (Entry T)) (i : ℕ) (e : Entry T)
+    → get_elem? xs i ≡ some e
+    → specs.entry_is_taken e ≤ specs.count_taken xs
+count_taken_ge_elem [] _ _ h = absurd (grind only h)
+count_taken_ge_elem (_ ∷ _) zero _ h = grind only h
+count_taken_ge_elem (_ ∷ xs) (suc i) e h =
+    let ih = count_taken_ge_elem xs i e h in
+    omega only ih
+
+pub count_live_replace : {T : Type 0} (xs : List (Entry T)) (i : ℕ) (old new : Entry T)
+    → get_elem? xs i ≡ some old
+    → specs.count_live (take i xs ++ (new ∷ drop (i + 1) xs)) + specs.entry_is_live old
+      ≡ specs.count_live xs + specs.entry_is_live new
+count_live_replace [] _ _ _ h = absurd (grind only h)
+count_live_replace (_ ∷ xs) zero old new h = grind only h
+count_live_replace (x ∷ xs) (suc i) old new h =
+    let ih = count_live_replace xs i old new h in
+    let eqd : drop (suc i + 1) (x ∷ xs) ≡ drop (i + 1) xs = grind in
+    let eq2 = subst (λ d. specs.count_live (take i xs ++ (new ∷ d)) + specs.entry_is_live old ≡ specs.count_live xs + specs.entry_is_live new) (sym eqd) ih in
+    omega only eq2
+
+pub count_taken_replace : {T : Type 0} (xs : List (Entry T)) (i : ℕ) (old new : Entry T)
+    → get_elem? xs i ≡ some old
+    → specs.count_taken (take i xs ++ (new ∷ drop (i + 1) xs)) + specs.entry_is_taken old
+      ≡ specs.count_taken xs + specs.entry_is_taken new
+count_taken_replace [] _ _ _ h = absurd (grind only h)
+count_taken_replace (_ ∷ xs) zero old new h = grind only h
+count_taken_replace (x ∷ xs) (suc i) old new h =
+    let ih = count_taken_replace xs i old new h in
+    let eqd : drop (suc i + 1) (x ∷ xs) ≡ drop (i + 1) xs = grind in
+    let eq2 = subst (λ d. specs.count_taken (take i xs ++ (new ∷ d)) + specs.entry_is_taken old ≡ specs.count_taken xs + specs.entry_is_taken new) (sym eqd) ih in
+    omega only eq2
+
+pub count_live_set : {T : Type 0} (xs : List (Entry T)) (i : ℕ) (old new : Entry T)
+    → get_elem? xs i ≡ some old
+    → specs.count_live (set xs i new) + specs.entry_is_live old
+      ≡ specs.count_live xs + specs.entry_is_live new
+count_live_set [] _ _ _ h = absurd (grind only h)
+count_live_set (_ ∷ xs) zero old new h = grind only h
+count_live_set (_ ∷ xs) (suc i) old new h =
+    let ih = count_live_set xs i old new h in
+    omega only ih
+
+pub count_taken_set : {T : Type 0} (xs : List (Entry T)) (i : ℕ) (old new : Entry T)
+    → get_elem? xs i ≡ some old
+    → specs.count_taken (set xs i new) + specs.entry_is_taken old
+      ≡ specs.count_taken xs + specs.entry_is_taken new
+count_taken_set [] _ _ _ h = absurd (grind only h)
+count_taken_set (_ ∷ xs) zero old new h = grind only h
+count_taken_set (_ ∷ xs) (suc i) old new h =
+    let ih = count_taken_set xs i old new h in
+    omega only ih
+
+pub get_elem_set_same : {A : Type 0} (xs : List A) (i : ℕ) (v : A)
+    → i < length xs
+    → get_elem? (set xs i v) i ≡ some v
+get_elem_set_same [] _ _ lt = absurd (omega only lt)
+get_elem_set_same (_ ∷ _) zero _ _ = refl
+get_elem_set_same (_ ∷ xs) (suc i) v lt = get_elem_set_same xs i v (omega only lt)
+
+split_last_entry : {T : Type 0} (xs : List (Entry T)) (last : Entry T)
+    → get_elem? xs (length xs - 1) ≡ some last
+    → xs ≡ take (length xs - 1) xs ++ [ last ]
+split_last_entry xs last found =
+    let bound = at_bound xs (length xs - 1) found in
+    let idx_eq : (length xs - 1) + 1 ≡ length xs = omega only bound in
+    sym (take-length xs) ∙ ap (λ n. take n xs) (sym idx_eq) ∙ take_next xs (length xs - 1) found
+
+pub count_live_pop : {T : Type 0} (xs : List (Entry T)) (last : Entry T)
+    → get_elem? xs (length xs - 1) ≡ some last
+    → specs.count_live xs ≡ specs.count_live (take (length xs - 1) xs) + specs.entry_is_live last
+count_live_pop xs last found =
+    let eq1 = ap specs.count_live (split_last_entry xs last found) in
+    let eq2 = count_live_append (take (length xs - 1) xs) [ last ] in
+    omega only (eq1, eq2)
+
+pub count_taken_pop : {T : Type 0} (xs : List (Entry T)) (last : Entry T)
+    → get_elem? xs (length xs - 1) ≡ some last
+    → specs.count_taken xs ≡ specs.count_taken (take (length xs - 1) xs) + specs.entry_is_taken last
+count_taken_pop xs last found =
+    let eq1 = ap specs.count_taken (split_last_entry xs last found) in
+    let eq2 = count_taken_append (take (length xs - 1) xs) [ last ] in
+    omega only (eq1, eq2)
+
+pub eqb_comm : (a b : ℕ) → eqb a b ≡ eqb b a
+eqb_comm _ _ = grind
+
+pub eqb_bytes_comm : (a b : List ℕ) → specs.eqb_bytes a b ≡ specs.eqb_bytes b a
+eqb_bytes_comm [] [] = refl
+eqb_bytes_comm [] (_ ∷ _) = refl
+eqb_bytes_comm (_ ∷ _) [] = refl
+eqb_bytes_comm (x ∷ xs) (y ∷ ys) =
+    let ih = eqb_bytes_comm xs ys in
+    grind (ih)
+
+pub uuid_eq_comm : (a b : List ℕ) → specs.uuid_eq a b ≡ specs.uuid_eq b a
+uuid_eq_comm a b = eqb_bytes_comm a b
+
+pub player_id_eq_comm : (a b : PlayerId) → specs.player_id_eq a b ≡ specs.player_id_eq b a
+player_id_eq_comm a b =
+    let h1 = eqb_comm a.index b.index in
+    let h2 = eqb_comm a.generation b.generation in
+    grind only (h1, h2)
+
+pub map_append : {A B : Type 0} (f : A → B) (xs ys : List A)
+    → map f (xs ++ ys) ≡ map f xs ++ map f ys
+map_append _ [] _ = refl
+map_append f (x ∷ xs) ys = ap (λ tl. f x ∷ tl) (map_append f xs ys)
+
+pub absent_append : {A : Type 0} (eq : A → A → Bool) (y x : A) (xs : List A)
+    → specs.Absent eq y xs
+    → eq y x ≡ false
+    → specs.Absent eq y (xs ++ [ x ])
+absent_append _ _ _ [] _ hne = (hne, tt)
+absent_append eq y x (_ ∷ xs) abs hne = (abs.0, absent_append eq y x xs abs.1 hne)
+
+pub nodup_append_fresh : {A : Type 0} (eq : A → A → Bool)
+    → ((a b : A) → eq a b ≡ eq b a)
+    → (xs : List A) (x : A)
+    → specs.NoDup eq xs
+    → specs.Absent eq x xs
+    → specs.NoDup eq (xs ++ [ x ])
+nodup_append_fresh _ _ [] _ _ _ = (tt, tt)
+nodup_append_fresh eq comm (y ∷ ys) x nd abs =
+    let ne_yx : eq y x ≡ false = comm y x ∙ abs.0 in
+    (absent_append eq y x ys nd.0 ne_yx, nodup_append_fresh eq comm ys x nd.1 abs.1)
+
+absent_without_id_step : {A : Type 0} (eq : A → A → Bool) (f : RegEntry → A)
+    (x : A) (e : RegEntry) (es : List RegEntry) (p : PlayerId) (b : Bool)
+    → (eq x (f e) ≡ false)
+    → specs.Absent eq x (map f (specs.without_id es p))
+    → specs.Absent eq x (map f (cond b (specs.without_id es p) (e ∷ specs.without_id es p)))
+absent_without_id_step _ _ _ _ _ _ true _ ih = ih
+absent_without_id_step _ _ _ _ _ _ false h0 ih = (h0, ih)
+
+pub absent_without_id : {A : Type 0} (eq : A → A → Bool) (f : RegEntry → A)
+    (x : A) (es : List RegEntry) (p : PlayerId)
+    → specs.Absent eq x (map f es)
+    → specs.Absent eq x (map f (specs.without_id es p))
+absent_without_id _ _ _ [] _ _ = tt
+absent_without_id eq f x (e ∷ es) p abs =
+    absent_without_id_step eq f x e es p (specs.player_id_eq e.id p) abs.0
+        (absent_without_id eq f x es p abs.1)
+
+nodup_without_id_step : {A : Type 0} (eq : A → A → Bool) (f : RegEntry → A)
+    (e : RegEntry) (es : List RegEntry) (p : PlayerId) (b : Bool)
+    → specs.Absent eq (f e) (map f (specs.without_id es p))
+    → specs.NoDup eq (map f (specs.without_id es p))
+    → specs.NoDup eq (map f (cond b (specs.without_id es p) (e ∷ specs.without_id es p)))
+nodup_without_id_step _ _ _ _ _ true _ ih = ih
+nodup_without_id_step _ _ _ _ _ false h0 ih = (h0, ih)
+
+pub nodup_without_id : {A : Type 0} (eq : A → A → Bool) (f : RegEntry → A)
+    (es : List RegEntry) (p : PlayerId)
+    → specs.NoDup eq (map f es)
+    → specs.NoDup eq (map f (specs.without_id es p))
+nodup_without_id _ _ [] _ _ = tt
+nodup_without_id eq f (e ∷ es) p nd =
+    nodup_without_id_step eq f e es p (specs.player_id_eq e.id p)
+        (absent_without_id eq f (f e) es p nd.0)
+        (nodup_without_id eq f es p nd.1)
+
+without_id_append_step : (e : RegEntry) (xs ys : List RegEntry) (p : PlayerId) (b : Bool)
+    → specs.without_id (xs ++ ys) p ≡ specs.without_id xs p ++ specs.without_id ys p
+    → cond b (specs.without_id (xs ++ ys) p) (e ∷ specs.without_id (xs ++ ys) p)
+      ≡ cond b (specs.without_id xs p) (e ∷ specs.without_id xs p) ++ specs.without_id ys p
+without_id_append_step _ _ _ _ true ih = ih
+without_id_append_step e _ _ _ false ih = ap (λ tl. e ∷ tl) ih
+
+pub without_id_append : (xs ys : List RegEntry) (p : PlayerId)
+    → specs.without_id (xs ++ ys) p ≡ specs.without_id xs p ++ specs.without_id ys p
+without_id_append [] _ _ = refl
+without_id_append (e ∷ xs) ys p =
+    without_id_append_step e xs ys p (specs.player_id_eq e.id p) (without_id_append xs ys p)
+
+without_id_len_le_step : (e : RegEntry) (es : List RegEntry) (p : PlayerId) (b : Bool)
+    → length (specs.without_id es p) ≤ length es
+    → length (cond b (specs.without_id es p) (e ∷ specs.without_id es p)) ≤ suc (length es)
+without_id_len_le_step _ _ _ true ih = omega only ih
+without_id_len_le_step _ _ _ false ih = omega only ih
+
+pub without_id_len_le : (es : List RegEntry) (p : PlayerId)
+    → length (specs.without_id es p) ≤ length es
+without_id_len_le [] _ = omega
+without_id_len_le (e ∷ es) p =
+    without_id_len_le_step e es p (specs.player_id_eq e.id p) (without_id_len_le es p)
+
+has_uuid_shorter_step : (e : RegEntry) (es : List RegEntry) (p : PlayerId) (b : Bool)
+    → length (specs.without_id es p) < length es
+    → length (cond b (specs.without_id es p) (e ∷ specs.without_id es p)) < suc (length es)
+has_uuid_shorter_step _ _ _ true ih = omega only ih
+has_uuid_shorter_step _ _ _ false ih = omega only ih
+
+pub has_uuid_or_name_shorter : (es : List RegEntry) (u : List ℕ) (n : List ℕ) (p : PlayerId)
+    → specs.HasUuidOrName es u n p
+    → length (specs.without_id es p) < length es
+has_uuid_or_name_shorter [] _ _ _ h = absurd h
+has_uuid_or_name_shorter (e ∷ es) u n p (inl hit) =
+    let eq_p : specs.player_id_eq e.id p ≡ true = grind only hit.1 in
+    let le = without_id_len_le es p in
+    grind only (eq_p, le)
+has_uuid_or_name_shorter (e ∷ es) u n p (inr rest) =
+    has_uuid_shorter_step e es p (specs.player_id_eq e.id p) (has_uuid_or_name_shorter es u n p rest)
+
+pub has_uuid_or_name_of_elem : (es : List RegEntry) (i : ℕ) (e : RegEntry) (u : List ℕ) (n : List ℕ)
+    → get_elem? es i ≡ some e
+    → (specs.uuid_eq e.uuid u || specs.eqb_bytes e.folded n) ≡ true
+    → specs.HasUuidOrName es u n e.id
+has_uuid_or_name_of_elem [] _ _ _ _ h _ = absurd (grind only h)
+has_uuid_or_name_of_elem (x ∷ _) zero e _ _ h eq =
+    let eqx : x ≡ e = grind only h in
+    inl (grind only (eqx, eq), ap (λ r. r.id) eqx)
+has_uuid_or_name_of_elem (_ ∷ xs) (suc i) e u n h eq =
+    inr (has_uuid_or_name_of_elem xs i e u n h eq)
+
+pub min_opt_acc_append : (acc : Option ℕ) (xs ys : List (Option ℕ))
+    → specs.min_opt_acc acc (xs ++ ys) ≡ specs.min_opt_acc (specs.min_opt_acc acc xs) ys
+min_opt_acc_append _ [] _ = refl
+min_opt_acc_append acc (x ∷ xs) ys = min_opt_acc_append (min_opt acc x) xs ys
+
+pub entry_deadlines_append : {PL : Type 0} (xs ys : List (Entry (PlayerEntry PL))) (rt : ℕ)
+    → specs.entry_deadlines (xs ++ ys) rt ≡ specs.entry_deadlines xs rt ++ specs.entry_deadlines ys rt
+entry_deadlines_append [] _ _ = refl
+entry_deadlines_append (Entry.Live _ v ∷ xs) ys rt =
+    ap (λ tl. player_deadline v.player v.last_read_ms rt ∷ tl) (entry_deadlines_append xs ys rt)
+entry_deadlines_append (Entry.Free _ _ ∷ xs) ys rt =
+    entry_deadlines_append xs ys rt
+entry_deadlines_append (Entry.Taken _ ∷ xs) ys rt =
+    entry_deadlines_append xs ys rt
+
+pub parked_deadlines_append : (xs ys : List ParkedOffer)
+    → specs.parked_deadlines (xs ++ ys) ≡ specs.parked_deadlines xs ++ specs.parked_deadlines ys
+parked_deadlines_append [] _ = refl
+parked_deadlines_append (o ∷ xs) ys =
+    ap (λ tl. some o.deadline_ms ∷ tl) (parked_deadlines_append xs ys)
+
+pub min_opt_le_left : (a : ℕ) (b : Option ℕ) (m : ℕ)
+    → min_opt (some a) b ≡ some m
+    → m ≤ a
+min_opt_le_left _ none _ h = grind only h
+min_opt_le_left _ (some _) _ h = grind only h
+
+pub min_opt_le_right : (a : Option ℕ) (b m : ℕ)
+    → min_opt a (some b) ≡ some m
+    → m ≤ b
+min_opt_le_right none _ _ h = grind only h
+min_opt_le_right (some _) _ _ h = grind only h
+
+pub min_opt_acc_le_acc : (acc : ℕ) (xs : List (Option ℕ)) (m : ℕ)
+    → specs.min_opt_acc (some acc) xs ≡ some m
+    → m ≤ acc
+min_opt_acc_le_acc _ [] _ h = grind only h
+min_opt_acc_le_acc acc (none ∷ xs) m h = min_opt_acc_le_acc acc xs m h
+min_opt_acc_le_acc acc (some x ∷ xs) m h =
+    let step : (acc < x) ⊎ (x ≤ acc) = omega in
+    elim step [
+      | inl lt ↦
+          let eq : min_opt (some acc) (some x) ≡ some acc = grind only lt in
+          min_opt_acc_le_acc acc xs m (subst (λ v. specs.min_opt_acc v xs ≡ some m) eq h)
+      | inr ge ↦
+          let eq : min_opt (some acc) (some x) ≡ some x = grind only ge in
+          let ih = min_opt_acc_le_acc x xs m (subst (λ v. specs.min_opt_acc v xs ≡ some m) eq h) in
+          omega only (ge, ih)
+    ]
+
+abbrev pub MemberOpt : Option ℕ → List (Option ℕ) → Type 0
+MemberOpt _ [] = ⊥
+MemberOpt x (y ∷ ys) = (x ≡ y) ⊎ MemberOpt x ys
+
+pub min_opt_acc_le_member : (acc : Option ℕ) (xs : List (Option ℕ)) (d m : ℕ)
+    → MemberOpt (some d) xs
+    → specs.min_opt_acc acc xs ≡ some m
+    → m ≤ d
+min_opt_acc_le_member _ [] d _ mem _ = absurd mem
+min_opt_acc_le_member none (y ∷ ys) d m (inl eq_hd) h =
+    let h2 : specs.min_opt_acc (some d) ys ≡ some m =
+        subst (λ v. specs.min_opt_acc (min_opt none v) ys ≡ some m) (sym eq_hd) h in
+    min_opt_acc_le_acc d ys m h2
+min_opt_acc_le_member (some a) (y ∷ ys) d m (inl eq_hd) h =
+    let h2 : specs.min_opt_acc (min_opt (some a) (some d)) ys ≡ some m =
+        subst (λ v. specs.min_opt_acc (min_opt (some a) v) ys ≡ some m) (sym eq_hd) h in
+    let step : (a < d) ⊎ (d ≤ a) = omega in
+    elim step [
+      | inl lt ↦
+          let eq : min_opt (some a) (some d) ≡ some a = grind only lt in
+          let ih = min_opt_acc_le_acc a ys m (subst (λ v. specs.min_opt_acc v ys ≡ some m) eq h2) in
+          omega only (lt, ih)
+      | inr ge ↦
+          let eq : min_opt (some a) (some d) ≡ some d = grind only ge in
+          min_opt_acc_le_acc d ys m (subst (λ v. specs.min_opt_acc v ys ≡ some m) eq h2)
+    ]
+min_opt_acc_le_member acc (y ∷ ys) d m (inr mem_tl) h =
+    min_opt_acc_le_member (min_opt acc y) ys d m mem_tl h
+
+pub min_opt_list_le : (xs : List (Option ℕ)) (d m : ℕ)
+    → MemberOpt (some d) xs
+    → specs.min_opt_list xs ≡ some m
+    → m ≤ d
+min_opt_list_le xs d m mem h = min_opt_acc_le_member none xs d m mem h
+
+pub ruleset default_tactic = (
+    auto, with_elements, with_exact_clones, with_lists, elements, lengths,
+    at_take, take_next, drop_at, drop_next, has_some, take-length, drop-take, is_nil, append_assoc,
+    before_ascii, after_ascii,
+    sum_counts_append_one, last_le_sum, coalesce_sum_eq, has_active_filter,
+    count_live_append, count_taken_append, count_live_ge_elem, count_taken_ge_elem,
+    count_live_set, count_taken_set, get_elem_set_same, count_live_pop, count_taken_pop,
+    eqb_bytes_comm, uuid_eq_comm, player_id_eq_comm, map_append,
+    absent_append, nodup_append_fresh, absent_without_id, nodup_without_id,
+    without_id_append, has_uuid_or_name_shorter, has_uuid_or_name_of_elem,
+    min_opt_acc_append, entry_deadlines_append, parked_deadlines_append)
+
+starts_with_from_at : (hay pref : List ℕ) (idx rem j : ℕ)
+    → specs.starts_with_from hay pref idx rem ≡ true
+    → idx ≤ j
+    → j < idx + rem
+    → get_or hay j 0 ≡ get_or pref j 0
+starts_with_from_at _ _ _ zero _ _ ge lt = absurd (omega only (ge, lt))
+starts_with_from_at hay pref idx (suc k) j ok ge lt =
+    let eq_hd : get_or hay idx 0 ≡ get_or pref idx 0 = grind only ok in
+    let ok_tl : specs.starts_with_from hay pref (idx + 1) k ≡ true = grind only (ok, eq_hd) in
+    let split : (j ≡ idx) ⊎ (idx + 1 ≤ j) = omega only ge in
+    elim split [
+      | inl same ↦ grind only (same, eq_hd)
+      | inr later ↦ starts_with_from_at hay pref (idx + 1) k j ok_tl later (omega only lt)
+    ]
+
+find_byte_rem_sound : (bs : List ℕ) (target idx rem found : ℕ)
+    → specs.find_byte_rem bs target idx rem ≡ Some found
+    → (found < idx + rem) × (get_or bs found 0 ≡ target)
+find_byte_rem_sound _ _ _ zero _ h = absurd (grind only h)
+find_byte_rem_sound bs target idx (suc k) found h =
+    let eq_at : (get_or bs idx 0 ≡ target) ⊎ ¬ (get_or bs idx 0 ≡ target) = omega in
+    elim eq_at [
+      | inl hit ↦
+          let feq : found ≡ idx = grind only (h, hit) in
+          (omega only feq, grind only (feq, hit))
+      | inr miss ↦
+          let h2 : specs.find_byte_rem bs target (idx + 1) k ≡ Some found = grind only (h, miss) in
+          let ih = find_byte_rem_sound bs target (idx + 1) k found h2 in
+          (omega only ih.0, ih.1)
+    ]
+
+pub config-server_info-starts_with_bytes-returns-then-haystack-prefix {𝓁} :
+    config-server_info-starts_with_bytes-returns-then-haystack-prefix-goal {𝓁}
+config-server_info-starts_with_bytes-returns-then-haystack-prefix known =
+    let n = length known.args.prefix.now in
+    let i = known.prefix_cmp.i in
+    let step : n - i ≡ suc (n - (i + 1)) = grind default_tactic in
+    let h : specs.starts_with_from known.args.haystack.now known.args.prefix.now i (n - i) ≡ false =
+        ap (specs.starts_with_from known.args.haystack.now known.args.prefix.now i) step
+        ∙ grind default_tactic in
+    grind (default_tactic, h)
+
+pub config-server_info-starts_with_bytes-prefix_cmp-preserved {𝓁} :
+    config-server_info-starts_with_bytes-prefix_cmp-preserved-goal {𝓁}
+config-server_info-starts_with_bytes-prefix_cmp-preserved known =
+    let n = length known.args.prefix.now in
+    let i = known.prefix_cmp.i in
+    let step : n - i ≡ suc (n - (i + 1)) = grind default_tactic in
+    let h : specs.starts_with_from known.args.haystack.now known.args.prefix.now i (n - i)
+            ≡ specs.starts_with_from known.args.haystack.now known.args.prefix.now (i + 1) (n - (i + 1)) =
+        ap (specs.starts_with_from known.args.haystack.now known.args.prefix.now i) step
+        ∙ grind default_tactic in
+    grind (default_tactic, h)
+
+pub config-server_info-contains_scheme_sep-returns-then-bytes-eq47 {𝓁} :
+    config-server_info-contains_scheme_sep-returns-then-bytes-eq47-goal {𝓁}
+config-server_info-contains_scheme_sep-returns-then-bytes-eq47 known =
+    let step : known.limit.result - known.sep_scan.i ≡ suc (known.limit.result - (known.sep_scan.i + 1)) =
+        omega only known.sep_scan-test.is in
+    let h_from : specs.has_scheme_sep_from known.args.bytes.now known.sep_scan.i (known.limit.result - known.sep_scan.i) ≡ true =
+        ap (specs.has_scheme_sep_from known.args.bytes.now known.sep_scan.i) step
+        ∙ grind default_tactic in
+    grind (default_tactic, h_from)
+
+pub config-server_info-contains_scheme_sep-sep_scan-preserved {𝓁} :
+    config-server_info-contains_scheme_sep-sep_scan-preserved-goal {𝓁}
+config-server_info-contains_scheme_sep-sep_scan-preserved known =
+    let step : known.limit.result - known.sep_scan.i ≡ suc (known.limit.result - (known.sep_scan.i + 1)) =
+        omega only known.sep_scan-test.is in
+    let h_step : specs.has_scheme_sep_from known.args.bytes.now known.sep_scan.i (known.limit.result - known.sep_scan.i)
+                 ≡ specs.has_scheme_sep_from known.args.bytes.now (known.sep_scan.i + 1) (known.limit.result - (known.sep_scan.i + 1)) =
+        ap (specs.has_scheme_sep_from known.args.bytes.now known.sep_scan.i) step
+        ∙ grind default_tactic in
+    grind (default_tactic, h_step)
+
+pub config-server_info-find_byte-returns-then-bytes-target {𝓁} :
+    config-server_info-find_byte-returns-then-bytes-target-goal {𝓁}
+config-server_info-find_byte-returns-then-bytes-target known =
+    let n = length known.args.bytes.now in
+    let i = known.find_loop.i in
+    let step : n - i ≡ suc (n - (i + 1)) = grind default_tactic in
+    let h : specs.find_byte_rem known.args.bytes.now known.args.target i (n - i) ≡ Some i =
+        ap (specs.find_byte_rem known.args.bytes.now known.args.target i) step
+        ∙ grind default_tactic in
+    grind (default_tactic, h)
+
+pub config-server_info-find_byte-find_loop-preserved {𝓁} :
+    config-server_info-find_byte-find_loop-preserved-goal {𝓁}
+config-server_info-find_byte-find_loop-preserved known =
+    let n = length known.args.bytes.now in
+    let i = known.find_loop.i in
+    let step : n - i ≡ suc (n - (i + 1)) = grind default_tactic in
+    let h : specs.find_byte_rem known.args.bytes.now known.args.target i (n - i)
+            ≡ specs.find_byte_rem known.args.bytes.now known.args.target (i + 1) (n - (i + 1)) =
+        ap (specs.find_byte_rem known.args.bytes.now known.args.target i) step
+        ∙ grind default_tactic in
+    grind (default_tactic, h)
+
+pub config-server_info-parse_port_bytes-returns-then-b-gt57 {𝓁} :
+    config-server_info-parse_port_bytes-returns-then-b-gt57-goal {𝓁}
+config-server_info-parse_port_bytes-returns-then-b-gt57 known =
+    let n = length known.args.bytes.now in
+    let i = known.port_digits.i in
+    let step : n - i ≡ suc (n - (i + 1)) = grind default_tactic in
+    let h = ap (specs.parse_port_acc known.args.bytes.now known.port_digits.acc i) step in
+    grind (default_tactic, h)
+
+pub config-server_info-parse_port_bytes-returns-then-acc-gt65535 {𝓁} :
+    config-server_info-parse_port_bytes-returns-then-acc-gt65535-goal {𝓁}
+config-server_info-parse_port_bytes-returns-then-acc-gt65535 known =
+    let n = length known.args.bytes.now in
+    let i = known.port_digits.i in
+    let step : n - i ≡ suc (n - (i + 1)) = grind default_tactic in
+    let h = ap (specs.parse_port_acc known.args.bytes.now known.port_digits.acc i) step in
+    grind (default_tactic, h)
+
+pub config-server_info-parse_port_bytes-port_digits-preserved {𝓁} :
+    config-server_info-parse_port_bytes-port_digits-preserved-goal {𝓁}
+config-server_info-parse_port_bytes-port_digits-preserved known =
+    let n = length known.args.bytes.now in
+    let i = known.port_digits.i in
+    let step : n - i ≡ suc (n - (i + 1)) = grind default_tactic in
+    let h = ap (specs.parse_port_acc known.args.bytes.now known.port_digits.acc i) step in
+    grind (default_tactic, h)
+
+pub config-server_info-strip_ascii_prefix-split_at-rest-allowed {𝓁} :
+    config-server_info-strip_ascii_prefix-split_at-rest-allowed-goal {𝓁}
+config-server_info-strip_ascii_prefix-split_at-rest-allowed known not_b =
+    let plen = length known.args.prefix.now in
+    let last_idx = plen - 1 in
+    let sw : specs.starts_with known.args.s.now known.args.prefix.now ≡ true =
+        grind (default_tactic) in
+    let h_len : plen ≤ length known.args.s.now = grind (default_tactic, sw) in
+    let sw_from : specs.starts_with_from known.args.s.now known.args.prefix.now 0 plen ≡ true =
+        grind (default_tactic, sw, h_len) in
+    let b_eq : get_or known.args.s.now last_idx 0 ≡ get_or known.args.prefix.now last_idx 0 =
+        starts_with_from_at known.args.s.now known.args.prefix.now 0 plen last_idx sw_from omega (omega only known.requires.0) in
+    let b_is = after_ascii known.args.s.now last_idx (get_or known.args.s.now last_idx 0)
+        known.is_char_boundary.ensures.is_utf8
+        (grind (default_tactic, h_len, known.requires.0))
+        (omega only (b_eq, known.requires.1)) in
+    let suc_eq : suc last_idx ≡ known.len.result = grind (default_tactic, known.requires.0) in
+    absurd (not_b (grind only (b_is, suc_eq)))
+
+pub config-server_info-split_at_ascii_byte-split_at-rest-allowed {𝓁} :
+    config-server_info-split_at_ascii_byte-split_at-rest-allowed-goal {𝓁}
+config-server_info-split_at_ascii_byte-split_at-rest-allowed known not_b =
+    let tail = known.split_at-front.result.1.now in
+    let b_is = after_ascii tail 0 (get_or known.args.s.now known.args.idx 0)
+        known.is_char_boundary.ensures.is_utf8
+        (grind (default_tactic))
+        known.requires.1 in
+    absurd (not_b b_is)
+
+pub config-server_info-impl-ServerInfo-parse-split_at_ascii_byte-h-requires {𝓁} :
+    config-server_info-impl-ServerInfo-parse-split_at_ascii_byte-h-requires-goal {𝓁}
+config-server_info-impl-ServerInfo-parse-split_at_ascii_byte-h-requires known =
+    let s = known.in-Some-strip_ascii_prefix-2.field-0.now in
+    let idx = known.in-Some-find_byte.field-0 in
+    let h = find_byte_rem_sound s 93 0 (length s) idx (grind default_tactic) in
+    (omega only h.0, omega only h.1)
+
+pub config-server_info-impl-ServerInfo-parse-split_at_ascii_byte-h-then-requires {𝓁} :
+    config-server_info-impl-ServerInfo-parse-split_at_ascii_byte-h-then-requires-goal {𝓁}
+config-server_info-impl-ServerInfo-parse-split_at_ascii_byte-h-then-requires known =
+    let s = known.match-strip_ascii_prefix.value-field-1.now in
+    let idx = known.in-Some-2.field-0 in
+    let h = find_byte_rem_sound s 58 0 (length s) idx (grind default_tactic) in
+    (omega only h.0, omega only h.1)
+
+pub config-config-impl-ProxyConfig-from_toml_value-returns {𝓁} :
+    config-config-impl-ProxyConfig-from_toml_value-returns-goal {𝓁}
+config-config-impl-ProxyConfig-from_toml_value-returns known =
+    let dn : drop known.root_loop.i known.in-Some.field-0.now ≡ [] =
+        is_nil (drop known.root_loop.i known.in-Some.field-0.now)
+            (grind only (lengths, known.len.ensures.value, known.root_loop.invariant, known.root_loop-test.is)) in
+    grind only (
+        dn,
+        known.as_table-entries.ensures.value,
+        known.in-Some.is,
+        known.root_loop.invariant)
+
+is_eq_list_cmp_bytes_eq : (a b : List ℕ) → is_eq (list_cmp nat_cmp a b) ≡ specs.bytes_eq a b
+is_eq_list_cmp_bytes_eq [] [] = refl
+is_eq_list_cmp_bytes_eq [] (_ ∷ _) = refl
+is_eq_list_cmp_bytes_eq (_ ∷ _) [] = refl
+is_eq_list_cmp_bytes_eq (x ∷ xs) (y ∷ ys) =
+    let ih = is_eq_list_cmp_bytes_eq xs ys in
+    grind only ih
+
+pub config-config-apply_advanced_entry-returns-else-eq {𝓁} :
+    config-config-apply_advanced_entry-returns-else-eq-goal {𝓁}
+config-config-apply_advanced_entry-returns-else-eq known =
+    let k = known.args.key.now in
+    let h0 : specs.bytes_eq k cspecs.k_comp_thresh ≡ false = sym (is_eq_list_cmp_bytes_eq k cspecs.k_comp_thresh) ∙ sym known.eq.ensures.value ∙ known.if-eq.is in
+    let h1 : specs.bytes_eq k cspecs.k_comp_level ≡ false = sym (is_eq_list_cmp_bytes_eq k cspecs.k_comp_level) ∙ sym known.eq-else-eq.ensures.value ∙ known.if-eq-else-eq.is in
+    let h2 : specs.bytes_eq k cspecs.k_login_rl ≡ false = sym (is_eq_list_cmp_bytes_eq k cspecs.k_login_rl) ∙ sym known.eq-else-eq-2.ensures.value ∙ known.if-eq-else-eq-2.is in
+    let h3 : specs.bytes_eq k cspecs.k_conn_timeout ≡ false = sym (is_eq_list_cmp_bytes_eq k cspecs.k_conn_timeout) ∙ sym known.eq-else-eq-3.ensures.value ∙ known.if-eq-else-eq-3.is in
+    let h4 : specs.bytes_eq k cspecs.k_read_timeout ≡ false = sym (is_eq_list_cmp_bytes_eq k cspecs.k_read_timeout) ∙ sym known.eq-else-eq-4.ensures.value ∙ known.if-eq-else-eq-4.is in
+    let h5 : specs.bytes_eq k cspecs.k_show_ping_req ≡ false = sym (is_eq_list_cmp_bytes_eq k cspecs.k_show_ping_req) ∙ sym known.eq-else-eq-5.ensures.value ∙ known.if-eq-else-eq-5.is in
+    let h6 : specs.bytes_eq k cspecs.k_log_cmd ≡ false = sym (is_eq_list_cmp_bytes_eq k cspecs.k_log_cmd) ∙ sym known.eq-else-eq-6.ensures.value ∙ known.if-eq-else-eq-6.is in
+    let h7 : specs.bytes_eq k cspecs.k_log_conn ≡ false = sym (is_eq_list_cmp_bytes_eq k cspecs.k_log_conn) ∙ sym known.eq-else-eq-7.ensures.value ∙ known.if-eq-else-eq-7.is in
+    let h8 : specs.bytes_eq k cspecs.k_failover ≡ false = sym (is_eq_list_cmp_bytes_eq k cspecs.k_failover) ∙ sym known.eq-else-eq-8.ensures.value ∙ known.if-eq-else-eq-8.is in
+    let h9 : specs.bytes_eq k cspecs.k_announce_cmd ≡ false = sym (is_eq_list_cmp_bytes_eq k cspecs.k_announce_cmd) ∙ sym known.eq-else-eq-9.ensures.value ∙ known.if-eq-else-eq-9.is in
+    let h10 : specs.bytes_eq k cspecs.k_cmd_rl ≡ false = sym (is_eq_list_cmp_bytes_eq k cspecs.k_cmd_rl) ∙ sym known.eq-else-eq-10.ensures.value ∙ known.if-eq-else-eq-10.is in
+    let h11 : specs.bytes_eq k cspecs.k_fwd_cmd ≡ false = sym (is_eq_list_cmp_bytes_eq k cspecs.k_fwd_cmd) ∙ sym known.eq-else-eq-11.ensures.value ∙ known.if-eq-else-eq-11.is in
+    let h12 : specs.bytes_eq k cspecs.k_kick_rl_cmd ≡ false = sym (is_eq_list_cmp_bytes_eq k cspecs.k_kick_rl_cmd) ∙ sym known.eq-else-eq-12.ensures.value ∙ known.if-eq-else-eq-12.is in
+    grind only (h0, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12)
+
+pub config-config-apply_advanced-returns {𝓁} :
+    config-config-apply_advanced-returns-goal {𝓁}
+config-config-apply_advanced-returns known =
+    let dn : drop known.adv_loop.i known.in-Some.field-0.now ≡ [] =
+        is_nil (drop known.adv_loop.i known.in-Some.field-0.now)
+            (grind only (lengths, known.len.ensures.value, known.adv_loop.invariant, known.adv_loop-test.is)) in
+    grind only (
+        dn,
+        known.as_table-entries.ensures.value,
+        known.in-Some.is,
+        known.adv_loop.invariant,
+        known.end-cfg)
+
+pub config-server_info-rfind_byte-returns-then-bytes-target {𝓁} :
+    config-server_info-rfind_byte-returns-then-bytes-target-goal {𝓁}
+config-server_info-rfind_byte-returns-then-bytes-target known =
+    let step : known.rfind_loop.i ≡ suc known.i.result =
+        omega only (known.rfind_loop-test.is, known.i.is) in
+    let h = ap (specs.rfind_byte_prefix known.args.bytes.now known.args.target) step in
+    grind (with_elements, elements, h)
+
+pub config-server_info-rfind_byte-rfind_loop-preserved {𝓁} :
+    config-server_info-rfind_byte-rfind_loop-preserved-goal {𝓁}
+config-server_info-rfind_byte-rfind_loop-preserved known =
+    let step : known.rfind_loop.i ≡ suc known.i.result =
+        omega only (known.rfind_loop-test.is, known.i.is) in
+    let h = ap (specs.rfind_byte_prefix known.args.bytes.now known.args.target) step in
+    grind (with_elements, elements, h)
+
+pub arena-impl-GenerationalArena-T-destroy-unreachable!abort-allowed {𝓁} :
+    arena-impl-GenerationalArena-T-destroy-unreachable!abort-allowed-goal {𝓁}
+arena-impl-GenerationalArena-T-destroy-unreachable!abort-allowed _ known _ =
+    let ge : get_elem? known.ar_dst.entries (length known.ar_dst.entries - 1) ≡ some known.in-Some.field-0 =
+        grind only (known.pop.ensures.last, known.in-Some.is) in
+    let h = count_taken_pop known.ar_dst.entries known.in-Some.field-0 ge in
+    let tk_eq : specs.entry_is_taken known.in-Some.field-0 ≡ 1 = grind only known.in-Taken.is in
+    absurd (omega only (h, tk_eq, known.ar_dst.invariant.1))
+
+pub handlers-client-impl-Kernel-on_authenticated-au_dup-smaller {𝓁} :
+    handlers-client-impl-Kernel-on_authenticated-au_dup-smaller-goal {𝓁}
+handlers-client-impl-Kernel-on_authenticated-au_dup-smaller known =
+    let hit = known.find.ensures.hit known.in-Some.field-0 known.in-Some.is in
+    let lt = has_uuid_or_name_shorter known.au_dup.self-registry.entries known.get_id-uuid.result (specs.fold known.as_str.result.now) known.in-Some.field-0 hit in
+    grind only (lt, known.remove.ensures.value)
+
+pub registry-impl-Registry-find-reg_find-preserved {𝓁} :
+    registry-impl-Registry-find-reg_find-preserved-goal {𝓁}
+registry-impl-Registry-find-reg_find-preserved known =
+    let es = known.args.self.now.entries in
+    let i = known.reg_find.i in
+    let elem = known.element-value.value in
+    let ge : get_elem? es i ≡ some elem = grind only (elements, known.deref.ensures.value, known.element-value.is) in
+    let tk : take (i + 1) es ≡ take i es ++ [ elem ] = take_next es i ge in
+    let u_eq : specs.uuid_eq known.args.uuid elem.uuid ≡ false =
+        uuid_eq_comm known.args.uuid elem.uuid ∙ grind only (known.eq.ensures.value, known.if-eq.is) in
+    let elem2_eq : known.element-value-2.value ≡ elem =
+        grind only (elements, known.deref-else-eq.ensures.value, known.element-value-2.is, ge) in
+    let f_eq : specs.eqb_bytes (specs.fold known.args.name.now) elem.folded ≡ false =
+        eqb_bytes_comm (specs.fold known.args.name.now) elem.folded
+        ∙ grind only (elem2_eq, known.to_ascii_lowercase-folded.ensures.value, known.as_bytes.ensures.same, known.as_bytes-else-eq.ensures.same, known.eq-else-eq.ensures.value, known.if-eq-else-eq.is) in
+    let abs_u : specs.Absent specs.uuid_eq known.args.uuid (map (λ e. e.uuid) (take (i + 1) es)) =
+        subst (λ xs. specs.Absent specs.uuid_eq known.args.uuid xs)
+          (sym (ap (map (λ e. e.uuid)) tk ∙ map_append (λ e. e.uuid) (take i es) [ elem ]))
+          (absent_append specs.uuid_eq known.args.uuid elem.uuid (map (λ e. e.uuid) (take i es)) known.reg_find.invariant.1.0 u_eq) in
+    let abs_f : specs.Absent specs.eqb_bytes (specs.fold known.args.name.now) (map (λ e. e.folded) (take (i + 1) es)) =
+        subst (λ xs. specs.Absent specs.eqb_bytes (specs.fold known.args.name.now) xs)
+          (sym (ap (map (λ e. e.folded)) tk ∙ map_append (λ e. e.folded) (take i es) [ elem ]))
+          (absent_append specs.eqb_bytes (specs.fold known.args.name.now) elem.folded (map (λ e. e.folded) (take i es)) known.reg_find.invariant.1.1 f_eq) in
+    (omega only (known.reg_find.invariant.0, known.reg_find-test.is, known.len.ensures.value, known.i.is),
+      (subst (λ n. specs.Absent specs.uuid_eq known.args.uuid (map (λ e. e.uuid) (take n es))) (sym known.i.is) abs_u,
+       subst (λ n. specs.Absent specs.eqb_bytes (specs.fold known.args.name.now) (map (λ e. e.folded) (take n es))) (sym known.i.is) abs_f))
+
+pub registry-impl-Registry-find-returns-clause-miss {𝓁} :
+    registry-impl-Registry-find-returns-clause-miss-goal {𝓁}
+registry-impl-Registry-find-returns-clause-miss known _ =
+    let es = known.args.self.now.entries in
+    let eq_i : known.reg_find.i ≡ length es =
+        omega only (known.reg_find.invariant.0, known.reg_find-test.is, known.len.ensures.value) in
+    let tk : take known.reg_find.i es ≡ es = ap (λ n. take n es) eq_i ∙ take-length es in
+    subst (λ xs. specs.Fresh xs known.args.uuid (specs.fold known.args.name.now)) tk known.reg_find.invariant.1
+
+pub registry-impl-Registry-contains_id-reg_cid-preserved {𝓁} :
+    registry-impl-Registry-contains_id-reg_cid-preserved-goal {𝓁}
+registry-impl-Registry-contains_id-reg_cid-preserved known =
+    let es = known.args.self.now.entries in
+    let i = known.reg_cid.i in
+    let elem = known.element-value.value in
+    let ge : get_elem? es i ≡ some elem = grind only (elements, known.deref.ensures.value, known.element-value.is) in
+    let tk : take (i + 1) es ≡ take i es ++ [ elem ] = take_next es i ge in
+    let id_ne : specs.player_id_eq known.args.id elem.id ≡ false =
+        player_id_eq_comm known.args.id elem.id ∙ grind only (known.eq.ensures.value, known.if-eq.is) in
+    let abs_id : specs.Absent specs.player_id_eq known.args.id (map (λ e. e.id) (take (i + 1) es)) =
+        subst (λ xs. specs.Absent specs.player_id_eq known.args.id xs)
+          (sym (ap (map (λ e. e.id)) tk ∙ map_append (λ e. e.id) (take i es) [ elem ]))
+          (absent_append specs.player_id_eq known.args.id elem.id (map (λ e. e.id) (take i es)) known.reg_cid.invariant.1 id_ne) in
+    (omega only (known.reg_cid.invariant.0, known.reg_cid-test.is, known.len.ensures.value, known.i.is),
+      subst (λ n. specs.Absent specs.player_id_eq known.args.id (map (λ e. e.id) (take n es))) (sym known.i.is) abs_id)
+
+pub registry-impl-Registry-remove-reg_rm-preserved {𝓁} :
+    registry-impl-Registry-remove-reg_rm-preserved-goal {𝓁}
+registry-impl-Registry-remove-reg_rm-preserved known =
+    let es = known.args.self.old.entries in
+    let i = known.reg_rm.i in
+    let elem = known.element-value.value in
+    let ge : get_elem? es i ≡ some elem = grind only (elements, known.deref.ensures.value, known.element-value.is) in
+    let tk : take (i + 1) es ≡ take i es ++ [ elem ] = take_next es i ge in
+    let w_step : specs.without_id (take (i + 1) es) known.args.id
+                 ≡ specs.without_id (take i es) known.args.id ++ specs.without_id [ elem ] known.args.id =
+        ap (λ xs. specs.without_id xs known.args.id) tk ∙ without_id_append (take i es) [ elem ] known.args.id in
+    (omega only (known.reg_rm.invariant.0, known.reg_rm-test.is, known.len-2.ensures.value, known.i.is),
+      grind (with_exact_clones, elements, append-nil, w_step, known.reg_rm.invariant.1, known.if-not-eq.branch, known.eq.ensures.value, known.i.is, ge))
+
+pub registry-impl-Registry-remove-invariant_of-self {𝓁} :
+    registry-impl-Registry-remove-invariant_of-self-goal {𝓁}
+registry-impl-Registry-remove-invariant_of-self known =
+    let es = known.args.self.old.entries in
+    let eq_i : known.reg_rm.i ≡ length es =
+        omega only (known.reg_rm.invariant.0, known.reg_rm-test.is, known.len-2.ensures.value) in
+    let tk : take known.reg_rm.i es ≡ es = ap (λ n. take n es) eq_i ∙ take-length es in
+    let kept_eq : known.reg_rm.kept ≡ specs.without_id es known.args.id =
+        known.reg_rm.invariant.1 ∙ ap (λ xs. specs.without_id xs known.args.id) tk in
+    let nd = known.ranges.self-invariant.unique in
+    let res : specs.NoDupUuid (specs.without_id es known.args.id)
+              × specs.NoDupFolded (specs.without_id es known.args.id)
+              × specs.NoDupId (specs.without_id es known.args.id) =
+        (nodup_without_id specs.uuid_eq (λ e. e.uuid) es known.args.id nd.0,
+         nodup_without_id specs.eqb_bytes (λ e. e.folded) es known.args.id nd.1,
+         nodup_without_id specs.player_id_eq (λ e. e.id) es known.args.id nd.2) in
+    record {
+      unique = subst (λ xs. specs.NoDupUuid xs × specs.NoDupFolded xs × specs.NoDupId xs) (sym kept_eq) res;
+    }
+
+pub kernel-impl-Kernel-next_deadline-nd_p-preserved {𝓁} :
+    kernel-impl-Kernel-next_deadline-nd_p-preserved-goal {𝓁}
+kernel-impl-Kernel-next_deadline-nd_p-preserved known =
+    let es = known.entries-entries.result.now in
+    let i = known.nd_p.i in
+    let rt = known.read_timeout_ms-rt_ms.result in
+    let elem = known.element-entries.value in
+    let tk : take (i + 1) es ≡ take i es ++ [ elem ] = take_next es i known.element-entries.is in
+    let ed : specs.entry_deadlines (take (i + 1) es) rt
+             ≡ specs.entry_deadlines (take i es) rt ++ specs.entry_deadlines [ elem ] rt =
+        ap (λ xs. specs.entry_deadlines xs rt) tk ∙ entry_deadlines_append (take i es) [ elem ] rt in
+    let fold_step : specs.min_opt_list (specs.entry_deadlines (take (i + 1) es) rt)
+                    ≡ specs.min_opt_acc (specs.min_opt_list (specs.entry_deadlines (take i es) rt))
+                        (specs.entry_deadlines [ elem ] rt) =
+        ap specs.min_opt_list ed ∙ min_opt_acc_append none (specs.entry_deadlines (take i es) rt) (specs.entry_deadlines [ elem ] rt) in
+    (omega only (known.nd_p.invariant.0, known.nd_p-test.is, known.len.ensures.value, known.i.is),
+      grind (fold_step, known.nd_p.invariant.1, known.after-match-entries.branch, known.i.is))
+
+pub kernel-impl-Kernel-next_deadline-nd_o-init {𝓁} :
+    kernel-impl-Kernel-next_deadline-nd_o-init-goal {𝓁}
+kernel-impl-Kernel-next_deadline-nd_o-init known =
+    let es = known.entries-entries.result.now in
+    let eq_i : known.nd_p.i ≡ length es =
+        omega only (known.nd_p.invariant.0, known.nd_p-test.is, known.len.ensures.value) in
+    let tk : take known.nd_p.i es ≡ es = ap (λ n. take n es) eq_i ∙ take-length es in
+    (omega,
+      known.nd_p.invariant.1
+      ∙ ap (λ xs. specs.min_opt_list (specs.entry_deadlines xs known.read_timeout_ms-rt_ms.result)) tk
+      ∙ ap specs.min_opt_list (sym (append-nil (specs.entry_deadlines es known.read_timeout_ms-rt_ms.result))))
+
+pub kernel-impl-Kernel-next_deadline-nd_o-preserved {𝓁} :
+    kernel-impl-Kernel-next_deadline-nd_o-preserved-goal {𝓁}
+kernel-impl-Kernel-next_deadline-nd_o-preserved known =
+    let os = known.args.self.now.parked_offers in
+    let j = known.nd_o.j in
+    let elem = known.element-value.value in
+    let ge : get_elem? os j ≡ some elem = grind only (elements, known.deref.ensures.value, known.element-value.is) in
+    let tk : take (j + 1) os ≡ take j os ++ [ elem ] = take_next os j ge in
+    let pd : specs.parked_deadlines (take (j + 1) os)
+             ≡ specs.parked_deadlines (take j os) ++ [ some elem.deadline_ms ] =
+        ap specs.parked_deadlines tk ∙ parked_deadlines_append (take j os) [ elem ] in
+    let ed = specs.entry_deadlines known.entries-entries.result.now known.read_timeout_ms-rt_ms.result in
+    let cat : ed ++ specs.parked_deadlines (take (j + 1) os)
+              ≡ (ed ++ specs.parked_deadlines (take j os)) ++ [ some elem.deadline_ms ] =
+        ap (λ xs. ed ++ xs) pd ∙ sym (append_assoc ed (specs.parked_deadlines (take j os)) [ some elem.deadline_ms ]) in
+    let fold_step : specs.min_opt_list (ed ++ specs.parked_deadlines (take (j + 1) os))
+                    ≡ min_opt (specs.min_opt_list (ed ++ specs.parked_deadlines (take j os))) (some elem.deadline_ms) =
+        ap specs.min_opt_list cat ∙ min_opt_acc_append none (ed ++ specs.parked_deadlines (take j os)) [ some elem.deadline_ms ] in
+    (omega only (known.nd_o.invariant.0, known.nd_o-test.is, known.len-2.ensures.value, known.j.is),
+      grind (fold_step, known.nd_o.invariant.1, known.min_opt_u64-acc-2.ensures.value, known.j.is))
+
+pub kernel-impl-Kernel-next_deadline-returns {𝓁} :
+    kernel-impl-Kernel-next_deadline-returns-goal {𝓁}
+kernel-impl-Kernel-next_deadline-returns known =
+    let os = known.args.self.now.parked_offers in
+    let eq_j : known.nd_o.j ≡ length os =
+        omega only (known.nd_o.invariant.0, known.nd_o-test.is, known.len-2.ensures.value) in
+    let tk : take known.nd_o.j os ≡ os = ap (λ n. take n os) eq_j ∙ take-length os in
+    let base_eq : known.nd_o.acc ≡ specs.min_opt_list (specs.entry_deadlines known.args.self.now.players.entries (specs.pos_i32_to_u64 known.args.self.now.config.read_timeout) ++ specs.parked_deadlines os) =
+        known.nd_o.invariant.1
+        ∙ ap (λ ps. specs.min_opt_list (specs.entry_deadlines known.entries-entries.result.now known.read_timeout_ms-rt_ms.result ++ specs.parked_deadlines ps)) tk
+        ∙ grind only (known.entries-entries.ensures.value, known.read_timeout_ms-rt_ms.ensures.value) in
+    let base = specs.entry_deadlines known.args.self.now.players.entries (specs.pos_i32_to_u64 known.args.self.now.config.read_timeout) ++ specs.parked_deadlines os in
+    let jw = specs.jwks_refresh_deadline known.args.self.now.jwks known.args.self.now.online in
+    let pp_on = specs.pp_enabled known.args.self.now.config.ping_passthrough in
+    let pg = specs.ping_deadline known.args.self.now.pings pp_on in
+    let pc = specs.pending_console_deadline known.args.self.now.pending_console_hooks in
+    let tail = cond known.args.self.now.motd_dirty [ some 0 ] [] in
+    let assoc1 : (base ++ ([ jw, pg, pc ] ++ tail)) ≡ (base ++ [ jw, pg, pc ]) ++ tail =
+        sym (append_assoc base [ jw, pg, pc ] tail) in
+    let step1 : specs.min_opt_list (base ++ [ jw, pg, pc ]) ≡ min_opt (min_opt (min_opt (specs.min_opt_list base) jw) pg) pc =
+        min_opt_acc_append none base [ jw, pg, pc ] in
+    let step2 : specs.min_opt_list ((base ++ [ jw, pg, pc ]) ++ tail) ≡ specs.min_opt_acc (specs.min_opt_list (base ++ [ jw, pg, pc ])) tail =
+        min_opt_acc_append none (base ++ [ jw, pg, pc ]) tail in
+    grind (append_assoc, base_eq, assoc1, step1, step2,
+      known.next_refresh_ms.ensures.value, known.min_opt_u64-acc-3.ensures.value,
+      known.get_ping_passthrough.ensures.value, known.enabled.ensures.value,
+      known.deadline.ensures.value, known.min_opt_u64-acc-4.ensures.value,
+      known.pending_console_earliest_deadline.ensures.value,
+      known.min_opt_u64-acc-5.ensures.value,
+      known.if-motd_dirty.branch)

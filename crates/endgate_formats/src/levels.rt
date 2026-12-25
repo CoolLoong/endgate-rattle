@@ -1,0 +1,305 @@
+use std::string::StrExt;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Level {
+    Error,
+    Warn,
+    Info,
+    Debug,
+    Trace,
+}
+
+impl Level {
+    #[total]
+    pub const fn rank(self) -> u8
+        ensures { result ≡ specs.level_rank self }
+    {
+        match self {
+            Level::Error => 1,
+            Level::Warn => 2,
+            Level::Info => 3,
+            Level::Debug => 4,
+            Level::Trace => 5,
+        }
+    }
+
+    #[total]
+    pub const fn as_str(self) -> &'static str
+        ensures { result.now ≡ specs.level_str self }
+    {
+        match self {
+            Level::Error => "ERROR",
+            Level::Warn => "WARN",
+            Level::Info => "INFO",
+            Level::Debug => "DEBUG",
+            Level::Trace => "TRACE",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LevelFilter {
+    Off,
+    Error,
+    Warn,
+    Info,
+    Debug,
+    Trace,
+}
+
+impl LevelFilter {
+    #[total]
+    pub const fn rank(self) -> u8
+        ensures { result ≡ specs.filter_rank self }
+    {
+        match self {
+            LevelFilter::Off => 0,
+            LevelFilter::Error => 1,
+            LevelFilter::Warn => 2,
+            LevelFilter::Info => 3,
+            LevelFilter::Debug => 4,
+            LevelFilter::Trace => 5,
+        }
+    }
+
+    #[total]
+    pub const fn min_filter(self, other: LevelFilter) -> LevelFilter
+        ensures { result ≡ specs.filter_min self other }
+    {
+        if self.rank() <= other.rank() {
+            self
+        } else {
+            other
+        }
+    }
+
+    #[total]
+    pub const fn max_filter(self, other: LevelFilter) -> LevelFilter
+        ensures { result ≡ specs.filter_max self other }
+    {
+        if self.rank() >= other.rank() {
+            self
+        } else {
+            other
+        }
+    }
+
+    #[total]
+    pub fn parse_name(name: &str) -> Option<LevelFilter>
+        ensures { result ≡ specs.parse_filter_name name.now }
+    {
+        let trimmed = trim_ascii_str(name);
+        let lower = trimmed.to_ascii_lowercase();
+        match lower.as_str() {
+            "trace" => Some(LevelFilter::Trace),
+            "debug" => Some(LevelFilter::Debug),
+            "info" => Some(LevelFilter::Info),
+            "warn" | "warning" => Some(LevelFilter::Warn),
+            "err" | "error" | "critical" => Some(LevelFilter::Error),
+            "off" => Some(LevelFilter::Off),
+            _ => None,
+        }
+    }
+}
+
+#[total]
+fn is_ascii_ws(b: u8) -> bool
+    ensures { result ≡ specs.is_ws_byte b }
+{
+    b == 32 || b == 9 || b == 10 || b == 13 || b == 12
+}
+
+#[total]
+fn trim_ascii_str<'a>(s: &'a str) -> &'a str
+    ensures { result.now ≡ specs.trim_ws s.now }
+{
+    let _ = s.is_char_boundary(0);
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let mut start: usize = 0;
+    'trim_l: while start < len && is_ascii_ws(bytes[start]) {
+        start += 1;
+    }
+    let mut end: usize = len;
+    'trim_r: while end > start && is_ascii_ws(bytes[end - 1]) {
+        end -= 1;
+    }
+    let (prefix, _) = s.split_at(end);
+    let _ = prefix.is_char_boundary(0);
+    let (_, trimmed) = prefix.split_at(start);
+    trimmed
+}
+
+#[total]
+fn find_byte_from(bytes: &[u8], target: u8, start: usize) -> Option<usize>
+    requires { start ≤ length bytes.now }
+    ensures exact { result ≡ specs.find_byte_in bytes.now target start }
+    ensures found {
+        (idx : ℕ) → result ≡ Some idx →
+        (start ≤ idx) × (idx < length bytes.now) × (specs.byte_at bytes.now idx ≡ target)
+    }
+{
+    let mut i: usize = start;
+    'find_b: while i < bytes.len() {
+        if bytes[i] == target {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+#[total]
+fn contains_double_colon(bytes: &[u8]) -> bool
+    ensures { result ≡ specs.has_double_colon bytes.now }
+{
+    if bytes.len() < 2 {
+        return false;
+    }
+    let limit = bytes.len() - 1;
+    let mut i: usize = 0;
+    'dc_scan: while i < limit {
+        if bytes[i] == 58 && bytes[i + 1] == 58 {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+#[total]
+fn split_at_ascii<'a>(s: &'a str, idx: usize) -> (&'a str, &'a str)
+    requires {
+        (idx < length s.now)
+        × (specs.byte_at s.now idx < 0x80)
+    }
+    ensures {
+        (result.0.now ≡ take idx s.now)
+        × (result.1.now ≡ drop (idx + 1) s.now)
+    }
+{
+    let (front, tail) = s.split_at(idx);
+    let _ = tail.is_char_boundary(0);
+    let (_, rest) = tail.split_at(1);
+    (front, rest)
+}
+
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub struct Levels {
+    default: LevelFilter,
+    loggers: Vec<(String, LevelFilter)>,
+}
+
+#[total]
+fn apply_level_item(item: &str, mut levels: Levels) -> Levels
+    ensures { result ≡ specs.apply_level_item item.now levels }
+{
+    let trimmed = trim_ascii_str(item);
+    if trimmed.is_empty() {
+        return levels;
+    }
+    match find_byte_from(trimmed.as_bytes(), 61, 0) {
+        Some(eq_idx) => {
+            let (logger_raw, level_raw) = split_at_ascii(trimmed, eq_idx);
+            if let Some(filter) = LevelFilter::parse_name(level_raw) {
+                let logger_name = trim_ascii_str(logger_raw);
+                levels.loggers.push((String::from(logger_name), filter));
+            }
+        }
+        None => {
+            if let Some(filter) = LevelFilter::parse_name(trimmed) {
+                levels.default = filter;
+            }
+        }
+    }
+    levels
+}
+
+impl Levels {
+    #[total]
+    pub fn default_info() -> Levels
+        ensures { result ≡ specs.default_levels }
+    {
+        Levels {
+            default: LevelFilter::Info,
+            loggers: Vec::new(),
+        }
+    }
+
+    #[total]
+    pub const fn default_filter(&self) -> LevelFilter
+        ensures { result ≡ self.now.default }
+    {
+        self.default
+    }
+
+    #[total]
+    pub fn loggers(&self) -> &[(String, LevelFilter)]
+        ensures { result.now ≡ self.now.loggers }
+    {
+        self.loggers.as_slice()
+    }
+
+    #[total]
+    pub fn parse(spec: &str) -> Levels
+        ensures { result ≡ specs.parse_levels spec.now }
+    {
+        let mut levels = Levels::default_info();
+        let mut rest = spec;
+        'parse_items: loop {
+            match find_byte_from(rest.as_bytes(), 44, 0) {
+                Some(comma_idx) => {
+                    let (item, tail) = split_at_ascii(rest, comma_idx);
+                    levels = apply_level_item(item, levels);
+                    rest = tail;
+                }
+                None => {
+                    levels = apply_level_item(rest, levels);
+                    break;
+                }
+            }
+        }
+        levels
+    }
+
+    #[total]
+    pub fn allows(&self, logger: &str, level: Level) -> bool
+        ensures { result ≡ specs.levels_allows self.now logger.now level }
+    {
+        let entries = self.loggers.as_slice();
+        let mut i: usize = entries.len();
+        let mut matched: Option<LevelFilter> = None;
+        'rfind_logger: while i > 0 {
+            i -= 1;
+            if entries[i].0.as_str() == logger {
+                matched = Some(entries[i].1);
+                break;
+            }
+        }
+        let filter = match matched {
+            Some(f) => f,
+            None => {
+                if contains_double_colon(logger.as_bytes()) {
+                    self.default.min_filter(LevelFilter::Warn)
+                } else {
+                    self.default
+                }
+            }
+        };
+        level.rank() <= filter.rank()
+    }
+
+    #[total]
+    pub fn most_verbose(&self) -> LevelFilter
+        ensures { result ≡ specs.levels_most_verbose self.now }
+    {
+        let entries = self.loggers.as_slice();
+        let mut best = self.default;
+        let mut i: usize = 0;
+        'max_loop: while i < entries.len() {
+            best = best.max_filter(entries[i].1);
+            i += 1;
+        }
+        best
+    }
+}

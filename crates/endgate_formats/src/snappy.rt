@@ -1,0 +1,444 @@
+use crate::CompressionError;
+use crate::deflate_raw::MAX_DECOMPRESSED;
+
+ghost { from Rattle.endgate_formats.types use compress_error-CompressionError as SpecError };
+ghost { from Rattle.format.specs.Deflate use copy_back };
+ghost { from native.List use get_or };
+
+pub fn write_uvarint32(out: &mut Vec<u8>, value: u32)
+    ensures { out.new ≡ out.old ++ specs.encode_uvarint32 value }
+{
+    if value < 128 {
+        out.extend_from_copies(&[value as u8]);
+    } else if value < 16384 {
+        out.extend_from_copies(&[((value % 128) + 128) as u8, (value / 128) as u8]);
+    } else if value < 2097152 {
+        out.extend_from_copies(&[
+            ((value % 128) + 128) as u8,
+            (((value / 128) % 128) + 128) as u8,
+            (value / 16384) as u8,
+        ]);
+    } else if value < 268435456 {
+        out.extend_from_copies(&[
+            ((value % 128) + 128) as u8,
+            (((value / 128) % 128) + 128) as u8,
+            (((value / 16384) % 128) + 128) as u8,
+            (value / 2097152) as u8,
+        ]);
+    } else {
+        out.extend_from_copies(&[
+            ((value % 128) + 128) as u8,
+            (((value / 128) % 128) + 128) as u8,
+            (((value / 16384) % 128) + 128) as u8,
+            (((value / 2097152) % 128) + 128) as u8,
+            (value / 268435456) as u8,
+        ]);
+    }
+}
+
+pub fn read_uvarint32<'a>(input: &'a [u8]) -> Option<(u32, &'a [u8])>
+    ensures {
+        elim result [
+          | Some (v, rest) ↦
+              (specs.decode_uvarint32 input.now ≡ Some (v, rest.now))
+              × (length rest.now < length input.now)
+          | None ↦ specs.decode_uvarint32 input.now ≡ None
+        ]
+    }
+{
+    let &[b0, ref s1 @ ..] = input else {
+        return None;
+    };
+    if b0 < 128 {
+        return Some((b0 as u32, s1));
+    }
+    let low0 = (b0 % 128) as u32;
+    let &[b1, ref s2 @ ..] = s1 else {
+        return None;
+    };
+    if b1 < 128 {
+        return Some((low0 + (b1 as u32) * 128, s2));
+    }
+    let low1 = (b1 % 128) as u32;
+    let &[b2, ref s3 @ ..] = s2 else {
+        return None;
+    };
+    if b2 < 128 {
+        return Some((low0 + low1 * 128 + (b2 as u32) * 16384, s3));
+    }
+    let low2 = (b2 % 128) as u32;
+    let &[b3, ref s4 @ ..] = s3 else {
+        return None;
+    };
+    if b3 < 128 {
+        return Some((low0 + low1 * 128 + low2 * 16384 + (b3 as u32) * 2097152, s4));
+    }
+    let low3 = (b3 % 128) as u32;
+    let &[b4, ref s5 @ ..] = s4 else {
+        return None;
+    };
+    if b4 < 16 {
+        Some((
+            low0 + low1 * 128 + low2 * 16384 + low3 * 2097152 + (b4 as u32) * 268435456,
+            s5,
+        ))
+    } else {
+        None
+    }
+}
+
+fn snappy_parse_lit_len<'a>(high: u8, rest: &'a [u8]) -> Option<(usize, &'a [u8])>
+    requires { high < 64 }
+    ensures {
+        elim result [
+          | Some (lit_len, after_len) ↦
+              (specs.parse_lit_len high rest.now ≡ Some (lit_len, after_len.now))
+              × (length after_len.now ≤ length rest.now)
+          | None ↦ specs.parse_lit_len high rest.now ≡ None
+        ]
+    }
+{
+    if high < 60 {
+        Some(((high as usize) + 1, rest))
+    } else if high == 60 {
+        let &[b0, ref r1 @ ..] = rest else {
+            return None;
+        };
+        Some(((b0 as usize) + 1, r1))
+    } else if high == 61 {
+        let &[b0, b1, ref r2 @ ..] = rest else {
+            return None;
+        };
+        Some(((b0 as usize) + (b1 as usize) * 256 + 1, r2))
+    } else if high == 62 {
+        let &[b0, b1, b2, ref r3 @ ..] = rest else {
+            return None;
+        };
+        Some(((b0 as usize) + (b1 as usize) * 256 + (b2 as usize) * 65536 + 1, r3))
+    } else {
+        let &[b0, b1, b2, b3, ref r4 @ ..] = rest else {
+            return None;
+        };
+        Some((
+            (b0 as usize)
+                + (b1 as usize) * 256
+                + (b2 as usize) * 65536
+                + (b3 as usize) * 16777216
+                + 1,
+            r4,
+        ))
+    }
+}
+
+fn snappy_parse_copy<'a>(
+    tag_type: u8,
+    tag: u8,
+    rest: &'a [u8],
+) -> Option<((usize, usize), &'a [u8])>
+    requires { (1 ≤ tag_type) × (tag_type ≤ 3) }
+    ensures {
+        elim result [
+          | Some ((copy_len, offset), after_off) ↦
+              (specs.parse_copy tag_type tag rest.now ≡ Some ((copy_len, offset), after_off.now))
+              × (length after_off.now ≤ length rest.now)
+          | None ↦ specs.parse_copy tag_type tag rest.now ≡ None
+        ]
+    }
+{
+    if tag_type == 1 {
+        let &[b0, ref r1 @ ..] = rest else {
+            return None;
+        };
+        let copy_len = (((tag / 4) % 8) as usize) + 4;
+        let offset = ((tag / 32) as usize) * 256 + (b0 as usize);
+        Some(((copy_len, offset), r1))
+    } else if tag_type == 2 {
+        let &[b0, b1, ref r2 @ ..] = rest else {
+            return None;
+        };
+        let copy_len = ((tag / 4) as usize) + 1;
+        let offset = (b0 as usize) + (b1 as usize) * 256;
+        Some(((copy_len, offset), r2))
+    } else {
+        let &[b0, b1, b2, b3, ref r4 @ ..] = rest else {
+            return None;
+        };
+        let copy_len = ((tag / 4) as usize) + 1;
+        let offset = (b0 as usize)
+            + (b1 as usize) * 256
+            + (b2 as usize) * 65536
+            + (b3 as usize) * 16777216;
+        Some(((copy_len, offset), r4))
+    }
+}
+
+fn snappy_copy_back(out: &mut Vec<u8>, copy_len: usize, offset: usize)
+    requires {
+        (1 ≤ offset)
+        × (offset ≤ length out.old)
+        × (length out.old + copy_len ≤ 4294967295)
+    }
+    ensures {
+        (out.new ≡ copy_back copy_len offset out.old)
+        × (length out.new ≡ length out.old + copy_len)
+    }
+{
+    let mut k: usize = 0;
+    'copy_loop: while k < copy_len {
+        let b = out.as_slice()[out.len() - offset];
+        out.push(b);
+        k += 1;
+    }
+}
+
+fn snappy_apply_step<'a>(
+    declared_len: usize,
+    tag: u8,
+    rest: &'a [u8],
+    out: &mut Vec<u8>,
+) -> Result<&'a [u8], CompressionError>
+    requires { (length out.old ≤ declared_len) × (declared_len ≤ 4294967295) }
+    ensures {
+        elim result [
+          | Ok next_rem ↦
+              (length out.new ≤ declared_len)
+              × (length next_rem.now ≤ length rest.now)
+              × (specs.snappy_step declared_len tag rest.now out.old ≡ Some (out.new, next_rem.now))
+          | Err err ↦
+              (err ≡ SpecError.Corrupt)
+              × (specs.snappy_step declared_len tag rest.now out.old ≡ None)
+        ]
+    }
+{
+    let tag_type = tag % 4;
+    if tag_type == 0 {
+        let Some((lit_len, after_len)) = snappy_parse_lit_len(tag / 4, rest) else {
+            return Err(CompressionError::Corrupt);
+        };
+        if lit_len > after_len.len() || lit_len > declared_len - out.len() {
+            return Err(CompressionError::Corrupt);
+        }
+        let (chunk, next_rem) = after_len.split_at(lit_len);
+        out.extend_from_copies(chunk);
+        Ok(next_rem)
+    } else {
+        let Some(((copy_len, offset), next_rem)) = snappy_parse_copy(tag_type, tag, rest) else {
+            return Err(CompressionError::Corrupt);
+        };
+        if offset == 0 || offset > out.len() || copy_len > declared_len - out.len() {
+            return Err(CompressionError::Corrupt);
+        }
+        snappy_copy_back(out, copy_len, offset);
+        Ok(next_rem)
+    }
+}
+
+pub fn snappy_decompress(
+    input: &[u8],
+    max_decompressed: usize,
+) -> Result<Vec<u8>, CompressionError>
+    ensures spec { specs.SnappyDecompressSpec input.now max_decompressed result }
+    ensures ok_exact {
+        (out : List ℕ) → result ≡ Ok out →
+        (length out ≤ max_decompressed) × (specs.snappy_decode input.now ≡ Some out)
+    }
+{
+    let Some((declared_u32, body)) = read_uvarint32(input) else {
+        return Err(CompressionError::Corrupt);
+    };
+    let declared_len = declared_u32 as usize;
+    if declared_len > max_decompressed {
+        return Err(CompressionError::TooLarge);
+    }
+    let mut out = Vec::<u8>::with_capacity(declared_len);
+    let mut rem = body;
+    'decode_loop: while let &[tag, ref rest @ ..] = rem {
+        match snappy_apply_step(declared_len, tag, rest, &mut out) {
+            Ok(next_rem) => {
+                rem = next_rem;
+            }
+            Err(err) => {
+                return Err(err);
+            }
+        }
+    }
+    if out.len() != declared_len {
+        return Err(CompressionError::Corrupt);
+    }
+    Ok(out)
+}
+
+fn emit_literal(out: &mut Vec<u8>, lit: &[u8])
+    requires { (1 ≤ length lit.now) × (length lit.now ≤ types.deflate_raw-MAX_DECOMPRESSED) }
+    ensures { out.new ≡ out.old ++ specs.encode_literal lit.now }
+{
+    let len = lit.len();
+    let m = len - 1;
+    if len <= 60 {
+        out.extend_from_copies(&[(m * 4) as u8]);
+    } else if len <= 256 {
+        out.extend_from_copies(&[240, m as u8]);
+    } else if len <= 65536 {
+        out.extend_from_copies(&[244, (m % 256) as u8, (m / 256) as u8]);
+    } else if len <= 16777216 {
+        out.extend_from_copies(&[
+            248,
+            (m % 256) as u8,
+            ((m / 256) % 256) as u8,
+            (m / 65536) as u8,
+        ]);
+    } else {
+        out.extend_from_copies(&[
+            252,
+            (m % 256) as u8,
+            ((m / 256) % 256) as u8,
+            ((m / 65536) % 256) as u8,
+            (m / 16777216) as u8,
+        ]);
+    }
+    out.extend_from_copies(lit);
+}
+
+fn emit_copy(out: &mut Vec<u8>, offset: usize, copy_len: usize)
+    requires {
+        (1 ≤ copy_len)
+        × (copy_len ≤ 64)
+        × (1 ≤ offset)
+        × (offset ≤ types.deflate_raw-MAX_DECOMPRESSED)
+    }
+    ensures { out.new ≡ out.old ++ specs.encode_copy offset copy_len }
+{
+    if copy_len >= 4 && copy_len <= 11 && offset <= 2047 {
+        let tag = 1 + (copy_len - 4) * 4 + (offset / 256) * 32;
+        out.extend_from_copies(&[tag as u8, (offset % 256) as u8]);
+    } else if offset <= 65535 {
+        let tag = 2 + (copy_len - 1) * 4;
+        out.extend_from_copies(&[tag as u8, (offset % 256) as u8, (offset / 256) as u8]);
+    } else {
+        let tag = 3 + (copy_len - 1) * 4;
+        out.extend_from_copies(&[
+            tag as u8,
+            (offset % 256) as u8,
+            ((offset / 256) % 256) as u8,
+            ((offset / 65536) % 256) as u8,
+            (offset / 16777216) as u8,
+        ]);
+    }
+}
+
+fn hash4(input: &[u8], pos: usize) -> usize
+    requires { pos + 4 ≤ length input.now }
+    ensures { result < 4096 }
+{
+    let w = u32::from_le_bytes([
+        input[pos],
+        input[pos + 1],
+        input[pos + 2],
+        input[pos + 3],
+    ]);
+    ((w.wrapping_mul(0x1e35_a7bd) >> 20) as usize) % 4096
+}
+
+fn find_match_len(input: &[u8], cand: usize, pos: usize) -> usize
+    requires { (cand < pos) × (pos ≤ length input.now) }
+    ensures {
+        (result ≤ 64)
+        × (pos + result ≤ length input.now)
+        × ((k : ℕ) → pos ≤ k → k < pos + result →
+            get_or input.now k 0 ≡ get_or input.now (k - (pos - cand)) 0)
+    }
+{
+    let n = input.len();
+    let mut m: usize = 0;
+    'match_loop: while m < 64 && pos + m < n && input[cand + m] == input[pos + m] {
+        m += 1;
+    }
+    m
+}
+
+fn snappy_compress_append(input: &[u8], out: &mut Vec<u8>)
+    requires { length input.now ≤ types.deflate_raw-MAX_DECOMPRESSED }
+    ensures {
+        (body : List ℕ)
+        × (out.new ≡ out.old ++ body)
+        × specs.SnappyDecodesTo (length input.now) body input.now
+    }
+{
+    let n = input.len();
+    if n >= 4 {
+        let mut table = Vec::<u32>::zeroed(4096);
+        let limit = n - 3;
+        let mut pos: usize = 0;
+        let mut lit_start: usize = 0;
+        'lz_loop: while pos < limit {
+            let h = hash4(input, pos);
+            let tbl = table.as_mut_slice();
+            let cand = tbl[h] as usize;
+            tbl[h] = pos as u32;
+            let match_len = if cand < pos {
+                find_match_len(input, cand, pos)
+            } else {
+                0
+            };
+            if match_len >= 4 {
+                if lit_start < pos {
+                    let (before_pos, _) = input.split_at(pos);
+                    let (_, lit_slice) = before_pos.split_at(lit_start);
+                    emit_literal(out, lit_slice);
+                }
+                let offset = pos - cand;
+                emit_copy(out, offset, match_len);
+                pos += match_len;
+                lit_start = pos;
+            } else {
+                pos += 1;
+            }
+        }
+        if lit_start < n {
+            let (_, tail_lit) = input.split_at(lit_start);
+            emit_literal(out, tail_lit);
+        }
+    } else if n > 0 {
+        emit_literal(out, input);
+    }
+}
+
+pub fn snappy_compress(input: &[u8]) -> Vec<u8>
+    requires { length input.now ≤ types.deflate_raw-MAX_DECOMPRESSED }
+    ensures { specs.snappy_decode result ≡ Some input.now }
+{
+    let n = input.len();
+    let cap = n.saturating_add(n / 6).saturating_add(38);
+    let mut out = Vec::<u8>::with_capacity(cap);
+    write_uvarint32(&mut out, n as u32);
+    snappy_compress_append(input, &mut out);
+    out
+}
+
+pub fn snappy_compress_framed(header: u8, input: &[u8]) -> Vec<u8>
+    requires { length input.now ≤ types.deflate_raw-MAX_DECOMPRESSED }
+    ensures {
+        (c : List ℕ)
+        × (result ≡ header ∷ c)
+        × (specs.snappy_decode c ≡ Some input.now)
+    }
+{
+    let n = input.len();
+    let cap = n.saturating_add(n / 6).saturating_add(39);
+    let mut out = Vec::<u8>::with_capacity(cap);
+    out.push(header);
+    write_uvarint32(&mut out, n as u32);
+    snappy_compress_append(input, &mut out);
+    out
+}
+
+pub fn snappy_roundtrip(
+    data: &[u8],
+    max_decompressed: usize,
+) -> Result<Vec<u8>, CompressionError>
+    requires { (length data.now ≤ max_decompressed) × (max_decompressed ≤ types.deflate_raw-MAX_DECOMPRESSED) }
+    ensures { result ≡ Ok data.now }
+{
+    let compressed = snappy_compress(data);
+    snappy_decompress(compressed.as_slice(), max_decompressed)
+}

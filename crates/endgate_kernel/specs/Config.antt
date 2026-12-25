@@ -1,0 +1,800 @@
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌
+from Rattle.core.specs.Text.Str use in_lowercase
+from Rattle.core.specs.Traits.Cmp use bool_cmp, int_cmp, is_eq
+from Rattle.endgate_formats.specs.Toml use
+    toml_as_array, toml_as_bool, toml_as_i64, toml_as_str, toml_as_table
+from Rattle.endgate_formats.types use toml-TomlValue as TomlValue
+from Rattle.endgate_kernel.specs.ServerInfo use bytes_eq, parse_server_info
+from Rattle.endgate_kernel.types use
+    config-config-ConfigError as ConfigError,
+    config-config-MetricsConfig as MetricsConfig,
+    config-config-PackMismatchAction as PackMismatchAction,
+    config-config-PingPassthroughMode as PingPassthroughMode,
+    config-config-PlayerInfoForwarding as PlayerInfoForwarding,
+    config-config-PluginsConfig as PluginsConfig,
+    config-config-ProxyConfig as ProxyConfig,
+    config-config-QueryConfig as QueryConfig,
+    config-config-ResourcePacksConfig as ResourcePacksConfig,
+    config-config-ValidationError as ValidationError,
+    config-config-ValidationReport as ValidationReport,
+    config-config-ValidationWarning as ValidationWarning,
+    limits-limiter-PacketLimiterConfig as PacketLimiterConfig
+from RattleGenerated.Prelude use Err, Ok, Result
+from RattleIntegers.Integer use leb_ℤ, ltb_ℤ, negsuc, pos, ℤ
+from native.Bool use eqb, ltb
+from native.List use drop, get_or, length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+abbrev pub parse_i32_val : TomlValue → Result ℤ ConfigError
+parse_i32_val v =
+    elim (toml_as_i64 v) [
+      | none ↦ Err ConfigError.TypeMismatch
+      | some n ↦
+          cond (ltb_ℤ n (negsuc 2147483647) || ltb_ℤ (pos 2147483647) n)
+            (Err ConfigError.IntOutOfRange)
+            (Ok n)
+    ]
+
+abbrev pub parse_bool_val : TomlValue → Result Bool ConfigError
+parse_bool_val v =
+    elim (toml_as_bool v) [
+      | none ↦ Err ConfigError.TypeMismatch
+      | some b ↦ Ok b
+    ]
+
+abbrev pub parse_str_val : TomlValue → Result (List ℕ) ConfigError
+parse_str_val v =
+    elim (toml_as_str v) [
+      | none ↦ Err ConfigError.TypeMismatch
+      | some s ↦ Ok s
+    ]
+
+abbrev pub parse_str_list_acc : List TomlValue → List (List ℕ) → Result (List (List ℕ)) ConfigError
+parse_str_list_acc [] acc = Ok acc
+parse_str_list_acc (x ∷ xs) acc =
+    elim (toml_as_str x) [
+      | none ↦ Err ConfigError.TypeMismatch
+      | some s ↦ parse_str_list_acc xs (acc ++ [ s ])
+    ]
+
+abbrev pub parse_str_array_val : TomlValue → Result (List (List ℕ)) ConfigError
+parse_str_array_val v =
+    elim (toml_as_array v) [
+      | none ↦ Err ConfigError.TypeMismatch
+      | some items ↦ parse_str_list_acc items []
+    ]
+
+abbrev pub k_enabled : List ℕ
+k_enabled = [ 101, 110, 97, 98, 108, 101, 100 ]
+
+abbrev pub k_python_bin : List ℕ
+k_python_bin = [ 112, 121, 116, 104, 111, 110, 45, 98, 105, 110 ]
+
+abbrev pub k_auth_timeout : List ℕ
+k_auth_timeout = [ 97, 117, 116, 104, 45, 116, 105, 109, 101, 111, 117, 116, 45, 109, 115 ]
+
+abbrev pub k_route_timeout : List ℕ
+k_route_timeout = [ 114, 111, 117, 116, 101, 45, 116, 105, 109, 101, 111, 117, 116, 45, 109, 115 ]
+
+abbrev pub k_cmd_timeout : List ℕ
+k_cmd_timeout = [ 99, 111, 109, 109, 97, 110, 100, 45, 116, 105, 109, 101, 111, 117, 116, 45, 109, 115 ]
+
+abbrev pub k_ping_timeout : List ℕ
+k_ping_timeout = [ 112, 105, 110, 103, 45, 116, 105, 109, 101, 111, 117, 116, 45, 109, 115 ]
+
+abbrev pub k_msg_timeout : List ℕ
+k_msg_timeout = [ 109, 101, 115, 115, 97, 103, 101, 45, 116, 105, 109, 101, 111, 117, 116, 45, 109, 115 ]
+
+abbrev pub k_auth_fail_closed : List ℕ
+k_auth_fail_closed = [ 97, 117, 116, 104, 45, 102, 97, 105, 108, 45, 99, 108, 111, 115, 101, 100 ]
+
+abbrev pub apply_plugins_entry : List ℕ → TomlValue → PluginsConfig → Result PluginsConfig ConfigError
+apply_plugins_entry key v plg =
+    cond (bytes_eq key k_python_bin)
+      (elim (parse_str_val v) [ | Err e ↦ Err e | Ok s ↦ Ok (record plg { python_bin = s; }) ])
+      (cond (bytes_eq key k_auth_timeout)
+        (elim (parse_i32_val v) [ | Err e ↦ Err e | Ok n ↦ Ok (record plg { auth_timeout_ms = n; }) ])
+        (cond (bytes_eq key k_route_timeout)
+          (elim (parse_i32_val v) [ | Err e ↦ Err e | Ok n ↦ Ok (record plg { route_timeout_ms = n; }) ])
+          (cond (bytes_eq key k_cmd_timeout)
+            (elim (parse_i32_val v) [ | Err e ↦ Err e | Ok n ↦ Ok (record plg { command_timeout_ms = n; }) ])
+            (cond (bytes_eq key k_ping_timeout)
+              (elim (parse_i32_val v) [ | Err e ↦ Err e | Ok n ↦ Ok (record plg { ping_timeout_ms = n; }) ])
+              (cond (bytes_eq key k_msg_timeout)
+                (elim (parse_i32_val v) [ | Err e ↦ Err e | Ok n ↦ Ok (record plg { message_timeout_ms = n; }) ])
+                (cond (bytes_eq key k_auth_fail_closed)
+                  (elim (parse_bool_val v) [ | Err e ↦ Err e | Ok b ↦ Ok (record plg { auth_fail_closed = b; }) ])
+                  (Err ConfigError.UnknownField)))))))
+
+abbrev pub parse_plugins_entries :
+    List (List ℕ × TomlValue) → PluginsConfig → Result PluginsConfig ConfigError
+parse_plugins_entries [] plg = Ok plg
+parse_plugins_entries (kv ∷ rest) plg =
+    elim (apply_plugins_entry kv.0 kv.1 plg) [
+      | Err e ↦ Err e
+      | Ok plg1 ↦ parse_plugins_entries rest plg1
+    ]
+
+abbrev pub parse_plugins : TomlValue → PluginsConfig → Result PluginsConfig ConfigError
+parse_plugins v plg =
+    elim (toml_as_table v) [
+      | none ↦ Err ConfigError.TypeMismatch
+      | some entries ↦ parse_plugins_entries entries plg
+    ]
+
+abbrev pub k_cdn_base_url : List ℕ
+k_cdn_base_url = [ 99, 100, 110, 45, 98, 97, 115, 101, 45, 117, 114, 108 ]
+
+abbrev pub k_required : List ℕ
+k_required = [ 114, 101, 113, 117, 105, 114, 101, 100 ]
+
+abbrev pub k_on_mismatch : List ℕ
+k_on_mismatch = [ 111, 110, 45, 109, 105, 115, 109, 97, 116, 99, 104 ]
+
+abbrev pub k_force_disable_vv : List ℕ
+k_force_disable_vv = [ 102, 111, 114, 99, 101, 45, 100, 105, 115, 97, 98, 108, 101, 45, 118, 105, 98, 114, 97, 110, 116, 45, 118, 105, 115, 117, 97, 108, 115 ]
+
+abbrev pub k_chunk_size : List ℕ
+k_chunk_size = [ 99, 104, 117, 110, 107, 45, 115, 105, 122, 101 ]
+
+abbrev pub k_default : List ℕ
+k_default = [ 100, 101, 102, 97, 117, 108, 116 ]
+
+abbrev pub k_deny : List ℕ
+k_deny = [ 100, 101, 110, 121 ]
+
+abbrev pub k_reconnect : List ℕ
+k_reconnect = [ 114, 101, 99, 111, 110, 110, 101, 99, 116 ]
+
+abbrev pub parse_pack_mismatch_action : TomlValue → Result PackMismatchAction ConfigError
+parse_pack_mismatch_action v =
+    elim (toml_as_str v) [
+      | none ↦ Err ConfigError.TypeMismatch
+      | some s ↦
+          let lower = in_lowercase s in
+          cond (bytes_eq lower k_deny) (Ok PackMismatchAction.Deny)
+            (cond (bytes_eq lower k_reconnect) (Ok PackMismatchAction.Reconnect)
+              (Err ConfigError.InvalidValue))
+    ]
+
+abbrev pub parse_rp_servers_acc :
+    List (List ℕ × TomlValue) → List (List ℕ × List (List ℕ))
+    → Result (List (List ℕ × List (List ℕ))) ConfigError
+parse_rp_servers_acc [] acc = Ok acc
+parse_rp_servers_acc (kv ∷ rest) acc =
+    elim (parse_str_array_val kv.1) [
+      | Err e ↦ Err e
+      | Ok list ↦ parse_rp_servers_acc rest (acc ++ [ (kv.0, list) ])
+    ]
+
+abbrev pub parse_rp_servers : TomlValue → Result (List (List ℕ × List (List ℕ))) ConfigError
+parse_rp_servers v =
+    elim (toml_as_table v) [
+      | none ↦ Err ConfigError.TypeMismatch
+      | some entries ↦ parse_rp_servers_acc entries []
+    ]
+
+abbrev pub k_rp_servers : List ℕ
+k_rp_servers = [ 115, 101, 114, 118, 101, 114, 115 ]
+
+abbrev pub apply_rp_entry : List ℕ → TomlValue → ResourcePacksConfig → Result ResourcePacksConfig ConfigError
+apply_rp_entry key v rp =
+    cond (bytes_eq key k_enabled)
+      (elim (parse_bool_val v) [ | Err e ↦ Err e | Ok b ↦ Ok (record rp { enabled = b; }) ])
+      (cond (bytes_eq key k_cdn_base_url)
+        (elim (parse_str_val v) [ | Err e ↦ Err e | Ok s ↦ Ok (record rp { cdn_base_url = s; }) ])
+        (cond (bytes_eq key k_required)
+          (elim (parse_bool_val v) [ | Err e ↦ Err e | Ok b ↦ Ok (record rp { required = b; }) ])
+          (cond (bytes_eq key k_on_mismatch)
+            (elim (parse_pack_mismatch_action v) [ | Err e ↦ Err e | Ok m ↦ Ok (record rp { on_mismatch = m; }) ])
+            (cond (bytes_eq key k_force_disable_vv)
+              (elim (parse_bool_val v) [ | Err e ↦ Err e | Ok b ↦ Ok (record rp { force_disable_vibrant_visuals = b; }) ])
+              (cond (bytes_eq key k_chunk_size)
+                (elim (parse_i32_val v) [ | Err e ↦ Err e | Ok n ↦ Ok (record rp { chunk_size = n; }) ])
+                (cond (bytes_eq key k_default)
+                  (elim (parse_str_array_val v) [ | Err e ↦ Err e | Ok d ↦ Ok (record rp { default = d; }) ])
+                  (cond (bytes_eq key k_rp_servers)
+                    (elim (parse_rp_servers v) [ | Err e ↦ Err e | Ok s ↦ Ok (record rp { servers = s; }) ])
+                    (Err ConfigError.UnknownField))))))))
+
+abbrev pub parse_rp_entries :
+    List (List ℕ × TomlValue) → ResourcePacksConfig → Result ResourcePacksConfig ConfigError
+parse_rp_entries [] rp = Ok rp
+parse_rp_entries (kv ∷ rest) rp =
+    elim (apply_rp_entry kv.0 kv.1 rp) [
+      | Err e ↦ Err e
+      | Ok rp1 ↦ parse_rp_entries rest rp1
+    ]
+
+abbrev pub parse_resource_packs : TomlValue → ResourcePacksConfig → Result ResourcePacksConfig ConfigError
+parse_resource_packs v rp =
+    elim (toml_as_table v) [
+      | none ↦ Err ConfigError.TypeMismatch
+      | some entries ↦ parse_rp_entries entries rp
+    ]
+
+abbrev pub k_id : List ℕ
+k_id = [ 105, 100 ]
+
+abbrev pub k_log_failure : List ℕ
+k_log_failure = [ 108, 111, 103, 45, 102, 97, 105, 108, 117, 114, 101 ]
+
+abbrev pub parse_metrics_entries :
+    List (List ℕ × TomlValue) → MetricsConfig → Result MetricsConfig ConfigError
+parse_metrics_entries [] m = Ok m
+parse_metrics_entries (kv ∷ rest) m =
+    cond (bytes_eq kv.0 k_enabled)
+      (elim (parse_bool_val kv.1) [
+        | Err e ↦ Err e
+        | Ok b ↦ parse_metrics_entries rest (record m { enabled = b; })
+      ])
+      (cond (bytes_eq kv.0 k_id)
+        (elim (parse_str_val kv.1) [
+          | Err e ↦ Err e
+          | Ok s ↦ parse_metrics_entries rest (record m { id = s; })
+        ])
+        (cond (bytes_eq kv.0 k_log_failure)
+          (elim (parse_bool_val kv.1) [
+            | Err e ↦ Err e
+            | Ok b ↦ parse_metrics_entries rest (record m { log_failure = b; })
+          ])
+          (Err ConfigError.UnknownField)))
+
+abbrev pub parse_metrics : TomlValue → MetricsConfig → Result MetricsConfig ConfigError
+parse_metrics v m =
+    elim (toml_as_table v) [
+      | none ↦ Err ConfigError.TypeMismatch
+      | some entries ↦ parse_metrics_entries entries m
+    ]
+
+abbrev pub pp_enabled : PingPassthroughMode → Bool
+pp_enabled PingPassthroughMode.Disabled = false
+pp_enabled PingPassthroughMode.Description = true
+pp_enabled PingPassthroughMode.All = true
+
+abbrev pub v_disabled : List ℕ
+v_disabled = [ 100, 105, 115, 97, 98, 108, 101, 100 ]
+
+abbrev pub v_description : List ℕ
+v_description = [ 100, 101, 115, 99, 114, 105, 112, 116, 105, 111, 110 ]
+
+abbrev pub v_all : List ℕ
+v_all = [ 97, 108, 108 ]
+
+abbrev pub parse_ping_passthrough : TomlValue → Result PingPassthroughMode ConfigError
+parse_ping_passthrough v =
+    elim (toml_as_str v) [
+      | none ↦ Err ConfigError.TypeMismatch
+      | some s ↦
+          let lower = in_lowercase s in
+          cond (bytes_eq lower v_disabled) (Ok PingPassthroughMode.Disabled)
+            (cond (bytes_eq lower v_description) (Ok PingPassthroughMode.Description)
+              (cond (bytes_eq lower v_all) (Ok PingPassthroughMode.All)
+                (Err ConfigError.InvalidValue)))
+    ]
+
+abbrev pub v_none : List ℕ
+v_none = [ 110, 111, 110, 101 ]
+
+abbrev pub v_modern : List ℕ
+v_modern = [ 109, 111, 100, 101, 114, 110 ]
+
+abbrev pub parse_forwarding_mode : TomlValue → Result PlayerInfoForwarding ConfigError
+parse_forwarding_mode v =
+    elim (toml_as_str v) [
+      | none ↦ Err ConfigError.TypeMismatch
+      | some s ↦
+          let lower = in_lowercase s in
+          cond (bytes_eq lower v_none) (Ok PlayerInfoForwarding.None)
+            (cond (bytes_eq lower v_modern) (Ok PlayerInfoForwarding.Modern)
+              (Err ConfigError.InvalidValue))
+    ]
+
+abbrev pub k_port : List ℕ
+k_port = [ 112, 111, 114, 116 ]
+
+abbrev pub k_map : List ℕ
+k_map = [ 109, 97, 112 ]
+
+abbrev pub k_show_plugins : List ℕ
+k_show_plugins = [ 115, 104, 111, 119, 45, 112, 108, 117, 103, 105, 110, 115 ]
+
+abbrev pub parse_query_entries :
+    List (List ℕ × TomlValue) → QueryConfig → Result QueryConfig ConfigError
+parse_query_entries [] q = Ok q
+parse_query_entries (kv ∷ rest) q =
+    cond (bytes_eq kv.0 k_enabled)
+      (elim (parse_bool_val kv.1) [
+        | Err e ↦ Err e
+        | Ok b ↦ parse_query_entries rest (record q { enabled = b; })
+      ])
+      (cond (bytes_eq kv.0 k_port)
+        (elim (parse_i32_val kv.1) [
+          | Err e ↦ Err e
+          | Ok n ↦ parse_query_entries rest (record q { port = n; })
+        ])
+        (cond (bytes_eq kv.0 k_map)
+          (elim (parse_str_val kv.1) [
+            | Err e ↦ Err e
+            | Ok s ↦ parse_query_entries rest (record q { map = s; })
+          ])
+          (cond (bytes_eq kv.0 k_show_plugins)
+            (elim (parse_bool_val kv.1) [
+              | Err e ↦ Err e
+              | Ok b ↦ parse_query_entries rest (record q { show_plugins = b; })
+            ])
+            (Err ConfigError.UnknownField))))
+
+abbrev pub parse_query : TomlValue → QueryConfig → Result QueryConfig ConfigError
+parse_query v q =
+    elim (toml_as_table v) [
+      | none ↦ Err ConfigError.TypeMismatch
+      | some entries ↦ parse_query_entries entries q
+    ]
+
+abbrev pub k_interval : List ℕ
+k_interval = [ 105, 110, 116, 101, 114, 118, 97, 108 ]
+
+abbrev pub k_pps : List ℕ
+k_pps = [ 112, 97, 99, 107, 101, 116, 115, 45, 112, 101, 114, 45, 115, 101, 99, 111, 110, 100 ]
+
+abbrev pub k_bps : List ℕ
+k_bps = [ 98, 121, 116, 101, 115, 45, 112, 101, 114, 45, 115, 101, 99, 111, 110, 100 ]
+
+abbrev pub k_dbps : List ℕ
+k_dbps = [ 100, 101, 99, 111, 109, 112, 114, 101, 115, 115, 101, 100, 45, 98, 121, 116, 101, 115, 45, 112, 101, 114, 45, 115, 101, 99, 111, 110, 100 ]
+
+abbrev pub parse_pl_entries :
+    List (List ℕ × TomlValue) → PacketLimiterConfig → Result PacketLimiterConfig ConfigError
+parse_pl_entries [] lim = Ok lim
+parse_pl_entries (kv ∷ rest) lim =
+    cond (bytes_eq kv.0 k_interval)
+      (elim (parse_i32_val kv.1) [
+        | Err e ↦ Err e
+        | Ok n ↦ parse_pl_entries rest (record { interval = n; pps = lim.pps; bytes = lim.bytes; bytes_after_decompression = lim.bytes_after_decompression; })
+      ])
+      (cond (bytes_eq kv.0 k_pps)
+        (elim (parse_i32_val kv.1) [
+          | Err e ↦ Err e
+          | Ok n ↦ parse_pl_entries rest (record { interval = lim.interval; pps = n; bytes = lim.bytes; bytes_after_decompression = lim.bytes_after_decompression; })
+        ])
+        (cond (bytes_eq kv.0 k_bps)
+          (elim (parse_i32_val kv.1) [
+            | Err e ↦ Err e
+            | Ok n ↦ parse_pl_entries rest (record { interval = lim.interval; pps = lim.pps; bytes = n; bytes_after_decompression = lim.bytes_after_decompression; })
+          ])
+          (cond (bytes_eq kv.0 k_dbps)
+            (elim (parse_i32_val kv.1) [
+              | Err e ↦ Err e
+              | Ok n ↦ parse_pl_entries rest (record { interval = lim.interval; pps = lim.pps; bytes = lim.bytes; bytes_after_decompression = n; })
+            ])
+            (Err ConfigError.UnknownField))))
+
+abbrev pub parse_packet_limiter :
+    TomlValue → PacketLimiterConfig → Result PacketLimiterConfig ConfigError
+parse_packet_limiter v lim =
+    elim (toml_as_table v) [
+      | none ↦ Err ConfigError.TypeMismatch
+      | some entries ↦ parse_pl_entries entries lim
+    ]
+
+abbrev pub k_try : List ℕ
+k_try = [ 116, 114, 121 ]
+
+abbrev pub parse_servers_acc :
+    List (List ℕ × TomlValue)
+    → List (List ℕ × List ℕ)
+    → List (List ℕ)
+    → Result (List (List ℕ × List ℕ) × List (List ℕ) × Bool) ConfigError
+parse_servers_acc [] srvs ord = Ok (srvs, ord, true)
+parse_servers_acc (kv ∷ rest) srvs ord =
+    cond (bytes_eq kv.0 k_try)
+      (elim (parse_str_array_val kv.1) [
+        | Err e ↦ Err e
+        | Ok list ↦ parse_servers_acc rest srvs list
+      ])
+      (elim (toml_as_str kv.1) [
+        | some addr ↦ parse_servers_acc rest (srvs ++ [ (kv.0, addr) ]) ord
+        | none ↦ Err ConfigError.TypeMismatch
+      ])
+
+abbrev pub parse_servers :
+    TomlValue → Result (List (List ℕ × List ℕ) × List (List ℕ) × Bool) ConfigError
+parse_servers v =
+    elim (toml_as_table v) [
+      | none ↦ Err ConfigError.TypeMismatch
+      | some entries ↦
+          cond (eqb (length entries) 0)
+            (Ok ([], [], false))
+            (parse_servers_acc entries [] [])
+    ]
+
+abbrev pub parse_forced_hosts_acc :
+    List (List ℕ × TomlValue)
+    → List (List ℕ × List (List ℕ))
+    → Result (List (List ℕ × List (List ℕ))) ConfigError
+parse_forced_hosts_acc [] acc = Ok acc
+parse_forced_hosts_acc (kv ∷ rest) acc =
+    let host = in_lowercase kv.0 in
+    elim (toml_as_str kv.1) [
+      | some single ↦ parse_forced_hosts_acc rest (acc ++ [ (host, [ single ]) ])
+      | none ↦
+          elim (parse_str_array_val kv.1) [
+            | Err e ↦ Err e
+            | Ok list ↦ parse_forced_hosts_acc rest (acc ++ [ (host, list) ])
+          ]
+    ]
+
+abbrev pub parse_forced_hosts :
+    TomlValue → Result (List (List ℕ × List (List ℕ))) ConfigError
+parse_forced_hosts v =
+    elim (toml_as_table v) [
+      | none ↦ Err ConfigError.TypeMismatch
+      | some entries ↦ parse_forced_hosts_acc entries []
+    ]
+
+abbrev pub k_comp_thresh : List ℕ
+k_comp_thresh = [ 99, 111, 109, 112, 114, 101, 115, 115, 105, 111, 110, 45, 116, 104, 114, 101, 115, 104, 111, 108, 100 ]
+
+abbrev pub k_comp_level : List ℕ
+k_comp_level = [ 99, 111, 109, 112, 114, 101, 115, 115, 105, 111, 110, 45, 108, 101, 118, 101, 108 ]
+
+abbrev pub k_login_rl : List ℕ
+k_login_rl = [ 108, 111, 103, 105, 110, 45, 114, 97, 116, 101, 108, 105, 109, 105, 116 ]
+
+abbrev pub k_conn_timeout : List ℕ
+k_conn_timeout = [ 99, 111, 110, 110, 101, 99, 116, 105, 111, 110, 45, 116, 105, 109, 101, 111, 117, 116 ]
+
+abbrev pub k_read_timeout : List ℕ
+k_read_timeout = [ 114, 101, 97, 100, 45, 116, 105, 109, 101, 111, 117, 116 ]
+
+abbrev pub k_show_ping_req : List ℕ
+k_show_ping_req = [ 115, 104, 111, 119, 45, 112, 105, 110, 103, 45, 114, 101, 113, 117, 101, 115, 116, 115 ]
+
+abbrev pub k_log_cmd : List ℕ
+k_log_cmd = [ 108, 111, 103, 45, 99, 111, 109, 109, 97, 110, 100, 45, 101, 120, 101, 99, 117, 116, 105, 111, 110, 115 ]
+
+abbrev pub k_log_conn : List ℕ
+k_log_conn = [ 108, 111, 103, 45, 112, 108, 97, 121, 101, 114, 45, 99, 111, 110, 110, 101, 99, 116, 105, 111, 110, 115 ]
+
+abbrev pub k_failover : List ℕ
+k_failover = [ 102, 97, 105, 108, 111, 118, 101, 114, 45, 111, 110, 45, 117, 110, 101, 120, 112, 101, 99, 116, 101, 100, 45, 115, 101, 114, 118, 101, 114, 45, 100, 105, 115, 99, 111, 110, 110, 101, 99, 116 ]
+
+abbrev pub k_announce_cmd : List ℕ
+k_announce_cmd = [ 97, 110, 110, 111, 117, 110, 99, 101, 45, 112, 114, 111, 120, 121, 45, 99, 111, 109, 109, 97, 110, 100, 115 ]
+
+abbrev pub k_cmd_rl : List ℕ
+k_cmd_rl = [ 99, 111, 109, 109, 97, 110, 100, 45, 114, 97, 116, 101, 45, 108, 105, 109, 105, 116 ]
+
+abbrev pub k_fwd_cmd : List ℕ
+k_fwd_cmd = [ 102, 111, 114, 119, 97, 114, 100, 45, 99, 111, 109, 109, 97, 110, 100, 115, 45, 105, 102, 45, 114, 97, 116, 101, 45, 108, 105, 109, 105, 116, 101, 100 ]
+
+abbrev pub k_kick_rl_cmd : List ℕ
+k_kick_rl_cmd = [ 107, 105, 99, 107, 45, 97, 102, 116, 101, 114, 45, 114, 97, 116, 101, 45, 108, 105, 109, 105, 116, 101, 100, 45, 99, 111, 109, 109, 97, 110, 100, 115 ]
+
+abbrev pub apply_adv_entry : List ℕ → TomlValue → ProxyConfig → Result ProxyConfig ConfigError
+apply_adv_entry key v cfg =
+    cond (bytes_eq key k_comp_thresh)
+      (elim (parse_i32_val v) [ | Err e ↦ Err e | Ok n ↦ Ok (record cfg { compression_threshold = n; }) ])
+      (cond (bytes_eq key k_comp_level)
+        (elim (parse_i32_val v) [ | Err e ↦ Err e | Ok n ↦ Ok (record cfg { compression_level = n; }) ])
+        (cond (bytes_eq key k_login_rl)
+          (elim (parse_i32_val v) [ | Err e ↦ Err e | Ok n ↦ Ok (record cfg { login_ratelimit = n; }) ])
+          (cond (bytes_eq key k_conn_timeout)
+            (elim (parse_i32_val v) [ | Err e ↦ Err e | Ok n ↦ Ok (record cfg { connection_timeout = n; }) ])
+            (cond (bytes_eq key k_read_timeout)
+              (elim (parse_i32_val v) [ | Err e ↦ Err e | Ok n ↦ Ok (record cfg { read_timeout = n; }) ])
+              (cond (bytes_eq key k_show_ping_req)
+                (elim (parse_bool_val v) [ | Err e ↦ Err e | Ok b ↦ Ok (record cfg { show_ping_requests = b; }) ])
+                (cond (bytes_eq key k_log_cmd)
+                  (elim (parse_bool_val v) [ | Err e ↦ Err e | Ok b ↦ Ok (record cfg { log_command_executions = b; }) ])
+                  (cond (bytes_eq key k_log_conn)
+                    (elim (parse_bool_val v) [ | Err e ↦ Err e | Ok b ↦ Ok (record cfg { log_player_connections = b; }) ])
+                    (cond (bytes_eq key k_failover)
+                      (elim (parse_bool_val v) [ | Err e ↦ Err e | Ok b ↦ Ok (record cfg { failover_on_unexpected_server_disconnect = b; }) ])
+                      (cond (bytes_eq key k_announce_cmd)
+                        (elim (parse_bool_val v) [ | Err e ↦ Err e | Ok b ↦ Ok (record cfg { announce_proxy_commands = b; }) ])
+                        (cond (bytes_eq key k_cmd_rl)
+                          (elim (parse_i32_val v) [ | Err e ↦ Err e | Ok n ↦ Ok (record cfg { command_rate_limit = n; }) ])
+                          (cond (bytes_eq key k_fwd_cmd)
+                            (elim (parse_bool_val v) [ | Err e ↦ Err e | Ok b ↦ Ok (record cfg { forward_commands_if_rate_limited = b; }) ])
+                            (cond (bytes_eq key k_kick_rl_cmd)
+                              (elim (parse_i32_val v) [ | Err e ↦ Err e | Ok n ↦ Ok (record cfg { kick_after_rate_limited_commands = n; }) ])
+                              (Err ConfigError.UnknownField)))))))))))))
+
+abbrev pub apply_adv_entries : List (List ℕ × TomlValue) → ProxyConfig → Result ProxyConfig ConfigError
+apply_adv_entries [] cfg = Ok cfg
+apply_adv_entries (kv ∷ rest) cfg =
+    elim (apply_adv_entry kv.0 kv.1 cfg) [
+      | Err e ↦ Err e
+      | Ok cfg1 ↦ apply_adv_entries rest cfg1
+    ]
+
+abbrev pub apply_advanced : TomlValue → ProxyConfig → Result ProxyConfig ConfigError
+apply_advanced v cfg =
+    elim (toml_as_table v) [
+      | none ↦ Err ConfigError.TypeMismatch
+      | some entries ↦ apply_adv_entries entries cfg
+    ]
+
+abbrev pub default_base_config : ProxyConfig
+default_base_config = record {
+  bind = [ 91, 58, 58, 93, 58, 49, 57, 49, 51, 50 ];
+  motd = [ 69, 110, 100, 103, 97, 116, 101, 32, 83, 101, 114, 118, 101, 114 ];
+  show_max_players = pos 500;
+  online_mode = true;
+  kick_existing_players = false;
+  player_info_forwarding_mode = PlayerInfoForwarding.Modern;
+  forwarding_key_file = [ 107, 101, 121, 115, 47, 102, 111, 114, 119, 97, 114, 100, 105, 110, 103, 95, 107, 101, 121, 46, 112, 101, 109 ];
+  ping_passthrough = PingPassthroughMode.Disabled;
+  enable_player_address_logging = true;
+  packet_limiter = record { interval = pos 7; pps = negsuc 0; bytes = negsuc 0; bytes_after_decompression = pos 5242880; };
+  servers = [ ([ 108, 111, 98, 98, 121 ], [ 49, 50, 55, 46, 48, 46, 48, 46, 49, 58, 49, 57, 49, 51, 51 ]) ];
+  attempt_connection_order = [ [ 108, 111, 98, 98, 121 ] ];
+  forced_hosts = [];
+  compression_threshold = pos 256;
+  compression_level = negsuc 0;
+  login_ratelimit = pos 3000;
+  connection_timeout = pos 5000;
+  read_timeout = pos 30000;
+  show_ping_requests = false;
+  log_command_executions = false;
+  log_player_connections = true;
+  failover_on_unexpected_server_disconnect = true;
+  announce_proxy_commands = true;
+  command_rate_limit = pos 50;
+  forward_commands_if_rate_limited = true;
+  kick_after_rate_limited_commands = pos 0;
+  metrics = record { enabled = true; id = []; log_failure = false; };
+  plugins = record {
+    python_bin = [ 112, 121, 116, 104, 111, 110, 51 ];
+    auth_timeout_ms = pos 2000;
+    route_timeout_ms = pos 1500;
+    command_timeout_ms = pos 1000;
+    ping_timeout_ms = pos 300;
+    message_timeout_ms = pos 1000;
+    auth_fail_closed = false;
+  };
+  query = record {
+    enabled = false;
+    port = pos 19132;
+    map = [ 69, 110, 100, 103, 97, 116, 101 ];
+    show_plugins = false;
+  };
+  resource_packs = record {
+    enabled = false;
+    cdn_base_url = [];
+    required = true;
+    on_mismatch = PackMismatchAction.Deny;
+    force_disable_vibrant_visuals = false;
+    chunk_size = pos 262144;
+    default = [];
+    servers = [];
+  };
+  tls_certificate = [];
+  tls_certificate_key = [];
+}
+
+abbrev pub k_cfg_ver : List ℕ
+k_cfg_ver = [ 99, 111, 110, 102, 105, 103, 45, 118, 101, 114, 115, 105, 111, 110 ]
+
+abbrev pub k_bind : List ℕ
+k_bind = [ 98, 105, 110, 100 ]
+
+abbrev pub k_tls_cert : List ℕ
+k_tls_cert = [ 116, 108, 115, 45, 99, 101, 114, 116, 105, 102, 105, 99, 97, 116, 101 ]
+
+abbrev pub k_tls_key : List ℕ
+k_tls_key = [ 116, 108, 115, 45, 99, 101, 114, 116, 105, 102, 105, 99, 97, 116, 101, 45, 107, 101, 121 ]
+
+abbrev pub k_motd : List ℕ
+k_motd = [ 109, 111, 116, 100 ]
+
+abbrev pub k_max_players : List ℕ
+k_max_players = [ 115, 104, 111, 119, 45, 109, 97, 120, 45, 112, 108, 97, 121, 101, 114, 115 ]
+
+abbrev pub k_online : List ℕ
+k_online = [ 111, 110, 108, 105, 110, 101, 45, 109, 111, 100, 101 ]
+
+abbrev pub k_kick_exist : List ℕ
+k_kick_exist = [ 107, 105, 99, 107, 45, 101, 120, 105, 115, 116, 105, 110, 103, 45, 112, 108, 97, 121, 101, 114, 115 ]
+
+abbrev pub k_fwd_mode : List ℕ
+k_fwd_mode = [ 112, 108, 97, 121, 101, 114, 45, 105, 110, 102, 111, 45, 102, 111, 114, 119, 97, 114, 100, 105, 110, 103, 45, 109, 111, 100, 101 ]
+
+abbrev pub k_fwd_key : List ℕ
+k_fwd_key = [ 102, 111, 114, 119, 97, 114, 100, 105, 110, 103, 45, 107, 101, 121, 45, 102, 105, 108, 101 ]
+
+abbrev pub k_pp : List ℕ
+k_pp = [ 112, 105, 110, 103, 45, 112, 97, 115, 115, 116, 104, 114, 111, 117, 103, 104 ]
+
+abbrev pub k_enable_addr_log : List ℕ
+k_enable_addr_log = [ 101, 110, 97, 98, 108, 101, 45, 112, 108, 97, 121, 101, 114, 45, 97, 100, 100, 114, 101, 115, 115, 45, 108, 111, 103, 103, 105, 110, 103 ]
+
+abbrev pub k_pl : List ℕ
+k_pl = [ 112, 97, 99, 107, 101, 116, 45, 108, 105, 109, 105, 116, 101, 114 ]
+
+abbrev pub k_servers : List ℕ
+k_servers = [ 115, 101, 114, 118, 101, 114, 115 ]
+
+abbrev pub k_forced_hosts : List ℕ
+k_forced_hosts = [ 102, 111, 114, 99, 101, 100, 45, 104, 111, 115, 116, 115 ]
+
+abbrev pub k_advanced : List ℕ
+k_advanced = [ 97, 100, 118, 97, 110, 99, 101, 100 ]
+
+abbrev pub k_metrics : List ℕ
+k_metrics = [ 109, 101, 116, 114, 105, 99, 115 ]
+
+abbrev pub k_plugins : List ℕ
+k_plugins = [ 112, 108, 117, 103, 105, 110, 115 ]
+
+abbrev pub k_query : List ℕ
+k_query = [ 113, 117, 101, 114, 121 ]
+
+abbrev pub k_resource_packs : List ℕ
+k_resource_packs = [ 114, 101, 115, 111, 117, 114, 99, 101, 45, 112, 97, 99, 107, 115 ]
+
+abbrev pub apply_root_entry : List ℕ → TomlValue → ProxyConfig → Result ProxyConfig ConfigError
+apply_root_entry key v cfg =
+    cond (bytes_eq key k_cfg_ver)
+      (elim (parse_str_val v) [ | Err e ↦ Err e | Ok _ ↦ Ok cfg ])
+      (cond (bytes_eq key k_bind)
+        (elim (parse_str_val v) [ | Err e ↦ Err e | Ok s ↦ Ok (record cfg { bind = s; }) ])
+        (cond (bytes_eq key k_tls_cert)
+          (elim (parse_str_val v) [ | Err e ↦ Err e | Ok s ↦ Ok (record cfg { tls_certificate = s; }) ])
+          (cond (bytes_eq key k_tls_key)
+            (elim (parse_str_val v) [ | Err e ↦ Err e | Ok s ↦ Ok (record cfg { tls_certificate_key = s; }) ])
+            (cond (bytes_eq key k_motd)
+              (elim (parse_str_val v) [ | Err e ↦ Err e | Ok s ↦ Ok (record cfg { motd = s; }) ])
+              (cond (bytes_eq key k_max_players)
+                (elim (parse_i32_val v) [ | Err e ↦ Err e | Ok n ↦ Ok (record cfg { show_max_players = n; }) ])
+                (cond (bytes_eq key k_online)
+                  (elim (parse_bool_val v) [ | Err e ↦ Err e | Ok b ↦ Ok (record cfg { online_mode = b; }) ])
+                  (cond (bytes_eq key k_kick_exist)
+                    (elim (parse_bool_val v) [ | Err e ↦ Err e | Ok b ↦ Ok (record cfg { kick_existing_players = b; }) ])
+                    (cond (bytes_eq key k_fwd_mode)
+                      (elim (parse_forwarding_mode v) [ | Err e ↦ Err e | Ok fm ↦ Ok (record cfg { player_info_forwarding_mode = fm; }) ])
+                      (cond (bytes_eq key k_fwd_key)
+                        (elim (parse_str_val v) [ | Err e ↦ Err e | Ok s ↦ Ok (record cfg { forwarding_key_file = s; }) ])
+                        (cond (bytes_eq key k_pp)
+                          (elim (parse_ping_passthrough v) [ | Err e ↦ Err e | Ok p ↦ Ok (record cfg { ping_passthrough = p; }) ])
+                          (cond (bytes_eq key k_enable_addr_log)
+                            (elim (parse_bool_val v) [ | Err e ↦ Err e | Ok b ↦ Ok (record cfg { enable_player_address_logging = b; }) ])
+                            (cond (bytes_eq key k_pl)
+                              (elim (parse_packet_limiter v cfg.packet_limiter) [ | Err e ↦ Err e | Ok p ↦ Ok (record cfg { packet_limiter = p; }) ])
+                              (cond (bytes_eq key k_servers)
+                                (elim (parse_servers v) [
+                                  | Err e ↦ Err e
+                                  | Ok res ↦
+                                      cond res.2
+                                        (Ok (record cfg { servers = res.0; attempt_connection_order = res.1; }))
+                                        (Ok cfg)
+                                ])
+                                (cond (bytes_eq key k_forced_hosts)
+                                  (elim (parse_forced_hosts v) [ | Err e ↦ Err e | Ok fh ↦ Ok (record cfg { forced_hosts = fh; }) ])
+                                  (cond (bytes_eq key k_advanced)
+                                    (apply_advanced v cfg)
+                                    (cond (bytes_eq key k_metrics)
+                                      (elim (parse_metrics v cfg.metrics) [ | Err e ↦ Err e | Ok m ↦ Ok (record cfg { metrics = m; }) ])
+                                      (cond (bytes_eq key k_plugins)
+                                        (elim (parse_plugins v cfg.plugins) [ | Err e ↦ Err e | Ok p ↦ Ok (record cfg { plugins = p; }) ])
+                                        (cond (bytes_eq key k_query)
+                                          (elim (parse_query v cfg.query) [ | Err e ↦ Err e | Ok q ↦ Ok (record cfg { query = q; }) ])
+                                          (cond (bytes_eq key k_resource_packs)
+                                            (elim (parse_resource_packs v cfg.resource_packs) [ | Err e ↦ Err e | Ok rp ↦ Ok (record cfg { resource_packs = rp; }) ])
+                                            (Err ConfigError.UnknownField))))))))))))))))))))
+
+abbrev pub apply_root_entries : List (List ℕ × TomlValue) → ProxyConfig → Result ProxyConfig ConfigError
+apply_root_entries [] cfg = Ok cfg
+apply_root_entries (kv ∷ rest) cfg =
+    elim (apply_root_entry kv.0 kv.1 cfg) [
+      | Err e ↦ Err e
+      | Ok cfg1 ↦ apply_root_entries rest cfg1
+    ]
+
+abbrev pub decode_config : TomlValue → Result ProxyConfig ConfigError
+decode_config root =
+    elim (toml_as_table root) [
+      | none ↦ Err ConfigError.TypeMismatch
+      | some entries ↦ apply_root_entries entries default_base_config
+    ]
+
+abbrev pub has_server_key : List (List ℕ × List ℕ) → List ℕ → Bool
+has_server_key [] _ = false
+has_server_key (kv ∷ rest) name =
+    cond (bytes_eq kv.0 name) true (has_server_key rest name)
+
+abbrev pub lookup_server_val : List (List ℕ × List ℕ) → List ℕ → Option (List ℕ)
+lookup_server_val [] _ = none
+lookup_server_val (kv ∷ rest) name =
+    cond (bytes_eq kv.0 name) (some kv.1) (lookup_server_val rest name)
+
+abbrev pub lookup_forced_host_entries : List (List ℕ × List (List ℕ)) → List ℕ → Option (List (List ℕ))
+lookup_forced_host_entries [] _ = none
+lookup_forced_host_entries (kv ∷ rest) lower =
+    cond (bytes_eq kv.0 lower) (some kv.1) (lookup_forced_host_entries rest lower)
+
+abbrev pub lookup_forced_host_val : List (List ℕ × List (List ℕ)) → List ℕ → Option (List (List ℕ))
+lookup_forced_host_val hosts host =
+    lookup_forced_host_entries hosts (in_lowercase host)
+
+abbrev pub val_servers_errs : List (List ℕ × List ℕ) → List ValidationError → List ValidationError
+val_servers_errs [] errs = errs
+val_servers_errs (kv ∷ rest) errs =
+    elim (parse_server_info kv.0 kv.1) [
+      | none ↦ val_servers_errs rest (errs ++ [ ValidationError.InvalidServerAddress kv.0 ])
+      | some _ ↦ val_servers_errs rest errs
+    ]
+
+abbrev pub val_order_errs : List (List ℕ × List ℕ) → List (List ℕ) → List ValidationError → List ValidationError
+val_order_errs _ [] errs = errs
+val_order_errs srvs (name ∷ rest) errs =
+    cond (has_server_key srvs name)
+      (val_order_errs srvs rest errs)
+      (val_order_errs srvs rest (errs ++ [ ValidationError.UnknownFallbackServer name ]))
+
+abbrev pub val_host_srvs_errs :
+    List (List ℕ × List ℕ) → List ℕ → List (List ℕ) → List ValidationError → List ValidationError
+val_host_srvs_errs _ _ [] errs = errs
+val_host_srvs_errs srvs host (s ∷ rest) errs =
+    cond (has_server_key srvs s)
+      (val_host_srvs_errs srvs host rest errs)
+      (val_host_srvs_errs srvs host rest (errs ++ [ ValidationError.UnknownForcedHostServer host s ]))
+
+abbrev pub val_hosts_errs :
+    List (List ℕ × List ℕ) → List (List ℕ × List (List ℕ)) → List ValidationError → List ValidationError
+val_hosts_errs _ [] errs = errs
+val_hosts_errs srvs (kv ∷ rest) errs =
+    cond (eqb (length kv.1) 0)
+      (val_hosts_errs srvs rest (errs ++ [ ValidationError.EmptyForcedHost kv.0 ]))
+      (val_hosts_errs srvs rest (val_host_srvs_errs srvs kv.0 kv.1 errs))
+
+abbrev pub validate_comp_part :
+    ProxyConfig → List ValidationError → List ValidationWarning
+    → List ValidationError × List ValidationWarning
+validate_comp_part cfg e0 w1 =
+    let ct_bad = ltb_ℤ cfg.compression_threshold (negsuc 0) || ltb_ℤ (pos 65535) cfg.compression_threshold in
+    let e1 : List ValidationError =
+      cond ct_bad (e0 ++ [ ValidationError.InvalidCompressionThreshold cfg.compression_threshold ]) e0 in
+    let w2 : List ValidationWarning =
+      cond (not ct_bad && is_eq (int_cmp cfg.compression_threshold (pos 0)))
+        (w1 ++ [ ValidationWarning.CompressionThresholdZero ]) w1 in
+    let cl_bad = ltb_ℤ cfg.compression_level (negsuc 0) || ltb_ℤ (pos 9) cfg.compression_level in
+    let e2 : List ValidationError =
+      cond cl_bad (e1 ++ [ ValidationError.InvalidCompressionLevel cfg.compression_level ]) e1 in
+    let w3 : List ValidationWarning =
+      cond (not cl_bad && is_eq (int_cmp cfg.compression_level (pos 0)))
+        (w2 ++ [ ValidationWarning.CompressionLevelZero ]) w2 in
+    (e2, w3)
+
+abbrev pub validate_limits_part : ProxyConfig → List ValidationError → List ValidationError
+validate_limits_part cfg e2 =
+    let e3 : List ValidationError =
+      cond (ltb_ℤ cfg.login_ratelimit (pos 0))
+        (e2 ++ [ ValidationError.InvalidLoginRatelimit cfg.login_ratelimit ]) e2 in
+    let e4 : List ValidationError =
+      cond (ltb_ℤ cfg.command_rate_limit (pos 0))
+        (e3 ++ [ ValidationError.InvalidCommandRateLimit cfg.command_rate_limit ]) e3 in
+    let tls_bad = not (is_eq (bool_cmp (eqb (length cfg.tls_certificate) 0) (eqb (length cfg.tls_certificate_key) 0))) in
+    cond tls_bad (e4 ++ [ ValidationError.IncompleteTlsConfig ]) e4
+
+abbrev pub keep_restart_settings : ProxyConfig → ProxyConfig → ProxyConfig
+keep_restart_settings cfg running =
+    record cfg {
+      bind = running.bind;
+      online_mode = running.online_mode;
+      forwarding_key_file = running.forwarding_key_file;
+      tls_certificate = running.tls_certificate;
+      tls_certificate_key = running.tls_certificate_key;
+      metrics = running.metrics;
+    }
+
+abbrev pub is_positive_i32 : ℤ → Bool
+is_positive_i32 n = ltb_ℤ (pos 0) n
+
+abbrev pub is_toml_parse_err : ConfigError → Bool
+is_toml_parse_err (ConfigError.TomlParse _) = true
+is_toml_parse_err _ = false

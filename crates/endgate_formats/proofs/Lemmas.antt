@@ -1,0 +1,442 @@
+from Prim.Native.Nat use max, suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Text.Utf8 use encode as utf8_encode
+use Rattle.endgate_formats.specs as specs
+from Rattle.endgate_formats.types use
+    json-JsonValue as JsonValue,
+    json-JsonValue-Object-pair-list-back as json_pairs_back,
+    json-JsonValue-list-back as json_list_back,
+    toml-TomlValue as TomlValue,
+    toml-TomlValue-Table-pair-list-back as toml_pairs_back,
+    toml-TomlValue-list-back as toml_list_back
+from RattleIntegers.Integer use difference, neg_ℤ, negsuc, pos, positive_part, ℤ, ◌+ℤ◌, ◌<ℤ◌, ◌≤ℤ◌
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub list_append_nil : {A : Type 0} (a : List A) → a ++ [] ≡ a
+list_append_nil [] = refl
+list_append_nil (x ∷ xs) = ap (λ r. x ∷ r) (list_append_nil xs)
+
+pub list_append_assoc : {A : Type 0} (a b c : List A) → (a ++ b) ++ c ≡ a ++ (b ++ c)
+list_append_assoc [] _ _ = refl
+list_append_assoc (x ∷ xs) b c = ap (λ r. x ∷ r) (list_append_assoc xs b c)
+
+pub json_elem_in_list_smaller :
+    (xs : List JsonValue) (i : ℕ) (v : JsonValue)
+    → get_elem? xs i ≡ some v
+    → specs.json_size v < specs.json_list_size (json_list_back xs)
+json_elem_in_list_smaller [] _ _ h = absurd (cc only h)
+json_elem_in_list_smaller (x ∷ rest) zero v h =
+    let eq : x ≡ v = cc only h in
+    subst (λ u. specs.json_size u < specs.json_size x + specs.json_list_size (json_list_back rest) + 1) eq omega
+json_elem_in_list_smaller (x ∷ rest) (suc i) v h =
+    let ih = json_elem_in_list_smaller rest i v h in
+    omega only ih
+
+pub json_elem_smaller :
+    (xs : List JsonValue) (i : ℕ) (v : JsonValue)
+    → get_elem? xs i ≡ some v
+    → specs.json_size v < specs.json_size (JsonValue.Array (json_list_back xs))
+json_elem_smaller xs i v h =
+    let s = json_elem_in_list_smaller xs i v h in
+    omega only s
+
+pub json_pair_in_list_smaller :
+    (xs : List (List ℕ × JsonValue)) (i : ℕ) (kv : List ℕ × JsonValue)
+    → get_elem? xs i ≡ some kv
+    → specs.json_size kv.1 < specs.json_pairs_size (json_pairs_back xs)
+json_pair_in_list_smaller [] _ _ h = absurd (cc only h)
+json_pair_in_list_smaller (x ∷ rest) zero kv h =
+    let eq : x ≡ kv = cc only h in
+    subst (λ u. specs.json_size u.1 < (specs.json_size x.1 + 1) + specs.json_pairs_size (json_pairs_back rest) + 1) eq omega
+json_pair_in_list_smaller (x ∷ rest) (suc i) kv h =
+    let ih = json_pair_in_list_smaller rest i kv h in
+    omega only ih
+
+pub json_pair_smaller :
+    (xs : List (List ℕ × JsonValue)) (i : ℕ) (kv : List ℕ × JsonValue)
+    → get_elem? xs i ≡ some kv
+    → specs.json_size kv.1 < specs.json_size (JsonValue.Object (json_pairs_back xs))
+json_pair_smaller xs i kv h =
+    let s = json_pair_in_list_smaller xs i kv h in
+    omega only s
+
+pub toml_elem_in_list_smaller :
+    (xs : List TomlValue) (i : ℕ) (v : TomlValue)
+    → get_elem? xs i ≡ some v
+    → specs.toml_size v < specs.toml_list_size (toml_list_back xs)
+toml_elem_in_list_smaller [] _ _ h = absurd (cc only h)
+toml_elem_in_list_smaller (x ∷ rest) zero v h =
+    let eq : x ≡ v = cc only h in
+    subst (λ u. specs.toml_size u < specs.toml_size x + specs.toml_list_size (toml_list_back rest) + 1) eq omega
+toml_elem_in_list_smaller (x ∷ rest) (suc i) v h =
+    let ih = toml_elem_in_list_smaller rest i v h in
+    omega only ih
+
+pub toml_elem_smaller :
+    (xs : List TomlValue) (i : ℕ) (v : TomlValue)
+    → get_elem? xs i ≡ some v
+    → specs.toml_size v < specs.toml_size (TomlValue.Array (toml_list_back xs))
+toml_elem_smaller xs i v h =
+    let s = toml_elem_in_list_smaller xs i v h in
+    omega only s
+
+pub toml_pair_in_list_smaller :
+    (xs : List (List ℕ × TomlValue)) (i : ℕ) (kv : List ℕ × TomlValue)
+    → get_elem? xs i ≡ some kv
+    → specs.toml_size kv.1 < specs.toml_pairs_size (toml_pairs_back xs)
+toml_pair_in_list_smaller [] _ _ h = absurd (cc only h)
+toml_pair_in_list_smaller (x ∷ rest) zero kv h =
+    let eq : x ≡ kv = cc only h in
+    subst (λ u. specs.toml_size u.1 < (specs.toml_size x.1 + 1) + specs.toml_pairs_size (toml_pairs_back rest) + 1) eq omega
+toml_pair_in_list_smaller (x ∷ rest) (suc i) kv h =
+    let ih = toml_pair_in_list_smaller rest i kv h in
+    omega only ih
+
+pub toml_pair_smaller :
+    (xs : List (List ℕ × TomlValue)) (i : ℕ) (kv : List ℕ × TomlValue)
+    → get_elem? xs i ≡ some kv
+    → specs.toml_size kv.1 < specs.toml_size (TomlValue.Table (toml_pairs_back xs))
+toml_pair_smaller xs i kv h =
+    let s = toml_pair_in_list_smaller xs i kv h in
+    omega only s
+
+pub count_newlines_append :
+    (a b : List ℕ) → specs.count_newlines (a ++ b) ≡ specs.count_newlines a + specs.count_newlines b
+count_newlines_append [] b = omega
+count_newlines_append (x ∷ xs) b =
+    let ih = count_newlines_append xs b in
+    omega only ih
+
+pub encode_nat_fuel_pos :
+    (f n : ℕ) → 0 < f →
+    specs.encode_nat_fuel f n
+    ≡ cond (ltb n 10) [ 48 + (n % 10) ] (specs.encode_nat_fuel (f - 1) (n / 10) ++ [ 48 + (n % 10) ])
+encode_nat_fuel_pos zero _ h = absurd (omega only h)
+encode_nat_fuel_pos (suc k) n _ =
+    let sub_eq : suc k - 1 ≡ k = omega in
+    ap (λ m. cond (ltb n 10) [ 48 + (n % 10) ] (specs.encode_nat_fuel m (n / 10) ++ [ 48 + (n % 10) ])) (sym sub_eq)
+
+pub encode_int_nonneg :
+    (n : ℤ) → pos 0 ≤ℤ n → specs.encode_int_dec n ≡ specs.encode_nat_fuel 20 (positive_part n)
+encode_int_nonneg (pos _) _ = refl
+encode_int_nonneg (negsuc _) h = absurd (omega only h.by_parts)
+
+pub encode_int_neg :
+    (n : ℤ) → n <ℤ pos 0 →
+    specs.encode_int_dec n ≡ 45 ∷ specs.encode_nat_fuel 20 (positive_part (neg_ℤ (n +ℤ pos 1)) + 1)
+encode_int_neg (pos _) h = absurd (omega only h.by_parts)
+encode_int_neg (negsuc zero) _ = refl
+encode_int_neg (negsuc (suc m)) _ =
+    let lb : leb (suc (suc m)) 1 ≡ false = grind_qf in
+    let sb : suc (suc m) - 2 ≡ m = omega in
+    let diff_eq : difference 1 (suc (suc m)) ≡ negsuc m =
+        ap (λ f. cond f (pos (1 - suc (suc m))) (negsuc (suc (suc m) - 2))) lb ∙ ap negsuc sb in
+    let add_eq : suc (suc m) ≡ suc m + 1 = omega in
+    ap (λ k. 45 ∷ specs.encode_nat_fuel 20 k) add_eq
+    ∙ ap (λ z. 45 ∷ specs.encode_nat_fuel 20 (positive_part (neg_ℤ z) + 1)) (sym diff_eq)
+
+length_append_pos_left : (a b : List ℕ) → 0 < length a → 0 < length (a ++ b)
+length_append_pos_left [] _ h = absurd (omega only h)
+length_append_pos_left (_ ∷ _) _ _ = omega
+
+length_append_pos_right : (a b : List ℕ) → 0 < length b → 0 < length (a ++ b)
+length_append_pos_right [] _ h = h
+length_append_pos_right (_ ∷ xs) b h =
+    let ih = length_append_pos_right xs b h in
+    omega only ih
+
+pub encode_nat_fuel_nonempty : (f n : ℕ) → 0 < length (specs.encode_nat_fuel f n)
+encode_nat_fuel_nonempty zero _ = omega
+encode_nat_fuel_nonempty (suc f) n =
+    elim (ltb n 10) as (λ b. 0 < length (cond b [ 48 + (n % 10) ] (specs.encode_nat_fuel f (n / 10) ++ [ 48 + (n % 10) ]))) [
+      | true ↦ omega
+      | false ↦ length_append_pos_right (specs.encode_nat_fuel f (n / 10)) [ 48 + (n % 10) ] omega
+    ]
+
+encode_int_dec_nonempty : (n : ℤ) → 0 < length (specs.encode_int_dec n)
+encode_int_dec_nonempty (pos n) = encode_nat_fuel_nonempty 20 n
+encode_int_dec_nonempty (negsuc _) = omega
+
+encode_f64_digits_nonempty :
+    (neg : Bool) (dp : Option (ℕ × ℕ)) → 0 < length (specs.encode_f64_digits neg dp)
+encode_f64_digits_nonempty _ none = omega
+encode_f64_digits_nonempty neg (some dp) =
+    let sign = cond neg [ 45 ] [] in
+    let mant = specs.encode_nat_fuel 20 dp.0 in
+    let suffix = cond (eqb dp.1 309) [ 46, 48 ]
+        (cond (ltb dp.1 309) (101 ∷ specs.encode_nat_fuel 20 (309 - dp.1))
+          ([ 101, 45 ] ++ specs.encode_nat_fuel 20 (dp.1 - 309))) in
+    let hm : 0 < length (sign ++ mant) =
+        length_append_pos_right sign mant (encode_nat_fuel_nonempty 20 dp.0) in
+    length_append_pos_left (sign ++ mant) suffix hm
+
+pub encode_json_nonempty : (v : JsonValue) → 0 < length (specs.encode_json v)
+encode_json_nonempty JsonValue.Null = omega
+encode_json_nonempty (JsonValue.Bool true) = omega
+encode_json_nonempty (JsonValue.Bool false) = omega
+encode_json_nonempty (JsonValue.Int n) = encode_int_dec_nonempty n
+encode_json_nonempty (JsonValue.Uint u) = encode_nat_fuel_nonempty 20 u
+encode_json_nonempty (JsonValue.FloatBits bits) =
+    encode_f64_digits_nonempty
+      (leb 9223372036854775808 bits)
+      (Rattle.core.specs.Numbers.FloatDigits.digits_of
+        Rattle.core.specs.Numbers.FloatDigits.binary64
+        (specs.f64_to_bits (specs.f64_from_bits bits)))
+encode_json_nonempty (JsonValue.Str _) = omega
+encode_json_nonempty (JsonValue.Array _) = omega
+encode_json_nonempty (JsonValue.Object _) = omega
+
+pub escape_json_bytes_append :
+    (a b : List ℕ) → specs.escape_json_bytes (a ++ b) ≡ specs.escape_json_bytes a ++ specs.escape_json_bytes b
+escape_json_bytes_append [] _ = refl
+escape_json_bytes_append (x ∷ xs) b =
+    ap (λ r. specs.escape_json_byte x ++ r) (escape_json_bytes_append xs b)
+    ∙ sym (list_append_assoc (specs.escape_json_byte x) (specs.escape_json_bytes xs) (specs.escape_json_bytes b))
+
+pub escape_byte_ge32 :
+    (b : ℕ) → 32 ≤ b → b ≢ 34 → b ≢ 92 → specs.escape_json_byte b ≡ [ b ]
+escape_byte_ge32 b h1 h2 h3 = grind_qf only (h1, h2, h3)
+
+pub escape_byte_ge128 : (b : ℕ) → 128 ≤ b → specs.escape_json_byte b ≡ [ b ]
+escape_byte_ge128 b h = grind_qf only h
+
+escape_bytes_cons :
+    (b : ℕ) (bs : List ℕ)
+    → specs.escape_json_byte b ≡ [ b ]
+    → specs.escape_json_bytes bs ≡ bs
+    → specs.escape_json_bytes (b ∷ bs) ≡ b ∷ bs
+escape_bytes_cons b bs hb hbs =
+    ap (λ r. r ++ specs.escape_json_bytes bs) hb ∙ ap (λ r. b ∷ r) hbs
+
+pub utf8_encode_lt128 : (c : ℕ) → c < 128 → utf8_encode c ≡ [ c ]
+utf8_encode_lt128 c h = grind_qf only h
+
+pub escape_utf8_ge32 :
+    (c : ℕ) → 32 ≤ c → c ≢ 34 → c ≢ 92 → specs.escape_json_bytes (utf8_encode c) ≡ utf8_encode c
+escape_utf8_ge32 c h1 h2 h3 =
+    elim (ltb c 0x80) as (λ b. ltb c 0x80 ≡ b → specs.escape_json_bytes (utf8_encode c) ≡ utf8_encode c) [
+      | true ↦ λ lt128.
+          let enc : utf8_encode c ≡ [ c ] = grind_qf only lt128 in
+          let s0 : specs.escape_json_byte c ≡ [ c ] = escape_byte_ge32 c h1 h2 h3 in
+          ap specs.escape_json_bytes enc ∙ escape_bytes_cons c [] s0 refl ∙ sym enc
+      | false ↦ λ ge128.
+          elim (ltb c 0x800) as (λ b2. ltb c 0x800 ≡ b2 → specs.escape_json_bytes (utf8_encode c) ≡ utf8_encode c) [
+            | true ↦ λ lt800.
+                let b0 = 0xc0 + c / 0x40 in
+                let b1 = 0x80 + c % 0x40 in
+                let enc : utf8_encode c ≡ [ b0, b1 ] = grind_qf only (ge128, lt800) in
+                let s0 : specs.escape_json_byte b0 ≡ [ b0 ] = escape_byte_ge128 b0 omega in
+                let s1 : specs.escape_json_byte b1 ≡ [ b1 ] = escape_byte_ge128 b1 omega in
+                ap specs.escape_json_bytes enc
+                ∙ escape_bytes_cons b0 [ b1 ] s0 (escape_bytes_cons b1 [] s1 refl)
+                ∙ sym enc
+            | false ↦ λ ge800.
+                elim (ltb c 0x10000) as (λ b3. ltb c 0x10000 ≡ b3 → specs.escape_json_bytes (utf8_encode c) ≡ utf8_encode c) [
+                  | true ↦ λ lt10000.
+                      let b0 = 0xe0 + c / 0x1000 in
+                      let b1 = 0x80 + (c / 0x40) % 0x40 in
+                      let b2 = 0x80 + c % 0x40 in
+                      let enc : utf8_encode c ≡ [ b0, b1, b2 ] = grind_qf only (ge128, ge800, lt10000) in
+                      let s0 : specs.escape_json_byte b0 ≡ [ b0 ] = escape_byte_ge128 b0 omega in
+                      let s1 : specs.escape_json_byte b1 ≡ [ b1 ] = escape_byte_ge128 b1 omega in
+                      let s2 : specs.escape_json_byte b2 ≡ [ b2 ] = escape_byte_ge128 b2 omega in
+                      ap specs.escape_json_bytes enc
+                      ∙ escape_bytes_cons b0 [ b1, b2 ] s0
+                          (escape_bytes_cons b1 [ b2 ] s1 (escape_bytes_cons b2 [] s2 refl))
+                      ∙ sym enc
+                  | false ↦ λ ge10000.
+                      let b0 = 0xf0 + c / 0x40000 in
+                      let b1 = 0x80 + (c / 0x1000) % 0x40 in
+                      let b2 = 0x80 + (c / 0x40) % 0x40 in
+                      let b3 = 0x80 + c % 0x40 in
+                      let enc : utf8_encode c ≡ [ b0, b1, b2, b3 ] = grind_qf only (ge128, ge800, ge10000) in
+                      let s0 : specs.escape_json_byte b0 ≡ [ b0 ] = escape_byte_ge128 b0 omega in
+                      let s1 : specs.escape_json_byte b1 ≡ [ b1 ] = escape_byte_ge128 b1 omega in
+                      let s2 : specs.escape_json_byte b2 ≡ [ b2 ] = escape_byte_ge128 b2 omega in
+                      let s3 : specs.escape_json_byte b3 ≡ [ b3 ] = escape_byte_ge128 b3 omega in
+                      ap specs.escape_json_bytes enc
+                      ∙ escape_bytes_cons b0 [ b1, b2, b3 ] s0
+                          (escape_bytes_cons b1 [ b2, b3 ] s1
+                            (escape_bytes_cons b2 [ b3 ] s2 (escape_bytes_cons b3 [] s3 refl)))
+                      ∙ sym enc
+                ] refl
+          ] refl
+    ] refl
+
+pub join_comma_snoc :
+    (xs : List (List ℕ)) (x : List ℕ) →
+    specs.join_comma (xs ++ [ x ])
+    ≡ cond (eqb (length xs) 0) x (specs.join_comma xs ++ (44 ∷ x))
+join_comma_snoc [] _ = refl
+join_comma_snoc (a ∷ []) _ = refl
+join_comma_snoc (a ∷ b ∷ rest) x =
+    let nz1 : eqb (length (b ∷ rest)) 0 ≡ false = grind_qf in
+    let nz2 : eqb (length (a ∷ b ∷ rest)) 0 ≡ false = grind_qf in
+    let ih1 : specs.join_comma ((b ∷ rest) ++ [ x ]) ≡ specs.join_comma (b ∷ rest) ++ (44 ∷ x) =
+        join_comma_snoc (b ∷ rest) x
+        ∙ ap (λ f. cond f x (specs.join_comma (b ∷ rest) ++ (44 ∷ x))) nz1 in
+    ap (λ r. a ++ (44 ∷ r)) ih1
+    ∙ sym (list_append_assoc a (44 ∷ specs.join_comma (b ∷ rest)) (44 ∷ x))
+    ∙ ap (λ f. cond f x ((a ++ (44 ∷ specs.join_comma (b ∷ rest))) ++ (44 ∷ x))) (sym nz2)
+
+pub encode_json_slice_snoc :
+    (xs : List JsonValue) (v : JsonValue) →
+    specs.encode_json_slice (xs ++ [ v ]) ≡ specs.encode_json_slice xs ++ [ specs.encode_json v ]
+encode_json_slice_snoc [] _ = refl
+encode_json_slice_snoc (x ∷ rest) v = ap (λ r. specs.encode_json x ∷ r) (encode_json_slice_snoc rest v)
+
+pub encode_json_list_back :
+    (xs : List JsonValue) → specs.encode_json_list (json_list_back xs) ≡ specs.encode_json_slice xs
+encode_json_list_back [] = refl
+encode_json_list_back (x ∷ rest) = ap (λ r. specs.encode_json x ∷ r) (encode_json_list_back rest)
+
+pub encode_json_obj_slice_snoc :
+    (xs : List (List ℕ × JsonValue)) (kv : List ℕ × JsonValue) →
+    specs.encode_json_obj_slice (xs ++ [ kv ])
+    ≡ specs.encode_json_obj_slice xs
+      ++ [ [ 34 ] ++ specs.escape_json_bytes kv.0 ++ [ 34, 58 ] ++ specs.encode_json kv.1 ]
+encode_json_obj_slice_snoc [] _ = refl
+encode_json_obj_slice_snoc (x ∷ rest) kv =
+    ap (λ r. ([ 34 ] ++ specs.escape_json_bytes x.0 ++ [ 34, 58 ] ++ specs.encode_json x.1) ∷ r)
+      (encode_json_obj_slice_snoc rest kv)
+
+pub encode_json_pairs_back :
+    (xs : List (List ℕ × JsonValue)) →
+    specs.encode_json_pairs (json_pairs_back xs) ≡ specs.encode_json_obj_slice xs
+encode_json_pairs_back [] = refl
+encode_json_pairs_back (x ∷ rest) =
+    ap (λ r. ([ 34 ] ++ specs.escape_json_bytes x.0 ++ [ 34, 58 ] ++ specs.encode_json x.1) ∷ r)
+      (encode_json_pairs_back rest)
+
+pub json_slice_depth_snoc :
+    (xs : List JsonValue) (v : JsonValue) →
+    specs.json_slice_depth (xs ++ [ v ]) ≡ max (specs.json_slice_depth xs) (specs.json_depth v)
+json_slice_depth_snoc [] v = omega
+json_slice_depth_snoc (x ∷ rest) v =
+    let ih = json_slice_depth_snoc rest v in
+    omega only ih
+
+pub json_list_depth_back :
+    (xs : List JsonValue) → specs.json_list_depth (json_list_back xs) ≡ specs.json_slice_depth xs
+json_list_depth_back [] = refl
+json_list_depth_back (x ∷ rest) = ap (λ r. max (specs.json_depth x) r) (json_list_depth_back rest)
+
+pub json_obj_slice_depth_snoc :
+    (xs : List (List ℕ × JsonValue)) (kv : List ℕ × JsonValue) →
+    specs.json_obj_slice_depth (xs ++ [ kv ]) ≡ max (specs.json_obj_slice_depth xs) (specs.json_depth kv.1)
+json_obj_slice_depth_snoc [] kv = omega
+json_obj_slice_depth_snoc (x ∷ rest) kv =
+    let ih = json_obj_slice_depth_snoc rest kv in
+    omega only ih
+
+pub json_pairs_depth_back :
+    (xs : List (List ℕ × JsonValue)) →
+    specs.json_pairs_depth (json_pairs_back xs) ≡ specs.json_obj_slice_depth xs
+json_pairs_depth_back [] = refl
+json_pairs_depth_back (x ∷ rest) =
+    ap (λ r. max (specs.json_depth x.1) r) (json_pairs_depth_back rest)
+
+pub key_absent_pairs_back :
+    (xs : List (List ℕ × TomlValue)) (k : List ℕ) →
+    specs.key_absent_pairs (toml_pairs_back xs) k ≡ specs.key_absent_list xs k
+key_absent_pairs_back [] _ = refl
+key_absent_pairs_back (x ∷ rest) k =
+    ap (λ r. not (specs.toml_bytes_eq x.0 k) && r) (key_absent_pairs_back rest k)
+
+pub toml_array_wf_eq_slice :
+    (xs : List TomlValue) (d : ℕ) → d ≤ 64 →
+    (specs.toml_list_wf (toml_list_back xs)
+     && leb (specs.toml_list_depth (toml_list_back xs) + 1 + d) 65)
+    ≡ specs.toml_slice_wf xs (d + 1)
+toml_array_wf_eq_slice [] d hd = grind_qf only hd
+toml_array_wf_eq_slice (v ∷ rest) d hd =
+    let ih = toml_array_wf_eq_slice rest d hd in
+    grind_qf only (hd, ih)
+
+pub toml_table_wf_eq_slice :
+    (xs : List (List ℕ × TomlValue)) (d : ℕ) → d ≤ 64 →
+    (specs.toml_pairs_wf (toml_pairs_back xs)
+     && leb (specs.toml_pairs_depth (toml_pairs_back xs) + 1 + d) 65)
+    ≡ specs.toml_pairs_slice_wf xs (d + 1)
+toml_table_wf_eq_slice [] d hd = grind_qf only hd
+toml_table_wf_eq_slice (kv ∷ rest) d hd =
+    let ka = key_absent_pairs_back rest kv.0 in
+    let ih = toml_table_wf_eq_slice rest d hd in
+    grind_qf only (hd, ka, ih)
+
+pub json_list_eq_back :
+    (xs ys : List JsonValue) →
+    specs.json_list_eq (json_list_back xs) (json_list_back ys) ≡ specs.json_slice_eq xs ys
+json_list_eq_back [] [] = refl
+json_list_eq_back [] (_ ∷ _) = refl
+json_list_eq_back (_ ∷ _) [] = refl
+json_list_eq_back (x ∷ xs) (y ∷ ys) =
+    ap (λ r. specs.json_eq x y && r) (json_list_eq_back xs ys)
+
+pub json_slice_eq_diff_len :
+    (xs ys : List JsonValue) → length xs ≢ length ys → specs.json_slice_eq xs ys ≡ false
+json_slice_eq_diff_len [] [] h = absurd (h refl)
+json_slice_eq_diff_len [] (_ ∷ _) _ = refl
+json_slice_eq_diff_len (_ ∷ _) [] _ = refl
+json_slice_eq_diff_len (x ∷ xs) (y ∷ ys) h =
+    let ih = json_slice_eq_diff_len xs ys (λ e. h (ap suc e)) in
+    grind_qf only ih
+
+pub json_pairs_eq_back :
+    (xs ys : List (List ℕ × JsonValue)) →
+    specs.json_pairs_eq (json_pairs_back xs) (json_pairs_back ys) ≡ specs.json_obj_slice_eq xs ys
+json_pairs_eq_back [] [] = refl
+json_pairs_eq_back [] (_ ∷ _) = refl
+json_pairs_eq_back (_ ∷ _) [] = refl
+json_pairs_eq_back (x ∷ xs) (y ∷ ys) =
+    ap (λ r. specs.bytes_eq x.0 y.0 && specs.json_eq x.1 y.1 && r) (json_pairs_eq_back xs ys)
+
+pub json_obj_slice_eq_diff_len :
+    (xs ys : List (List ℕ × JsonValue)) → length xs ≢ length ys → specs.json_obj_slice_eq xs ys ≡ false
+json_obj_slice_eq_diff_len [] [] h = absurd (h refl)
+json_obj_slice_eq_diff_len [] (_ ∷ _) _ = refl
+json_obj_slice_eq_diff_len (_ ∷ _) [] _ = refl
+json_obj_slice_eq_diff_len (_ ∷ xs) (_ ∷ ys) h =
+    let ih = json_obj_slice_eq_diff_len xs ys (λ e. h (ap suc e)) in
+    grind_qf only ih
+
+pub toml_list_eq_back :
+    (xs ys : List TomlValue) →
+    specs.toml_list_eq (toml_list_back xs) (toml_list_back ys) ≡ specs.toml_slice_eq xs ys
+toml_list_eq_back [] [] = refl
+toml_list_eq_back [] (_ ∷ _) = refl
+toml_list_eq_back (_ ∷ _) [] = refl
+toml_list_eq_back (x ∷ xs) (y ∷ ys) =
+    ap (λ r. specs.toml_eq x y && r) (toml_list_eq_back xs ys)
+
+pub toml_slice_eq_diff_len :
+    (xs ys : List TomlValue) → length xs ≢ length ys → specs.toml_slice_eq xs ys ≡ false
+toml_slice_eq_diff_len [] [] h = absurd (h refl)
+toml_slice_eq_diff_len [] (_ ∷ _) _ = refl
+toml_slice_eq_diff_len (_ ∷ _) [] _ = refl
+toml_slice_eq_diff_len (_ ∷ xs) (_ ∷ ys) h =
+    let ih = toml_slice_eq_diff_len xs ys (λ e. h (ap suc e)) in
+    grind_qf only ih
+
+pub toml_pairs_eq_back :
+    (xs ys : List (List ℕ × TomlValue)) →
+    specs.toml_pairs_eq (toml_pairs_back xs) (toml_pairs_back ys) ≡ specs.toml_tbl_slice_eq xs ys
+toml_pairs_eq_back [] [] = refl
+toml_pairs_eq_back [] (_ ∷ _) = refl
+toml_pairs_eq_back (_ ∷ _) [] = refl
+toml_pairs_eq_back (x ∷ xs) (y ∷ ys) =
+    ap (λ r. specs.toml_bytes_eq x.0 y.0 && specs.toml_eq x.1 y.1 && r) (toml_pairs_eq_back xs ys)
+
+pub toml_tbl_slice_eq_diff_len :
+    (xs ys : List (List ℕ × TomlValue)) → length xs ≢ length ys → specs.toml_tbl_slice_eq xs ys ≡ false
+toml_tbl_slice_eq_diff_len [] [] h = absurd (h refl)
+toml_tbl_slice_eq_diff_len [] (_ ∷ _) _ = refl
+toml_tbl_slice_eq_diff_len (_ ∷ _) [] _ = refl
+toml_tbl_slice_eq_diff_len (_ ∷ xs) (_ ∷ ys) h =
+    let ih = toml_tbl_slice_eq_diff_len xs ys (λ e. h (ap suc e)) in
+    grind_qf only ih

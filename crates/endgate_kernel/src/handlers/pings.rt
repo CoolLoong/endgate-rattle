@@ -1,0 +1,26 @@
+use crate::kernel::Kernel;
+use crate::ping::{ServerPing, parse_server_ping};
+use endgate_session::{Clock, Effect};
+
+impl Kernel {
+    pub(crate) fn on_pings(
+        &mut self,
+        _clock: Clock,
+        results: Vec<(String, Vec<u8>)>,
+        _fx: &mut Vec<Effect>,
+    ) {
+        let mut parsed: Vec<(String, ServerPing)> = Vec::new();
+        let mut i: usize = 0;
+        'pg_l: while i < results.len() {
+            if let Ok(text) = core::str::from_utf8(results[i].1.as_slice()) {
+                if let Some(sp) = parse_server_ping(text) {
+                    parsed.push((results[i].0.clone(), sp));
+                }
+            }
+            i += 1;
+        }
+        self.pings.cached = parsed;
+        self.pings.in_flight = false;
+        self.motd_dirty = true;
+    }
+}

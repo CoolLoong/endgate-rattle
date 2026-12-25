@@ -1,0 +1,128 @@
+from Prim.Native.Nat use bit_and, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.common.specs.Claims use Deflates
+from Rattle.core.specs.Numbers.Bits use little_endian, of_little_endian
+from Rattle.endgate_formats.specs.DeflateRaw use raw_inflate_full
+from Rattle.endgate_formats.specs.Crc32 use crc32_ieee
+from Rattle.endgate_formats.types use gzip-GzipError as GzipError
+from Rattle.format.specs.Deflate use inflate
+from RattleGenerated.Prelude use Err, Ok, Result
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_or, length, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub gzip_default_header : List ℕ
+gzip_default_header = [ 0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff ]
+
+abbrev pub find_zero_rem : List ℕ → ℕ → ℕ → Option ℕ
+find_zero_rem _ _ zero = none
+find_zero_rem bs idx (suc rem) =
+    cond (eqb (get_or bs idx 0) 0)
+      (some idx)
+      (find_zero_rem bs (idx + 1) rem)
+
+abbrev pub find_zero_range : List ℕ → ℕ → ℕ → Option ℕ
+find_zero_range bs start end =
+    find_zero_rem bs start (end - start)
+
+abbrev pub gzip_header_end : List ℕ → Result ℕ GzipError
+gzip_header_end stream =
+    cond (ltb (length stream) 18)
+      (Err GzipError.Truncated)
+      (cond (not (eqb (get_or stream 0 0) 0x1f && eqb (get_or stream 1 0) 0x8b))
+        (Err GzipError.BadHeader)
+        (cond (not (eqb (get_or stream 2 0) 0x08))
+          (Err GzipError.UnsupportedCompression)
+          (let flg = get_or stream 3 0 in
+           cond (not (eqb (bit_and flg 0xe0) 0))
+             (Err GzipError.UnsupportedFlags)
+             (let tstart = length stream - 8 in
+              let p1 : Result ℕ GzipError =
+                cond (eqb (bit_and flg 0x04) 0)
+                  (Ok 10)
+                  (cond (ltb tstart 12)
+                    (Err GzipError.Truncated)
+                    (let xlen = of_little_endian [ get_or stream 10 0, get_or stream 11 0 ] in
+                     cond (ltb (tstart - 12) xlen)
+                       (Err GzipError.Truncated)
+                       (Ok (12 + xlen)))) in
+              elim p1 [
+                | Err e ↦ Err e
+                | Ok pos1 ↦
+                    let p2 : Result ℕ GzipError =
+                      cond (eqb (bit_and flg 0x08) 0)
+                        (Ok pos1)
+                        (elim (find_zero_range stream pos1 tstart) [
+                          | none ↦ Err GzipError.Truncated
+                          | some nul ↦ Ok (nul + 1)
+                        ]) in
+                    elim p2 [
+                      | Err e ↦ Err e
+                      | Ok pos2 ↦
+                          let p3 : Result ℕ GzipError =
+                            cond (eqb (bit_and flg 0x10) 0)
+                              (Ok pos2)
+                              (elim (find_zero_range stream pos2 tstart) [
+                                | none ↦ Err GzipError.Truncated
+                                | some nul ↦ Ok (nul + 1)
+                              ]) in
+                          elim p3 [
+                            | Err e ↦ Err e
+                            | Ok pos3 ↦
+                                cond (eqb (bit_and flg 0x02) 0)
+                                  (Ok pos3)
+                                  (cond (ltb tstart (pos3 + 2))
+                                    (Err GzipError.Truncated)
+                                    (Ok (pos3 + 2)))
+                          ]
+                    ]
+              ]))))
+
+abbrev pub GzipEncoded : List ℕ → List ℕ → Type 0
+GzipEncoded plain gz =
+    (body : List ℕ)
+    × Deflates plain body
+    × (crc32_ieee plain < 2 ^ 32)
+    × (gz ≡ (((gzip_default_header ++ body) ++ little_endian 4 (crc32_ieee plain))
+             ++ little_endian 4 (length plain % 2 ^ 32)))
+
+abbrev pub GzipDecompressSpec :
+    List ℕ → ℕ → Result (List ℕ) GzipError → Type 0
+GzipDecompressSpec stream max_decompressed res =
+    elim (gzip_header_end stream) [
+      | Err e ↦ res ≡ Err e
+      | Ok body_start ↦
+          let tstart = length stream - 8 in
+          let payload = take (tstart - body_start) (drop body_start stream) in
+          let exp_crc = of_little_endian [
+            get_or stream tstart 0,
+            get_or stream (tstart + 1) 0,
+            get_or stream (tstart + 2) 0,
+            get_or stream (tstart + 3) 0
+          ] in
+          let exp_size = of_little_endian [
+            get_or stream (tstart + 4) 0,
+            get_or stream (tstart + 5) 0,
+            get_or stream (tstart + 6) 0,
+            get_or stream (tstart + 7) 0
+          ] in
+          elim res [
+            | Ok out ↦
+                (length out ≤ max_decompressed)
+                × (inflate payload ≡ some (out, []))
+                × (crc32_ieee out ≡ exp_crc)
+                × (length out % 2 ^ 32 ≡ exp_size)
+            | Err GzipError.TooLarge ↦
+                (all : List ℕ × List ℕ) → inflate payload ≡ some all → max_decompressed < length all.0
+            | Err GzipError.CorruptStream ↦
+                raw_inflate_full payload ≡ none
+            | Err GzipError.CrcMismatch ↦
+                (out : List ℕ) × (inflate payload ≡ some (out, [])) × ¬ (crc32_ieee out ≡ exp_crc)
+            | Err GzipError.SizeMismatch ↦
+                (out : List ℕ) × (inflate payload ≡ some (out, []))
+                × (crc32_ieee out ≡ exp_crc) × ¬ (length out % 2 ^ 32 ≡ exp_size)
+            | Err _ ↦ ⊥
+          ]
+    ]

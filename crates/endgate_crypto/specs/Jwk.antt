@@ -1,0 +1,34 @@
+from Prim.Native.Nat use ℕ
+from Rattle.core.specs.Traits.Cmp use is_eq, list_eq, nat_cmp
+from Rattle.endgate_crypto.specs.Ecdsa use verify_es256, verify_es384
+from Rattle.endgate_crypto.types use jwk-PublicKey as PublicKey
+from std.Bool use Bool, true
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+
+abbrev pub jwk_bytes_eq : List ℕ → List ℕ → Bool
+jwk_bytes_eq a b = list_eq (λ x y. is_eq (nat_cmp x y)) a b
+
+abbrev pub alg_rs256 : List ℕ
+alg_rs256 = [ 82, 83, 50, 53, 54 ]
+
+abbrev pub alg_rs384 : List ℕ
+alg_rs384 = [ 82, 83, 51, 56, 52 ]
+
+abbrev pub alg_rs512 : List ℕ
+alg_rs512 = [ 82, 83, 53, 49, 50 ]
+
+abbrev pub alg_es256 : List ℕ
+alg_es256 = [ 69, 83, 50, 53, 54 ]
+
+abbrev pub alg_es384 : List ℕ
+alg_es384 = [ 69, 83, 51, 56, 52 ]
+
+abbrev pub jwk_verify_sound : PublicKey → List ℕ → List ℕ → List ℕ → Type 0
+jwk_verify_sound (PublicKey.Rsa _ _) alg _ _ =
+    (alg ≡ alg_rs256) ⊎ (alg ≡ alg_rs384) ⊎ (alg ≡ alg_rs512)
+jwk_verify_sound (PublicKey.EcP256 vk) alg input sig =
+    (alg ≡ alg_es256) × (verify_es256 vk.x vk.y input sig ≡ true)
+jwk_verify_sound (PublicKey.EcP384 vk) alg input sig =
+    (alg ≡ alg_es384) × (verify_es384 vk.x vk.y input sig ≡ true)

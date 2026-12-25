@@ -1,0 +1,1090 @@
+use crate::command::{CommandAction, CommandManager};
+use crate::config::Transport;
+use crate::handlers::plugin::{emit_disconnect_now, extract_client_meta};
+use crate::kernel::{Kernel, PlayerEntry, ReplyTarget};
+use crate::limits::PacketLimits;
+use crate::messages::{
+    MSG_ALREADY_CONNECTED_PROXY, MSG_COMMAND_RATE_LIMIT, MSG_DUPLICATE_LOGIN, MSG_IN_PROGRESS,
+    MSG_NO_AVAILABLE_SERVERS, MSG_RAKNET_UNSUPPORTED, already_connected_msg, cant_connect_msg,
+};
+use crate::routing::{build_route, next_server_with_dyn};
+use crate::util::eq_ci;
+use endgate_auth::OfferCheck;
+use endgate_control::{
+    HOOK_COMMAND_EXECUTE, HOOK_CONNECTION_HANDSHAKE, HOOK_DISCONNECT, HOOK_GAME_PROFILE_REQUEST,
+    HOOK_LOGIN, HOOK_PERMISSIONS_SETUP, HOOK_PLAYER_CHAT, HOOK_PLAYER_CHOOSE_INITIAL_SERVER,
+    HOOK_PLAYER_RESOURCE_PACKS, HOOK_PLAYER_SETTINGS_CHANGED, HOOK_POST_AUTH_MASK, HOOK_PRE_LOGIN,
+    HOOK_SERVER_PRE_CONNECT,
+};
+use endgate_formats::{Level, MAX_DECOMPRESSED, batch};
+use endgate_protocol::{consts, encode};
+use endgate_session::{
+    Attempt, AwaitingPluginLogin, ClientFrameAction, ClientHandshake, Clock, CloseMode, Closing,
+    Effect, Handshake, INCOMPAT_RESOURCE_PACKS, Link, LoggerName, LoginCfg, LoginStep,
+    MAX_PENDING_ACTION_HOOKS, Online, Pending, PendingActionHook, PendingActionKind, Player,
+    PlayerId, PluginHookEvent, PluginNotifyEvent, ProxyPackStep, RemoteAddr, Route, RouteHookKind,
+    ServerTarget, TransportPeer, close_player_links, close_with_disconnect, deliver_client_frames,
+    link_current_server, link_has_next, login_deadline, on_client_handshake_batch,
+    on_handshake_batch, on_login_batch_with_hook, on_proxy_packs_batch, open_leg,
+    pack_plans_equal, process_client_frame_with_hooks, send_client_one,
+};
+
+fn sum_frame_lens(frames: &[Vec<u8>]) -> usize {
+    let mut total: usize = 0;
+    for fr in frames {
+        total = total.saturating_add(fr.len());
+    }
+    total
+}
+
+impl Kernel {
+    pub(crate) fn on_client_opened(
+        &mut self,
+        clock: Clock,
+        peer: TransportPeer,
+        remote: RemoteAddr,
+        offer: OfferCheck,
+        reconnect_exempt: bool,
+        fx: &mut Vec<Effect>,
+    ) {
+        let rt_ms = self.read_timeout_ms();
+        let entry = PlayerEntry {
+            peer,
+            remote,
+            limits: PacketLimits::from_config(self.config.get_packet_limiter_config()),
+            last_read_ms: clock.mono_ms,
+            player: Player::Handshake(Handshake {
+                offer,
+                deadline_ms: login_deadline(clock.mono_ms, rt_ms),
+                reconnect_exempt,
+            }),
+        };
+        match self.players.insert(entry) {
+            Ok(id) => {
+                fx.push(Effect::Admit { peer, player: id });
+            }
+            Err(rejected) => {
+                let _ = close_player_links(rejected.player, CloseMode::Abort, fx);
+                fx.push(Effect::Refuse { peer });
+            }
+        }
+    }
+
+    pub(crate) fn on_client_closed(&mut self, _clock: Clock, player: PlayerId, fx: &mut Vec<Effect>) {
+        let Some(entry) = self.players.take(player) else {
+            return;
+        };
+        let remote = entry.remote;
+        let was_online = close_player_links(entry.player, CloseMode::Graceful, fx);
+        self.registry.remove(player);
+        self.players.release(player);
+        let want_disconnect = (self.last_hook_mask & HOOK_DISCONNECT) != 0;
+        if let Some((profile, cur_srv)) = was_online {
+            let name = String::from(profile.get_name());
+            let uuid = *profile.get_id().as_bytes();
+            if self.config.is_log_player_connections() {
+                if let Some(srv) = cur_srv {
+                    let mut m = Kernel::server_conn_label(name.as_str(), srv.as_str());
+                    m.push_str(" has disconnected");
+                    Kernel::log_msg(fx, Level::Info, LoggerName::ServerConnection, m);
+                }
+                let mut m = Kernel::player_label(
+                    name.as_str(),
+                    &remote,
+                    self.config.is_enable_player_address_logging(),
+                );
+                m.push_str(" has disconnected");
+                Kernel::log_msg(fx, Level::Info, LoggerName::ConnectedPlayer, m);
+            }
+            if want_disconnect {
+                fx.push(Effect::EmitPluginNotify {
+                    event: PluginNotifyEvent::Disconnect {
+                        player,
+                        uuid,
+                        username: name,
+                        status: 0,
+                    },
+                });
+            }
+        }
+        self.sync_stats_and_motd(fx);
+    }
+
+    pub(crate) fn on_client_batch(
+        &mut self,
+        clock: Clock,
+        player: PlayerId,
+        batch_bytes: Vec<u8>,
+        fx: &mut Vec<Effect>,
+    ) {
+        let rt_ms = self.read_timeout_ms();
+        let auth_to = self.auth_timeout_ms();
+        let job_id = self.alloc_compute_job();
+        let Some(mut entry) = self.players.take(player) else {
+            return;
+        };
+        entry.last_read_ms = clock.mono_ms;
+
+        let phase: u8 = match &entry.player {
+            Player::Handshake(_) => 1,
+            Player::Login(_) => 2,
+            Player::ClientHandshake(_) => 3,
+            Player::Online(_) => 4,
+            Player::ResourcePacks(_) => 5,
+            Player::AwaitingPluginPreLogin(_)
+            | Player::ComputingLogin(_)
+            | Player::AwaitingKeys(_)
+            | Player::AwaitingPluginLogin(_)
+            | Player::Closing(_) => 0,
+        };
+
+        if phase == 0 {
+            self.players.put(player, entry);
+            return;
+        }
+
+        if phase == 1 || phase == 2 || phase == 3 {
+            let old_p = core::mem::replace(
+                &mut entry.player,
+                Player::Closing(Closing {
+                    deadline_ms: u64::MAX,
+                    was_online: None,
+                }),
+            );
+            let pre_hook = if phase == 2 && (self.last_hook_mask & HOOK_PRE_LOGIN) != 0 {
+                let hid = endgate_session::PluginHookId(self.next_hook_id);
+                self.next_hook_id = self.next_hook_id.saturating_add(1);
+                let dl = clock.mono_ms.saturating_add(auth_to);
+                Some((hid, dl, entry.remote))
+            } else {
+                None
+            };
+            let cfg = LoginCfg {
+                compression_threshold: self.config.get_compression_threshold(),
+                compression_level: self.config.get_compression_level(),
+                read_timeout_ms: rt_ms,
+                max_decompressed: MAX_DECOMPRESSED,
+                online_mode: self.online,
+                server_key: &self.server_key,
+            };
+            let step = match old_p {
+                Player::Handshake(hs) => {
+                    let ip_allowed = if hs.reconnect_exempt {
+                        true
+                    } else {
+                        self.ip_limiter.attempt_at(entry.remote.ip, clock.mono_ms)
+                    };
+                    on_handshake_batch(
+                        hs,
+                        player,
+                        batch_bytes.as_slice(),
+                        ip_allowed,
+                        &cfg,
+                        clock.mono_ms,
+                        fx,
+                    )
+                }
+                Player::Login(lg) => on_login_batch_with_hook(
+                    lg,
+                    player,
+                    job_id,
+                    batch_bytes.as_slice(),
+                    &cfg,
+                    self.jwks.snapshot(),
+                    &mut self.drbg,
+                    clock.mono_ms,
+                    clock.unix_s,
+                    pre_hook,
+                    fx,
+                ),
+                Player::ClientHandshake(ch) => on_client_handshake_batch(
+                    ch,
+                    player,
+                    batch_bytes.as_slice(),
+                    MAX_DECOMPRESSED,
+                    clock.mono_ms,
+                    fx,
+                ),
+                other => {
+                    let _ = close_player_links(other, CloseMode::Abort, fx);
+                    LoginStep::DropNow
+                }
+            };
+            match step {
+                LoginStep::Next(next_p) => {
+                    if phase == 1 && (self.last_hook_mask & HOOK_CONNECTION_HANDSHAKE) != 0 {
+                        if let Player::Login(ref lg) = next_p {
+                            fx.push(Effect::EmitPluginNotify {
+                                event: PluginNotifyEvent::ConnectionHandshake {
+                                    remote: entry.remote,
+                                    virtual_host: String::new(),
+                                    protocol: lg.version,
+                                },
+                            });
+                        }
+                    }
+                    entry.replace_player(next_p, fx);
+                    self.players.put(player, entry);
+                }
+                LoginStep::NeedKeys(ak) => {
+                    entry.replace_player(Player::AwaitingKeys(ak), fx);
+                    self.players.put(player, entry);
+                    let _ = self.jwks.request(clock.mono_ms, false, fx);
+                }
+                LoginStep::Authenticated(ch) => {
+                    self.players.put(player, entry);
+                    self.on_authenticated(player, ch, clock, fx);
+                }
+                LoginStep::DropNow => {
+                    entry.discard(fx);
+                    self.players.release(player);
+                }
+            }
+            return;
+        }
+
+        if phase == 5 {
+            let old_p = core::mem::replace(
+                &mut entry.player,
+                Player::Closing(Closing {
+                    deadline_ms: u64::MAX,
+                    was_online: None,
+                }),
+            );
+            let step = match old_p {
+                Player::ResourcePacks(rp) => {
+                    let v = rp.data.version;
+                    let comp = rp.data.compression;
+                    match batch::decode_with_limit(
+                        batch_bytes.as_slice(),
+                        Some(comp),
+                        MAX_DECOMPRESSED,
+                    ) {
+                        Err(_) => {
+                            fx.push(Effect::CloseClient { player });
+                            ProxyPackStep::DropNow
+                        }
+                        Ok(frames) => {
+                            let decomp_total = sum_frame_lens(frames.as_slice());
+                            let allowed_by_pkt = match entry.limits {
+                                Some(ref mut lim) => lim.account_at(
+                                    batch_bytes.len(),
+                                    frames.len(),
+                                    decomp_total,
+                                    clock.mono_ms,
+                                ),
+                                None => true,
+                            };
+                            if !allowed_by_pkt {
+                                ProxyPackStep::Close(close_with_disconnect(
+                                    player,
+                                    v,
+                                    Some(comp),
+                                    consts::disconnect_reason_disconnected(v),
+                                    "Packet rate limit exceeded",
+                                    clock.mono_ms,
+                                    None,
+                                    fx,
+                                ))
+                            } else {
+                                on_proxy_packs_batch(
+                                    rp,
+                                    player,
+                                    frames.as_slice(),
+                                    rt_ms,
+                                    clock.mono_ms,
+                                    fx,
+                                )
+                            }
+                        }
+                    }
+                }
+                other => {
+                    let _ = close_player_links(other, CloseMode::Abort, fx);
+                    ProxyPackStep::DropNow
+                }
+            };
+            match step {
+                ProxyPackStep::Continue(next_rp) => {
+                    entry.replace_player(Player::ResourcePacks(next_rp), fx);
+                    self.players.put(player, entry);
+                }
+                ProxyPackStep::Done {
+                    phase: done_phase,
+                    applied,
+                    declined,
+                } => {
+                    self.players.put(player, entry);
+                    self.complete_proxy_pack_phase(player, done_phase, applied, declined, clock, fx);
+                }
+                ProxyPackStep::Close(next_p) => {
+                    entry.replace_player(next_p, fx);
+                    self.players.put(player, entry);
+                }
+                ProxyPackStep::DropNow => {
+                    entry.discard(fx);
+                    self.players.release(player);
+                }
+            }
+            return;
+        }
+
+        let inspect_chat = (self.last_hook_mask & HOOK_PLAYER_CHAT) != 0;
+        let want_settings = (self.last_hook_mask & HOOK_PLAYER_SETTINGS_CHANGED) != 0;
+        let mut pending_cmds: Vec<(String, Vec<u8>, bool)> = Vec::new();
+        let mut pending_chats: Vec<(Vec<u8>, String, String)> = Vec::new();
+        let mut kick_msg: Option<&'static str> = None;
+        let mut drop_now = false;
+        let mut ver_comp: Option<(endgate_protocol::ProtocolVersion, endgate_formats::Compression)> =
+            None;
+
+        if let Player::Online(ref mut on) = entry.player {
+            ver_comp = Some((on.data.version, on.data.compression));
+            let prev_rad = on.data.settings.chunk_radius;
+            match batch::decode_with_limit(
+                batch_bytes.as_slice(),
+                Some(on.data.compression),
+                MAX_DECOMPRESSED,
+            ) {
+                Err(_) => {
+                    drop_now = true;
+                }
+                Ok(frames) => {
+                    let mut decomp_total: usize = 0;
+                    let mut di: usize = 0;
+                    'cb_dl: while di < frames.len() {
+                        decomp_total = decomp_total.saturating_add(frames[di].len());
+                        di += 1;
+                    }
+                    let allowed_by_pkt = match entry.limits {
+                        Some(ref mut lim) => lim.account_at(
+                            batch_bytes.len(),
+                            frames.len(),
+                            decomp_total,
+                            clock.mono_ms,
+                        ),
+                        None => true,
+                    };
+                    if !allowed_by_pkt {
+                        kick_msg = Some("Packet rate limit exceeded");
+                    } else {
+                        let mut out_frames: Vec<Vec<u8>> = Vec::with_capacity(frames.len());
+                        let mut all_unchanged = true;
+                        let mut fi: usize = 0;
+                        'cb_fr: while fi < frames.len() {
+                            let act = process_client_frame_with_hooks(
+                                on,
+                                player,
+                                frames[fi].clone(),
+                                inspect_chat,
+                                fx,
+                            );
+                            match act {
+                                ClientFrameAction::ForwardUnchanged(f) => {
+                                    out_frames.push(f);
+                                }
+                                ClientFrameAction::ForwardRewritten(f) => {
+                                    all_unchanged = false;
+                                    out_frames.push(f);
+                                }
+                                ClientFrameAction::MalformedForward { frame, id } => {
+                                    Kernel::record_malformed(
+                                        &mut self.malformed,
+                                        on.data.version,
+                                        id,
+                                        "client",
+                                        fx,
+                                    );
+                                    out_frames.push(frame);
+                                }
+                                ClientFrameAction::Drop => {
+                                    all_unchanged = false;
+                                }
+                                ClientFrameAction::UnexpectedLogin => {
+                                    all_unchanged = false;
+                                    kick_msg = Some("Unexpected login packet");
+                                    break;
+                                }
+                                ClientFrameAction::Chat {
+                                    raw_frame,
+                                    sender,
+                                    message,
+                                } => {
+                                    all_unchanged = false;
+                                    pending_chats.push((raw_frame, sender, message));
+                                }
+                                ClientFrameAction::Command {
+                                    line: command_line,
+                                    raw_frame,
+                                } => {
+                                    all_unchanged = false;
+                                    if self.config.is_log_command_executions() {
+                                        let mut cm = Kernel::player_label(
+                                            on.data.profile.get_name(),
+                                            &entry.remote,
+                                            self.config.is_enable_player_address_logging(),
+                                        );
+                                        cm.push_str(" -> executed command /");
+                                        cm.push_str(command_line.as_str());
+                                        Kernel::log_msg(
+                                            fx,
+                                            Level::Info,
+                                            LoggerName::CommandManager,
+                                            cm,
+                                        );
+                                    }
+                                    let uid = on.data.profile.get_id();
+                                    let allowed = self.cmd_limiter.attempt_at(uid, clock.mono_ms);
+                                    if allowed {
+                                        on.data.failed_commands = 0;
+                                        pending_cmds.push((command_line, raw_frame, true));
+                                    } else {
+                                        let prev = on.data.failed_commands;
+                                        on.data.failed_commands = prev.saturating_add(1);
+                                        if self.config.is_kick_on_command_rate_limit()
+                                            && prev >= self.config.get_kick_after_rate_limited_commands()
+                                        {
+                                            kick_msg = Some(MSG_COMMAND_RATE_LIMIT);
+                                            break;
+                                        }
+                                        if self.config.is_forward_commands_if_rate_limited() {
+                                            out_frames.push(raw_frame);
+                                        } else {
+                                            pending_cmds.push((command_line, raw_frame, true));
+                                        }
+                                    }
+                                }
+                            }
+                            fi += 1;
+                        }
+                        if kick_msg.is_none() {
+                            deliver_client_frames(
+                                on,
+                                batch_bytes.as_slice(),
+                                out_frames,
+                                all_unchanged,
+                                fx,
+                            );
+                            if want_settings && on.data.settings.chunk_radius != prev_rad {
+                                let (_, _, _, _, locale) = extract_client_meta(&on.data.profile);
+                                fx.push(Effect::EmitPluginNotify {
+                                    event: PluginNotifyEvent::PlayerSettingsChanged {
+                                        player,
+                                        uuid: *on.data.profile.get_id().as_bytes(),
+                                        username: String::from(on.data.profile.get_name()),
+                                        view_distance: match on.data.settings.view_distance() {
+                                            Some(d) => d,
+                                            None => 0,
+                                        },
+                                        locale,
+                                    },
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if drop_now {
+            let PlayerEntry {
+                peer: _,
+                remote: _,
+                limits: _,
+                last_read_ms: _,
+                player: old_p,
+            } = entry;
+            let _ = close_player_links(old_p, CloseMode::Graceful, fx);
+            self.registry.remove(player);
+            fx.push(Effect::CloseClient { player });
+            self.players.release(player);
+            self.sync_stats_and_motd(fx);
+            return;
+        }
+
+        if let Some(msg) = kick_msg {
+            let old_p = core::mem::replace(
+                &mut entry.player,
+                Player::Closing(Closing {
+                    deadline_ms: u64::MAX,
+                    was_online: None,
+                }),
+            );
+            let was_online = close_player_links(old_p, CloseMode::Graceful, fx);
+            self.registry.remove(player);
+            if let Some((v, comp)) = ver_comp {
+                let next_p = close_with_disconnect(
+                    player,
+                    v,
+                    Some(comp),
+                    consts::disconnect_reason_kicked(v),
+                    msg,
+                    clock.mono_ms,
+                    was_online,
+                    fx,
+                );
+                entry.replace_player(next_p, fx);
+            }
+            self.players.put(player, entry);
+            self.sync_stats_and_motd(fx);
+            return;
+        }
+
+        self.players.put(player, entry);
+
+        let mut chi: usize = 0;
+        'cb_chat: while chi < pending_chats.len() {
+            let raw_frame = pending_chats[chi].0.clone();
+            let sender = pending_chats[chi].1.clone();
+            let message = pending_chats[chi].2.clone();
+            let hook_id = self.alloc_hook_id();
+            let dl = clock.mono_ms.saturating_add(self.command_timeout_ms());
+            let mut parked = false;
+            if let Some(mut e2) = self.players.take(player) {
+                if let Player::Online(ref mut on) = e2.player {
+                    if on.data.pending_hooks.len() < MAX_PENDING_ACTION_HOOKS {
+                        let uuid = *on.data.profile.get_id().as_bytes();
+                        let uname = String::from(on.data.profile.get_name());
+                        on.data.pending_hooks.push(PendingActionHook {
+                            hook_id,
+                            deadline_ms: dl,
+                            kind: PendingActionKind::Chat {
+                                raw_frame: raw_frame.clone(),
+                                sender,
+                            },
+                        });
+                        fx.push(Effect::EmitPluginHook {
+                            hook_id,
+                            deadline_ms: dl,
+                            event: PluginHookEvent::PlayerChat {
+                                player,
+                                uuid,
+                                username: uname,
+                                message,
+                            },
+                        });
+                        parked = true;
+                    }
+                }
+                self.players.put(player, e2);
+            }
+            if !parked {
+                if let Some(mut e2) = self.players.take(player) {
+                    if let Player::Online(ref mut on) = e2.player {
+                        let mut one = Vec::with_capacity(1);
+                        one.push(raw_frame);
+                        deliver_client_frames(on, &[], one, false, fx);
+                    }
+                    self.players.put(player, e2);
+                }
+            }
+            chi += 1;
+        }
+
+        let want_cmd_hook = (self.last_hook_mask & HOOK_COMMAND_EXECUTE) != 0;
+        let mut ci: usize = 0;
+        'cb_cmd: while ci < pending_cmds.len() {
+            let cmd_line = pending_cmds[ci].0.clone();
+            let raw_frame = pending_cmds[ci].1.clone();
+            let run_proxy = pending_cmds[ci].2;
+            if run_proxy && want_cmd_hook {
+                let hook_id = self.alloc_hook_id();
+                let dl = clock.mono_ms.saturating_add(self.command_timeout_ms());
+                let is_proxy_command = self.is_proxy_command_line(Some(player), cmd_line.as_str());
+                let mut parked = false;
+                if let Some(mut e2) = self.players.take(player) {
+                    if let Player::Online(ref mut on) = e2.player {
+                        if on.data.pending_hooks.len() < MAX_PENDING_ACTION_HOOKS {
+                            let uuid = *on.data.profile.get_id().as_bytes();
+                            let uname = String::from(on.data.profile.get_name());
+                            on.data.pending_hooks.push(PendingActionHook {
+                                hook_id,
+                                deadline_ms: dl,
+                                kind: PendingActionKind::Command {
+                                    raw_frame: raw_frame.clone(),
+                                    command_line: cmd_line.clone(),
+                                },
+                            });
+                            fx.push(Effect::EmitPluginHook {
+                                hook_id,
+                                deadline_ms: dl,
+                                event: PluginHookEvent::CommandExecute {
+                                    player: Some(player),
+                                    console_ticket: None,
+                                    uuid: Some(uuid),
+                                    username: uname,
+                                    command_line: cmd_line.clone(),
+                                    is_proxy_command,
+                                },
+                            });
+                            parked = true;
+                        }
+                    }
+                    self.players.put(player, e2);
+                }
+                if parked {
+                    ci += 1;
+                    continue;
+                }
+            }
+            if run_proxy {
+                self.execute_command_line(
+                    Some(player),
+                    None,
+                    cmd_line.as_str(),
+                    Some(raw_frame),
+                    clock,
+                    fx,
+                );
+            } else if let Some(mut e2) = self.players.take(player) {
+                if let Player::Online(ref mut on) = e2.player {
+                    let mut one = Vec::with_capacity(1);
+                    one.push(raw_frame);
+                    deliver_client_frames(on, &[], one, false, fx);
+                }
+                self.players.put(player, e2);
+            }
+            ci += 1;
+        }
+    }
+
+    pub(crate) fn on_authenticated(
+        &mut self,
+        player: PlayerId,
+        ch: ClientHandshake,
+        clock: Clock,
+        fx: &mut Vec<Effect>,
+    ) {
+        let uuid = ch.profile.get_id();
+        let name = String::from(ch.profile.get_name());
+
+        'au_dup: while let Some(dup_id) = self.registry.find(uuid, name.as_str()) {
+            if !(self.online && self.config.is_online_mode_kick_existing_players()) {
+                if let Some(mut entry) = self.players.take(player) {
+                    let next_p = close_with_disconnect(
+                        player,
+                        ch.version,
+                        Some(ch.compression),
+                        consts::disconnect_reason_logged_in_other(ch.version),
+                        MSG_ALREADY_CONNECTED_PROXY,
+                        clock.mono_ms,
+                        None,
+                        fx,
+                    );
+                    let old_p = core::mem::replace(&mut entry.player, next_p);
+                    let _ = close_player_links(old_p, CloseMode::Abort, fx);
+                    self.players.put(player, entry);
+                }
+                return;
+            }
+            self.registry.remove(dup_id);
+            if let Some(mut old_entry) = self.players.take(dup_id) {
+                let old_vc = match &old_entry.player {
+                    Player::Online(on) => Some((on.data.version, on.data.compression)),
+                    _ => None,
+                };
+                let old_p = core::mem::replace(
+                    &mut old_entry.player,
+                    Player::Closing(Closing {
+                        deadline_ms: u64::MAX,
+                        was_online: None,
+                    }),
+                );
+                let old_remote = old_entry.remote;
+                let was_online = close_player_links(old_p, CloseMode::Graceful, fx);
+                emit_disconnect_now(&self.config, self.last_hook_mask, dup_id, old_remote, was_online, fx);
+                if let Some((ov, ocomp)) = old_vc {
+                    let next_p = close_with_disconnect(
+                        dup_id,
+                        ov,
+                        Some(ocomp),
+                        consts::disconnect_reason_logged_in_other(ov),
+                        MSG_DUPLICATE_LOGIN,
+                        clock.mono_ms,
+                        None,
+                        fx,
+                    );
+                    let dummy = core::mem::replace(&mut old_entry.player, next_p);
+                    let _ = close_player_links(dummy, CloseMode::Abort, fx);
+                }
+                self.players.put(dup_id, old_entry);
+            }
+        }
+
+        if self.registry.contains_id(player) {
+            return;
+        }
+
+        let mut route = build_route(&self.config, &ch.profile);
+        if let Some(ref rt_srv) = ch.reconnect_target {
+            if let Some((_, tr)) = self.lookup_server_any(rt_srv.as_str()) {
+                if tr != Some(Transport::RakNet) {
+                    let mut cands: Vec<String> = Vec::with_capacity(route.candidates.len() + 1);
+                    cands.push(rt_srv.clone());
+                    let mut ri: usize = 0;
+                    'au_rt: while ri < route.candidates.len() {
+                        cands.push(route.candidates[ri].clone());
+                        ri += 1;
+                    }
+                    route = Route::new(cands);
+                }
+            }
+        }
+        let first_target = next_server_with_dyn(
+            &self.config,
+            self.dynamic_servers.as_slice(),
+            &mut route,
+            None,
+            None,
+            None,
+        );
+
+        let mask = self.last_hook_mask;
+        let rp_enabled = self.config.get_resource_packs().enabled;
+        let want_pre_connect = (mask & HOOK_SERVER_PRE_CONNECT) != 0;
+        let want_packs = rp_enabled && !want_pre_connect && (mask & HOOK_PLAYER_RESOURCE_PACKS) != 0;
+        let base_packs = if rp_enabled {
+            match &first_target {
+                Some(t) => self.resolve_pack_plan_for_server(t.name.as_str()),
+                None => Vec::new(),
+            }
+        } else {
+            Vec::new()
+        };
+        if (mask & HOOK_POST_AUTH_MASK) != 0 || want_packs {
+            let hook_id = self.alloc_hook_id();
+            let dl = clock.mono_ms.saturating_add(self.auth_timeout_ms());
+            let default_server = match &first_target {
+                Some(t) => Some(t.name.clone()),
+                None => None,
+            };
+            let (vhost, _, _, _, locale) = extract_client_meta(&ch.profile);
+            if let Some(mut entry) = self.players.take(player) {
+                let remote = entry.remote;
+                let profile_clone = ch.profile.clone();
+                let proto = ch.version;
+                entry.replace_player(
+                    Player::AwaitingPluginLogin(AwaitingPluginLogin {
+                        handshake: ch,
+                        default_server: default_server.clone(),
+                        route,
+                        base_packs: base_packs.clone(),
+                        hook_id,
+                        deadline_ms: dl,
+                    }),
+                    fx,
+                );
+                self.players.put(player, entry);
+                fx.push(Effect::EmitPluginHook {
+                    hook_id,
+                    deadline_ms: dl,
+                    event: PluginHookEvent::PostAuthChain {
+                        player,
+                        remote,
+                        profile: profile_clone,
+                        protocol: proto,
+                        virtual_host: vhost,
+                        default_server,
+                        online_mode: self.online,
+                        is_admin: false,
+                        want_profile: (mask & HOOK_GAME_PROFILE_REQUEST) != 0,
+                        want_permissions: (mask & HOOK_PERMISSIONS_SETUP) != 0,
+                        want_login: (mask & HOOK_LOGIN) != 0,
+                        want_initial_server: (mask & HOOK_PLAYER_CHOOSE_INITIAL_SERVER) != 0,
+                        locale,
+                        want_packs,
+                        base_packs,
+                    },
+                });
+            }
+            return;
+        }
+
+        self.finish_login_connect(player, ch, route, first_target, Vec::new(), None, clock, fx);
+    }
+
+    pub(crate) fn start_switch_by_name(
+        &mut self,
+        player: PlayerId,
+        server_name: &str,
+        clock: Clock,
+        fx: &mut Vec<Effect>,
+    ) {
+        let Some((target, transport)) = self.lookup_server_any(server_name) else {
+            return;
+        };
+        if transport == Some(Transport::RakNet) {
+            if let Some(entry) = self.players.take(player) {
+                if let Player::Online(ref on) = entry.player {
+                    let msg = cant_connect_msg(target.name.as_str(), MSG_RAKNET_UNSUPPORTED);
+                    let frame = encode::encode_text(on.data.version, msg.as_str());
+                    send_client_one(player, Some(on.data.compression), frame, fx);
+                }
+                self.players.put(player, entry);
+            }
+            return;
+        }
+        self.start_switch_to_target(player, target, clock, fx);
+    }
+
+    pub(crate) fn start_switch_to_target(
+        &mut self,
+        player: PlayerId,
+        target: ServerTarget,
+        clock: Clock,
+        fx: &mut Vec<Effect>,
+    ) {
+        let leg_id = self.alloc_leg();
+        let ct_ms = self.connect_timeout_ms();
+        let rt_ms = self.read_timeout_ms();
+        let route_to = self.route_timeout_ms();
+        let Some(mut entry) = self.players.take(player) else {
+            return;
+        };
+        let is_online = match &entry.player {
+            Player::Online(_) => true,
+            _ => false,
+        };
+        if !is_online {
+            self.players.put(player, entry);
+            return;
+        }
+        let old_p = core::mem::replace(
+            &mut entry.player,
+            Player::Closing(Closing {
+                deadline_ms: u64::MAX,
+                was_online: None,
+            }),
+        );
+        match old_p {
+            Player::Online(on) => {
+                let Online { data, link } = on;
+                if link_has_next(&link) {
+                    let frame = encode::encode_text(data.version, MSG_IN_PROGRESS);
+                    send_client_one(player, Some(data.compression), frame, fx);
+                    entry.replace_player(Player::Online(Online { data, link }), fx);
+                    self.players.put(player, entry);
+                    return;
+                }
+                if let Some(cur_srv) = link_current_server(&link) {
+                    if eq_ci(cur_srv.as_bytes(), target.name.as_bytes()) {
+                        let msg = already_connected_msg();
+                        let frame = encode::encode_text(data.version, msg.as_str());
+                        send_client_one(player, Some(data.compression), frame, fx);
+                        entry.replace_player(Player::Online(Online { data, link }), fx);
+                        self.players.put(player, entry);
+                        return;
+                    }
+                }
+                match link {
+                    Link::Linked { cur } => {
+                        let rp_enabled = self.config.get_resource_packs().enabled;
+                        let want_packs = rp_enabled && (self.last_hook_mask & HOOK_PLAYER_RESOURCE_PACKS) != 0;
+                        let want_pre = (self.last_hook_mask & HOOK_SERVER_PRE_CONNECT) != 0;
+                        let cur_name = String::from(cur.leg.server());
+                        if want_pre || want_packs {
+                            let hook_id = endgate_session::PluginHookId(self.next_hook_id);
+                            self.next_hook_id = self.next_hook_id.saturating_add(1);
+                            let dl = clock.mono_ms.saturating_add(route_to);
+                            let tname = target.name.clone();
+                            let meta = crate::handlers::plugin::build_player_hook_meta_parts(
+                                &data,
+                                entry.remote,
+                                Some(cur_name),
+                                self.online,
+                            );
+                            let base_packs = if rp_enabled {
+                                crate::handlers::plugin::resolve_pack_plan_cfg(
+                                    self.config.get_resource_packs(),
+                                    self.pack_catalog.as_slice(),
+                                    tname.as_str(),
+                                )
+                            } else {
+                                Vec::new()
+                            };
+                            let next_link = Link::AwaitingPluginRoute {
+                                cur: Some(cur),
+                                hook_id,
+                                deadline_ms: dl,
+                                kind: RouteHookKind::ServerPreConnect {
+                                    target_server: tname.clone(),
+                                    is_initial: false,
+                                },
+                            };
+                            entry.replace_player(
+                                Player::Online(Online {
+                                    data,
+                                    link: next_link,
+                                }),
+                                fx,
+                            );
+                            self.players.put(player, entry);
+                            fx.push(Effect::EmitPluginHook {
+                                hook_id,
+                                deadline_ms: dl,
+                                event: PluginHookEvent::ServerPreConnect {
+                                    player,
+                                    meta,
+                                    target_server: tname,
+                                    is_initial: false,
+                                    want_packs,
+                                    base_packs,
+                                },
+                            });
+                            return;
+                        }
+                        if rp_enabled && !data.packs_declined {
+                            let desired = crate::handlers::plugin::sanitize_pack_plan_list(
+                                self.pack_catalog.as_slice(),
+                                crate::handlers::plugin::resolve_pack_plan_cfg(
+                                    self.config.get_resource_packs(),
+                                    self.pack_catalog.as_slice(),
+                                    target.name.as_str(),
+                                ),
+                            );
+                            if !pack_plans_equal(desired.as_slice(), data.applied_packs.as_slice()) {
+                                let tname = target.name.clone();
+                                entry.replace_player(
+                                    Player::Online(Online {
+                                        data,
+                                        link: Link::Linked { cur },
+                                    }),
+                                    fx,
+                                );
+                                self.players.put(player, entry);
+                                self.handle_switch_incompatibility(
+                                    player,
+                                    tname,
+                                    Some(cur_name),
+                                    INCOMPAT_RESOURCE_PACKS,
+                                    true,
+                                    String::from("it needs other resource packs than the ones you joined with"),
+                                    clock,
+                                    fx,
+                                );
+                                return;
+                            }
+                        }
+                        let srv_name = target.name.clone();
+                        let leg_ref = open_leg(player, leg_id, target, data.version, ct_ms, fx);
+                        let next_link = Link::Switching {
+                            cur,
+                            next: Pending {
+                                leg: leg_ref,
+                                opened: false,
+                                compression: None,
+                                login_sent: false,
+                                computing_job: None,
+                                deadline_ms: clock
+                                    .mono_ms
+                                    .saturating_add(ct_ms)
+                                    .saturating_add(rt_ms),
+                            },
+                            attempt: Attempt {
+                                server: srv_name,
+                                switching: true,
+                            },
+                        };
+                        entry.replace_player(
+                            Player::Online(Online {
+                                data,
+                                link: next_link,
+                            }),
+                            fx,
+                        );
+                        self.players.put(player, entry);
+                    }
+                    other_link => {
+                        let frame = encode::encode_text(data.version, MSG_IN_PROGRESS);
+                        send_client_one(player, Some(data.compression), frame, fx);
+                        entry.replace_player(
+                            Player::Online(Online {
+                                data,
+                                link: other_link,
+                            }),
+                            fx,
+                        );
+                        self.players.put(player, entry);
+                    }
+                }
+            }
+            other => {
+                let _ = close_player_links(other, CloseMode::Abort, fx);
+                self.players.put(player, entry);
+            }
+        }
+    }
+
+    pub(crate) fn apply_command_actions(
+        &mut self,
+        source_player: Option<PlayerId>,
+        console_ticket: Option<u64>,
+        actions: Vec<CommandAction>,
+        clock: Clock,
+        fx: &mut Vec<Effect>,
+    ) {
+        let mut console_lines: Vec<String> = Vec::new();
+        let mut defer_console_reply = false;
+        let mut i: usize = 0;
+        'ca_l: while i < actions.len() {
+            match &actions[i] {
+                CommandAction::SendMessage(m) => {
+                    if let Some(pid) = source_player {
+                        if let Some(entry) = self.players.take(pid) {
+                            if let Player::Online(ref on) = entry.player {
+                                let frame = encode::encode_text(on.data.version, m.as_str());
+                                send_client_one(pid, Some(on.data.compression), frame, fx);
+                            }
+                            self.players.put(pid, entry);
+                        }
+                    } else {
+                        console_lines.push(m.clone());
+                    }
+                }
+                CommandAction::SwitchPlayer { player, server } => {
+                    if let Some(target_pid) = self.registry.find_by_name(player.as_str()) {
+                        self.start_switch_by_name(target_pid, server.as_str(), clock, fx);
+                    }
+                }
+                CommandAction::ReloadConfig => {
+                    let was_empty = self.reload_waiters.is_empty();
+                    if let Some(pid) = source_player {
+                        self.reload_waiters.push(ReplyTarget::Player(pid));
+                    } else if let Some(ticket) = console_ticket {
+                        self.reload_waiters.push(ReplyTarget::Console(ticket));
+                        defer_console_reply = true;
+                    }
+                    if was_empty {
+                        fx.push(Effect::ReloadConfig);
+                    }
+                }
+                CommandAction::DumpBlackbox => {
+                    if let Some(pid) = source_player {
+                        fx.push(Effect::DumpBlackbox {
+                            player: Some(pid),
+                            console_ticket: None,
+                        });
+                    } else if let Some(ticket) = console_ticket {
+                        defer_console_reply = true;
+                        fx.push(Effect::DumpBlackbox {
+                            player: None,
+                            console_ticket: Some(ticket),
+                        });
+                    }
+                }
+                CommandAction::Shutdown => {
+                    fx.push(Effect::Shutdown);
+                }
+            }
+            i += 1;
+        }
+        if let Some(ticket) = console_ticket {
+            if !defer_console_reply {
+                fx.push(Effect::Reply {
+                    ticket,
+                    lines: console_lines,
+                });
+            }
+        }
+    }
+}

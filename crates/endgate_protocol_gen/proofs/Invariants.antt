@@ -1,0 +1,28 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.endgate_protocol_gen.crate.given use rt-eq_ascii_ci-given, rt-read_list_of-given
+use Rattle.endgate_protocol_gen.specs as specs
+from Rattle.endgate_wire.contracts use bytes-Bytes-read-Hidden
+from RattleGenerated.Prelude use length, ◌-◌, ◌≡◌, ◌≤◌
+
+abbrev pub rt-eq_ascii_ci {𝓁} : rt-eq_ascii_ci-given {𝓁, _}
+rt-eq_ascii_ci = record {
+  ci_scan = λ now.
+    (now.i ≤ length now.args.input.now)
+    × (specs.eq_ascii_ci_from now.args.input.now now.args.lower.now now.i (length now.args.input.now - now.i)
+       ≡ specs.eq_ascii_ci_from now.args.input.now now.args.lower.now 0 (length now.args.input.now));
+  ci_scan-measure = λ now. length now.args.input - now.i;
+}
+
+abbrev pub rt-read_list_of {𝓁} :
+    ⦃the-bytes-Bytes-read : bytes-Bytes-read-Hidden {𝓁}⦄
+    (g : _) → rt-read_list_of-given {𝓁, _} g
+rt-read_list_of _ = record {
+  read_list = λ now.
+    (now.i ≤ now.args.n)
+    × (now.r.old.buf ≡ now.args.r.old.buf)
+    × (now.args.r.old.pos ≤ now.r.old.pos)
+    × (now.r.old.pos ≤ length now.r.old.buf.now);
+  read_list-measure = λ now. now.args.n - now.i;
+}

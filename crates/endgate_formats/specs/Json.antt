@@ -1,0 +1,261 @@
+from Prim.Native.Nat use max, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+pub from Rattle.core.specs.Numbers.F64 use from_bits as f64_from_bits, to_bits as f64_to_bits
+from Rattle.core.specs.Numbers.FloatDigits use binary64, digits_of
+from Rattle.core.specs.Text.Utf8 use encode as utf8_encode
+from Rattle.core.specs.Traits.Cmp use bool_cmp, int_cmp, is_eq, list_eq, nat_cmp
+from Rattle.endgate_formats.types use
+    json-JsonValue as JsonValue,
+    json-JsonValue-Object-pair as JsonPair,
+    json-JsonValue-Object-pair-list as JsonPairList,
+    json-JsonValue-Object-pair-list-view as pair_list_view,
+    json-JsonValue-list as JsonList,
+    json-JsonValue-list-view as json_list_view
+from RattleIeee.Float use Float
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+abbrev pub utf8_of_char : ℕ → List ℕ
+utf8_of_char c = utf8_encode c
+
+abbrev pub is_json_ws : ℕ → Bool
+is_json_ws b = eqb b 32 || eqb b 9 || eqb b 10 || eqb b 13
+
+abbrev pub skip_json_ws_list : List ℕ → List ℕ
+skip_json_ws_list [] = []
+skip_json_ws_list (b ∷ rest) = cond (is_json_ws b) (skip_json_ws_list rest) (b ∷ rest)
+
+abbrev pub json_is_null : JsonValue → Bool
+json_is_null JsonValue.Null = true
+json_is_null _ = false
+
+abbrev pub SpecJson : Type 0
+SpecJson = JsonValue
+
+abbrev pub json_null : JsonValue
+json_null = JsonValue.Null
+
+abbrev pub json_bool : Bool → JsonValue
+json_bool b = JsonValue.Bool b
+
+abbrev pub json_empty_array : JsonValue
+json_empty_array = JsonValue.Array JsonList.json-JsonValue-list-nil
+
+abbrev pub json_empty_object : JsonValue
+json_empty_object = JsonValue.Object JsonPairList.json-JsonValue-Object-pair-list-nil
+
+abbrev pub json_as_bool : JsonValue → Option Bool
+json_as_bool (JsonValue.Bool b) = some b
+json_as_bool _ = none
+
+abbrev pub json_as_i64 : JsonValue → Option ℤ
+json_as_i64 (JsonValue.Int n) = some n
+json_as_i64 (JsonValue.Uint u) = cond (leb u (2 ^ 63 - 1)) (some (pos u)) none
+json_as_i64 _ = none
+
+abbrev pub json_as_u64 : JsonValue → Option ℕ
+json_as_u64 (JsonValue.Uint u) = some u
+json_as_u64 (JsonValue.Int (pos n)) = some n
+json_as_u64 (JsonValue.Int (negsuc _)) = none
+json_as_u64 _ = none
+
+abbrev pub json_as_float_bits : JsonValue → Option ℕ
+json_as_float_bits (JsonValue.FloatBits bits) = some bits
+json_as_float_bits _ = none
+
+abbrev pub json_as_f64 : JsonValue → Option Float
+json_as_f64 (JsonValue.FloatBits bits) = some (f64_from_bits bits)
+json_as_f64 _ = none
+
+abbrev pub json_as_str : JsonValue → Option (List ℕ)
+json_as_str (JsonValue.Str s) = some s
+json_as_str _ = none
+
+abbrev pub json_as_array : JsonValue → Option (List JsonValue)
+json_as_array (JsonValue.Array items) = some (json_list_view items)
+json_as_array _ = none
+
+abbrev pub json_as_object : JsonValue → Option (List (List ℕ × JsonValue))
+json_as_object (JsonValue.Object entries) = some (pair_list_view entries)
+json_as_object _ = none
+
+abbrev pub bytes_eq : List ℕ → List ℕ → Bool
+bytes_eq a b = list_eq (λ x y. is_eq (nat_cmp x y)) a b
+
+abbrev pub assoc_json_get : List (List ℕ × JsonValue) → List ℕ → Option JsonValue
+assoc_json_get [] _ = none
+assoc_json_get (kv ∷ rest) key = cond (bytes_eq kv.0 key) (some kv.1) (assoc_json_get rest key)
+
+abbrev pub json_object_get : JsonValue → List ℕ → Option JsonValue
+json_object_get (JsonValue.Object entries) key = assoc_json_get (pair_list_view entries) key
+json_object_get _ _ = none
+
+abbrev mutual
+  pub json_size : JsonValue → ℕ
+  json_size (JsonValue.Array items) = json_list_size items + 1
+  json_size (JsonValue.Object entries) = json_pairs_size entries + 1
+  json_size _ = 1
+
+  pub json_list_size : JsonList → ℕ
+  json_list_size JsonList.json-JsonValue-list-nil = 0
+  json_list_size (JsonList.json-JsonValue-list-cons v rest) = json_size v + json_list_size rest + 1
+
+  pub json_pair_size : JsonPair → ℕ
+  json_pair_size (JsonPair.json-JsonValue-Object-pair-make _ v) = json_size v + 1
+
+  pub json_pairs_size : JsonPairList → ℕ
+  json_pairs_size JsonPairList.json-JsonValue-Object-pair-list-nil = 0
+  json_pairs_size (JsonPairList.json-JsonValue-Object-pair-list-cons p rest) =
+      json_pair_size p + json_pairs_size rest + 1
+
+abbrev mutual
+  pub json_depth : JsonValue → ℕ
+  json_depth (JsonValue.Array items) = json_list_depth items + 1
+  json_depth (JsonValue.Object entries) = json_pairs_depth entries + 1
+  json_depth _ = 0
+
+  pub json_list_depth : JsonList → ℕ
+  json_list_depth JsonList.json-JsonValue-list-nil = 0
+  json_list_depth (JsonList.json-JsonValue-list-cons v rest) =
+      max (json_depth v) (json_list_depth rest)
+
+  pub json_pair_depth : JsonPair → ℕ
+  json_pair_depth (JsonPair.json-JsonValue-Object-pair-make _ v) = json_depth v
+
+  pub json_pairs_depth : JsonPairList → ℕ
+  json_pairs_depth JsonPairList.json-JsonValue-Object-pair-list-nil = 0
+  json_pairs_depth (JsonPairList.json-JsonValue-Object-pair-list-cons p rest) =
+      max (json_pair_depth p) (json_pairs_depth rest)
+
+abbrev pub json_slice_depth : List JsonValue → ℕ
+json_slice_depth [] = 0
+json_slice_depth (v ∷ rest) = max (json_depth v) (json_slice_depth rest)
+
+abbrev pub json_obj_slice_depth : List (List ℕ × JsonValue) → ℕ
+json_obj_slice_depth [] = 0
+json_obj_slice_depth (kv ∷ rest) = max (json_depth kv.1) (json_obj_slice_depth rest)
+
+abbrev pub hex_lower_byte : ℕ → ℕ
+hex_lower_byte n =
+    let d = n % 16 in
+    cond (ltb d 10) (48 + d) (97 + (d - 10))
+
+abbrev pub encode_nat_fuel : ℕ → ℕ → List ℕ
+encode_nat_fuel zero n = [ 48 + (n % 10) ]
+encode_nat_fuel (suc f) n =
+    cond (ltb n 10) [ 48 + (n % 10) ] (encode_nat_fuel f (n / 10) ++ [ 48 + (n % 10) ])
+
+abbrev pub encode_int_dec : ℤ → List ℕ
+encode_int_dec (pos n) = encode_nat_fuel 20 n
+encode_int_dec (negsuc m) = 45 ∷ encode_nat_fuel 20 (suc m)
+
+abbrev pub encode_f64_digits : Bool → Option (ℕ × ℕ) → List ℕ
+encode_f64_digits _ none = [ 110, 117, 108, 108 ]
+encode_f64_digits is_neg (some dp) =
+    let sign = cond is_neg [ 45 ] [] in
+    let mant = encode_nat_fuel 20 dp.0 in
+    let suffix = cond (eqb dp.1 309) [ 46, 48 ]
+        (cond (ltb dp.1 309) (101 ∷ encode_nat_fuel 20 (309 - dp.1))
+          ([ 101, 45 ] ++ encode_nat_fuel 20 (dp.1 - 309))) in
+    sign ++ mant ++ suffix
+
+abbrev pub encode_f64_bits : ℕ → List ℕ
+encode_f64_bits bits =
+    encode_f64_digits (leb 9223372036854775808 bits) (digits_of binary64 (f64_to_bits (f64_from_bits bits)))
+
+abbrev pub escape_json_byte : ℕ → List ℕ
+escape_json_byte b =
+    cond (eqb b 34) [ 92, 34 ]
+      (cond (eqb b 92) [ 92, 92 ]
+        (cond (eqb b 8) [ 92, 98 ]
+          (cond (eqb b 12) [ 92, 102 ]
+            (cond (eqb b 10) [ 92, 110 ]
+              (cond (eqb b 13) [ 92, 114 ]
+                (cond (eqb b 9) [ 92, 116 ]
+                  (cond (ltb b 32)
+                    [ 92, 117, 48, 48, hex_lower_byte (b / 16), hex_lower_byte (b % 16) ]
+                    [ b ])))))))
+
+abbrev pub escape_json_bytes : List ℕ → List ℕ
+escape_json_bytes [] = []
+escape_json_bytes (b ∷ rest) = escape_json_byte b ++ escape_json_bytes rest
+
+abbrev pub join_comma : List (List ℕ) → List ℕ
+join_comma [] = []
+join_comma (x ∷ []) = x
+join_comma (x ∷ y ∷ rest) = x ++ (44 ∷ join_comma (y ∷ rest))
+
+abbrev mutual
+  pub encode_json : JsonValue → List ℕ
+  encode_json JsonValue.Null = [ 110, 117, 108, 108 ]
+  encode_json (JsonValue.Bool b) = cond b [ 116, 114, 117, 101 ] [ 102, 97, 108, 115, 101 ]
+  encode_json (JsonValue.Int n) = encode_int_dec n
+  encode_json (JsonValue.Uint u) = encode_nat_fuel 20 u
+  encode_json (JsonValue.FloatBits bits) = encode_f64_bits bits
+  encode_json (JsonValue.Str s) = [ 34 ] ++ escape_json_bytes s ++ [ 34 ]
+  encode_json (JsonValue.Array items) = [ 91 ] ++ join_comma (encode_json_list items) ++ [ 93 ]
+  encode_json (JsonValue.Object entries) = [ 123 ] ++ join_comma (encode_json_pairs entries) ++ [ 125 ]
+
+  pub encode_json_list : JsonList → List (List ℕ)
+  encode_json_list JsonList.json-JsonValue-list-nil = []
+  encode_json_list (JsonList.json-JsonValue-list-cons v rest) =
+      encode_json v ∷ encode_json_list rest
+
+  pub encode_json_pair : JsonPair → List ℕ
+  encode_json_pair (JsonPair.json-JsonValue-Object-pair-make k v) =
+      [ 34 ] ++ escape_json_bytes k ++ [ 34, 58 ] ++ encode_json v
+
+  pub encode_json_pairs : JsonPairList → List (List ℕ)
+  encode_json_pairs JsonPairList.json-JsonValue-Object-pair-list-nil = []
+  encode_json_pairs (JsonPairList.json-JsonValue-Object-pair-list-cons p rest) =
+      encode_json_pair p ∷ encode_json_pairs rest
+
+abbrev pub encode_json_slice : List JsonValue → List (List ℕ)
+encode_json_slice [] = []
+encode_json_slice (v ∷ rest) = encode_json v ∷ encode_json_slice rest
+
+abbrev pub encode_json_obj_slice : List (List ℕ × JsonValue) → List (List ℕ)
+encode_json_obj_slice [] = []
+encode_json_obj_slice (kv ∷ rest) =
+    ([ 34 ] ++ escape_json_bytes kv.0 ++ [ 34, 58 ] ++ encode_json kv.1)
+    ∷ encode_json_obj_slice rest
+
+abbrev mutual
+  pub json_eq : JsonValue → JsonValue → Bool
+  json_eq JsonValue.Null JsonValue.Null = true
+  json_eq (JsonValue.Bool a) (JsonValue.Bool b) = is_eq (bool_cmp a b)
+  json_eq (JsonValue.Int a) (JsonValue.Int b) = is_eq (int_cmp a b)
+  json_eq (JsonValue.Uint a) (JsonValue.Uint b) = is_eq (nat_cmp a b)
+  json_eq (JsonValue.FloatBits a) (JsonValue.FloatBits b) = is_eq (nat_cmp a b)
+  json_eq (JsonValue.Str a) (JsonValue.Str b) = bytes_eq a b
+  json_eq (JsonValue.Array a) (JsonValue.Array b) = json_list_eq a b
+  json_eq (JsonValue.Object a) (JsonValue.Object b) = json_pairs_eq a b
+  json_eq _ _ = false
+
+  pub json_list_eq : JsonList → JsonList → Bool
+  json_list_eq JsonList.json-JsonValue-list-nil JsonList.json-JsonValue-list-nil = true
+  json_list_eq (JsonList.json-JsonValue-list-cons x xs) (JsonList.json-JsonValue-list-cons y ys) =
+      json_eq x y && json_list_eq xs ys
+  json_list_eq _ _ = false
+
+  pub json_pair_eq : JsonPair → JsonPair → Bool
+  json_pair_eq (JsonPair.json-JsonValue-Object-pair-make k1 v1) (JsonPair.json-JsonValue-Object-pair-make k2 v2) =
+      bytes_eq k1 k2 && json_eq v1 v2
+
+  pub json_pairs_eq : JsonPairList → JsonPairList → Bool
+  json_pairs_eq JsonPairList.json-JsonValue-Object-pair-list-nil JsonPairList.json-JsonValue-Object-pair-list-nil = true
+  json_pairs_eq (JsonPairList.json-JsonValue-Object-pair-list-cons p ps) (JsonPairList.json-JsonValue-Object-pair-list-cons q qs) =
+      json_pair_eq p q && json_pairs_eq ps qs
+  json_pairs_eq _ _ = false
+
+abbrev pub json_slice_eq : List JsonValue → List JsonValue → Bool
+json_slice_eq [] [] = true
+json_slice_eq (x ∷ xs) (y ∷ ys) = json_eq x y && json_slice_eq xs ys
+json_slice_eq _ _ = false
+
+abbrev pub json_obj_slice_eq : List (List ℕ × JsonValue) → List (List ℕ × JsonValue) → Bool
+json_obj_slice_eq [] [] = true
+json_obj_slice_eq (p ∷ ps) (q ∷ qs) = bytes_eq p.0 q.0 && json_eq p.1 q.1 && json_obj_slice_eq ps qs
+json_obj_slice_eq _ _ = false

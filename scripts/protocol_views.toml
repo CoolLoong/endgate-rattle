@@ -1,0 +1,239 @@
+[packet.RequestNetworkSettingsPacket]
+mode = "full"
+fields = ["client_network_version"]
+
+[packet.LoginPacket]
+mode = "full"
+fields = ["client_network_version", "connection_request"]
+
+[packet.ClientToServerHandshakePacket]
+mode = "full"
+fields = []
+
+[packet.RequestChunkRadiusPacket]
+mode = "full"
+fields = ["chunk_radius", "max_chunk_radius"]
+
+[packet.ClientCacheStatusPacket]
+mode = "full"
+fields = ["enabled"]
+
+[packet.RespawnPacket]
+mode = "full"
+fields = ["pos", "state", "runtime_id"]
+
+[packet.PlayerActionPacket]
+mode = "prefix"
+fields = ["action"]
+
+[packet.CommandRequestPacket]
+mode = "prefix"
+fields = ["command@val_span"]
+
+[packet.PlayerAuthInputPacket]
+mode = "prefix"
+fields = ["pos.x", "pos.z"]
+
+[packet.NetworkSettingsPacket]
+mode = "full"
+fields = ["compression_threshold", "compression_algorithm"]
+
+[packet.ServerToClientHandshakePacket]
+mode = "full"
+fields = ["token"]
+
+[packet.PlayStatusPacket]
+mode = "full"
+fields = ["status"]
+
+[packet.DisconnectPacket]
+mode = "full"
+fields = ["reason", "messages#DisconnectPacketMessages.message"]
+
+[packet.StartGamePacket]
+mode = "full"
+fields = [
+    "entity_id",
+    "runtime_id",
+    "entity_game_type",
+    "pos",
+    "settings.seed@span",
+    "settings.spawn_settings.dimension",
+    "settings.game_type",
+    "settings.game_difficulty",
+    "settings.default_spawn",
+    "settings.time",
+    "settings.rain_level",
+    "settings.lightning_level",
+    "settings.commands_enabled",
+    "settings.game_rules@raw",
+    "settings.experiments.toggles[].name",
+    "settings.experiments.toggles[].enabled",
+    "movement_settings.server_auth_block_breaking",
+    "server_block_type_registry_checksum",
+    "server_enabled_client_side_generation@span",
+    "block_network_ids_are_hashes",
+    "server_configuration_join_info.client_store_entry_point_configuration@raw",
+]
+
+[packet.ResourcePacksInfoPacket]
+mode = "full"
+fields = [
+    "resource_packs[].pack_id_version.id",
+    "resource_packs[].pack_id_version.version.version",
+    "resource_packs[].subpack_name",
+]
+
+[packet.ResourcePackStackPacket]
+mode = "prefix"
+fields = [
+    "texture_pack_required@span",
+    "texture_pack_ids_and_versions@span",
+]
+
+[packet.ResourcePackClientResponsePacket]
+mode = "full"
+fields = [
+    "response@tag",
+    "response#Downloading.downloading_packs",
+]
+
+[packet.ResourcePackChunkRequestPacket]
+mode = "full"
+fields = ["resource_name", "chunk"]
+
+[packet.ResourcePacksReadyForValidationPacket]
+mode = "prefix"
+fields = []
+
+[packet.ItemRegistryPacket]
+mode = "prefix"
+fields = []
+
+[packet.DimensionDataPacket]
+mode = "prefix"
+fields = []
+
+[packet.BiomeDefinitionListPacket]
+mode = "prefix"
+fields = []
+
+[packet.AvailableActorIdentifiersPacket]
+mode = "prefix"
+fields = []
+
+[packet.TransferPacket]
+mode = "full"
+fields = ["destination", "destination_port"]
+
+[packet.PlayerListPacket]
+mode = "full"
+fields = [
+    "entries[]#AddEntry.uuid",
+    "entries[]#RemoveEntry.uuid",
+]
+
+[packet.ServerStoreInfoPacket]
+mode = "full"
+fields = ["client_store_entry_point_configuration@raw"]
+
+[packet.AddActorPacket]
+mode = "prefix"
+fields = ["entity_id"]
+
+[packet.AddPlayerPacket]
+mode = "full"
+fields = ["abilities_data.target_player"]
+
+[packet.AddItemActorPacket]
+mode = "prefix"
+fields = ["id"]
+
+[packet.AddPaintingPacket]
+mode = "prefix"
+fields = ["entity_id"]
+
+[packet.RemoveActorPacket]
+mode = "full"
+fields = ["entity_id"]
+
+[packet.SetActorLinkPacket]
+mode = "full"
+fields = ["link.a", "link.b", "link.type"]
+
+[packet.UpdateClientInputLocksPacket]
+mode = "full"
+fields = ["input_lock_component_data"]
+
+[packet.BossEventPacket]
+mode = "prefix"
+fields = ["boss_id", "event_type"]
+
+[packet.SetDisplayObjectivePacket]
+mode = "prefix"
+fields = ["objective_name"]
+
+[packet.RemoveObjectivePacket]
+mode = "full"
+fields = ["objective_name"]
+
+[packet.SetScorePacket]
+mode = "full"
+fields = [
+    "score_info[]#RemoveScore.scoreboard_id",
+    "score_info[]#ChangePlayerScore.scoreboard_id",
+    "score_info[]#ChangePlayerScore.objective_name",
+    "score_info[]#ChangeEntityScore.scoreboard_id",
+    "score_info[]#ChangeEntityScore.objective_name",
+    "score_info[]#ChangeFakePlayerScore.scoreboard_id",
+    "score_info[]#ChangeFakePlayerScore.objective_name",
+]
+
+[packet.MobEffectPacket]
+mode = "prefix"
+fields = ["runtime_id", "event_id", "effect_id"]
+
+[packet.ContainerOpenPacket]
+mode = "prefix"
+fields = ["container_id", "type"]
+
+[packet.ContainerClosePacket]
+mode = "prefix"
+fields = []
+
+[packet.PrimitiveShapesPacket]
+mode = "full"
+fields = [
+    "shapes[].network_id",
+    "shapes[].shape_type@present",
+]
+
+[packet.LevelChunkPacket]
+mode = "prefix"
+fields = ["pos.x", "pos.z"]
+
+[packet.ChunkRadiusUpdatedPacket]
+mode = "full"
+fields = ["chunk_radius"]
+
+[packet.NetworkChunkPublisherUpdatePacket]
+mode = "prefix"
+fields = ["position.x", "position.z", "radius"]
+
+[packet.SetSpawnPositionPacket]
+mode = "prefix"
+fields = ["spawn_pos_type", "pos.x", "pos.z"]
+
+[packet.ChangeDimensionPacket]
+mode = "prefix"
+fields = ["dimension_id"]
+
+[packet.TextPacket]
+mode = "full"
+classify = false
+fields = [
+    "body@tag",
+    "body#AuthorAndMessage.type",
+    "body#AuthorAndMessage.author",
+    "body#AuthorAndMessage.message",
+]

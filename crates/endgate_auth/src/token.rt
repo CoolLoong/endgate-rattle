@@ -1,0 +1,192 @@
+use crate::jwt::JsonWebToken;
+use crate::request::clone_client_data_object;
+use endgate_crypto::{P384VerifyingKey, Uuid};
+use endgate_formats::JsonValue;
+
+pub const MULTIPLAYER_AUDIENCE: &str = "api://auth-minecraft-services/multiplayer";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuthReject {
+    NotAuthenticated,
+    NoCertificate,
+    InvalidName,
+    ExpiredToken,
+    NotYetValid,
+    HostWithoutKeys,
+    EnvironmentMismatch,
+    BindingMismatch,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuthType {
+    Full,
+    SelfSigned,
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct VerifiedIdentity {
+    pub id: Uuid,
+    pub xuid: String,
+    pub name: String,
+    pub client_key: P384VerifyingKey,
+    pub cpk: String,
+    pub auth_type: AuthType,
+    pub client_data: Vec<(String, JsonValue)>,
+    pub token: JsonWebToken,
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct GameServerToken {
+    xuid: String,
+    display_name: String,
+    client_public_key: String,
+}
+
+fn audience_contains_multiplayer(items: &[JsonValue]) -> bool
+    ensures { result ≡ specs.aud_array_has_multiplayer items.now }
+{
+    let mut i: usize = 0;
+    'aud_scan: while i < items.len() {
+        if items[i].as_str() == Some(MULTIPLAYER_AUDIENCE) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+pub fn is_for_multiplayer(token: &JsonWebToken) -> bool
+    ensures { result ≡ specs.token_has_multiplayer_aud token.now }
+{
+    let Some(aud) = token.claims().get("aud") else {
+        return false;
+    };
+    if aud.as_str() == Some(MULTIPLAYER_AUDIENCE) {
+        return true;
+    }
+    match aud.as_array() {
+        Some(items) => audience_contains_multiplayer(items),
+        None => false,
+    }
+}
+
+impl GameServerToken {
+    pub fn parse(token: &JsonWebToken) -> GameServerToken
+        ensures { result ≡ specs.parse_game_server_token token.now }
+    {
+        GameServerToken {
+            xuid: String::from(token.claim("xid")),
+            display_name: String::from(token.claim("xname")),
+            client_public_key: String::from(token.claim("cpk")),
+        }
+    }
+
+    pub fn get_xuid(&self) -> &str
+        ensures { result.now ≡ self.now.xuid }
+    {
+        self.xuid.as_str()
+    }
+
+    pub fn get_display_name(&self) -> &str
+        ensures { result.now ≡ self.now.display_name }
+    {
+        self.display_name.as_str()
+    }
+
+    pub fn get_client_public_key(&self) -> &str
+        ensures { result.now ≡ self.now.client_public_key }
+    {
+        self.client_public_key.as_str()
+    }
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct GameProfile {
+    pub id: Uuid,
+    pub xuid: String,
+    pub name: String,
+    pub client_data: Vec<(String, JsonValue)>,
+    pub identity_claims: Vec<(String, JsonValue)>,
+    pub client_key: P384VerifyingKey,
+    pub cpk: String,
+}
+
+impl GameProfile {
+    pub fn new(
+        id: Uuid,
+        xuid: String,
+        name: String,
+        client_data: Vec<(String, JsonValue)>,
+        client_key: P384VerifyingKey,
+        cpk: String,
+    ) -> GameProfile
+        ensures {
+            (result.id ≡ id)
+            × (result.xuid ≡ xuid)
+            × (result.name ≡ name)
+            × (result.client_data ≡ client_data)
+            × (result.client_key ≡ client_key)
+            × (result.cpk ≡ cpk)
+        }
+    {
+        GameProfile {
+            id,
+            xuid,
+            name,
+            client_data,
+            identity_claims: Vec::new(),
+            client_key,
+            cpk,
+        }
+    }
+
+    pub fn from_identity(id: &VerifiedIdentity) -> GameProfile
+        ensures {
+            (result.id ≡ id.now.id)
+            × (result.xuid ≡ id.now.xuid)
+            × (result.name ≡ id.now.name)
+            × (result.client_key ≡ id.now.client_key)
+            × (result.cpk ≡ id.now.cpk)
+        }
+    {
+        GameProfile {
+            id: id.id,
+            xuid: id.xuid.clone(),
+            name: id.name.clone(),
+            client_data: id.client_data.clone(),
+            identity_claims: clone_client_data_object(id.token.claims()),
+            client_key: id.client_key,
+            cpk: id.cpk.clone(),
+        }
+    }
+
+    pub const fn get_id(&self) -> Uuid
+        ensures { result ≡ self.now.id }
+    {
+        self.id
+    }
+
+    pub fn get_xuid(&self) -> &str
+        ensures { result.now ≡ self.now.xuid }
+    {
+        self.xuid.as_str()
+    }
+
+    pub fn get_name(&self) -> &str
+        ensures { result.now ≡ self.now.name }
+    {
+        self.name.as_str()
+    }
+
+    pub fn get_client_data(&self) -> &[(String, JsonValue)]
+        ensures { result.now ≡ self.now.client_data }
+    {
+        self.client_data.as_slice()
+    }
+
+    pub fn get_identity_claims(&self) -> &[(String, JsonValue)]
+        ensures { result.now ≡ self.now.identity_claims }
+    {
+        self.identity_claims.as_slice()
+    }
+}

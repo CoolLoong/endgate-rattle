@@ -1,0 +1,763 @@
+#![targets("x86_64-linux")]
+#![total(derives)]
+#![never_panics]
+
+use endgate_formats::{Compression, CompressionAlgorithm, batch, push_u64_dec};
+use endgate_protocol::{
+    ActorRuntimeID, ActorUniqueID, Bytes, EntityMap, PLUGIN_MESSAGE_PACKET_ID, ProtocolVersion,
+    RawPacket, RewriteOutcome, encode, encode_plugin_message_frame, ids, plan_frame_slice,
+    rewrite_frame,
+};
+use endgate_shell::monotonic_now_ns;
+use endgate_testkit::{
+    BackendConfig, CaptureFixture, DIR_C2S, DIR_S2C, TestBackend, TestClient,
+    build_proxy_config_with_control, contains_bytes, load_capture_fixture, make_p384_key,
+    nethernet_ping, read_proc_status_kib, start_proxy_with_capture, write_stdout, write_stdout_u64,
+};
+use std::env;
+use std::fs;
+use std::os::linux;
+use std::thread;
+use std::time::Duration;
+
+const ALPHA_RID: u64 = 1;
+const ALPHA_UID: i64 = -8589934591;
+const ALT_RID: u64 = 7777;
+const ALT_UID: i64 = -7777777;
+const CRAFTING_DATA_PACKET: u32 = 52;
+const FEATURE_REGISTRY_PACKET: u32 = 191;
+
+#[total]
+fn is_static_join_s2c(pid: u32) -> bool {
+    pid == ids::PLAY_STATUS_PACKET
+        || pid == ids::SERVER_TO_CLIENT_HANDSHAKE_PACKET
+        || pid == ids::DISCONNECT_PACKET
+        || pid == ids::RESOURCE_PACKS_INFO_PACKET
+        || pid == ids::RESOURCE_PACK_STACK_PACKET
+        || pid == ids::START_GAME_PACKET
+        || pid == ids::TRANSFER_PACKET
+        || pid == ids::NETWORK_SETTINGS_PACKET
+        || pid == ids::AVAILABLE_ACTOR_IDENTIFIERS_PACKET
+        || pid == ids::BIOME_DEFINITION_LIST_PACKET
+        || pid == ids::ITEM_REGISTRY_PACKET
+        || pid == ids::DIMENSION_DATA_PACKET
+        || pid == ids::AVAILABLE_COMMANDS_PACKET
+        || pid == CRAFTING_DATA_PACKET
+        || pid == FEATURE_REGISTRY_PACKET
+        || pid == ids::CHANGE_DIMENSION_PACKET
+}
+
+#[total]
+fn is_skip_c2s(pid: u32) -> bool {
+    pid == ids::LOGIN_PACKET
+        || pid == ids::CLIENT_TO_SERVER_HANDSHAKE_PACKET
+        || pid == ids::RESOURCE_PACK_CLIENT_RESPONSE_PACKET
+        || pid == ids::REQUEST_NETWORK_SETTINGS_PACKET
+        || pid == ids::DISCONNECT_PACKET
+}
+
+#[partial]
+#[unconfined]
+fn write_kv_u64(k: &str, v: u64) {
+    write_stdout(k);
+    write_stdout_u64(v);
+}
+
+#[partial]
+#[unconfined]
+fn write_mib_per_s(bytes: u64, ns: u64) {
+    if ns == 0 {
+        write_stdout("0.0");
+        return;
+    }
+    let tenths = bytes
+        .saturating_mul(10_000_000_000u64)
+        / (ns.saturating_mul(1_048_576u64).max(1));
+    write_stdout_u64(tenths / 10);
+    write_stdout(".");
+    write_stdout_u64(tenths % 10);
+}
+
+#[partial]
+#[unconfined]
+fn sort_u64(vals: &mut Vec<u64>) {
+    let mut i: usize = 0;
+    while i < vals.len() {
+        let mut j = i.saturating_add(1);
+        while j < vals.len() && i < vals.len() {
+            if vals[j] < vals[i] {
+                let tmp = vals[i];
+                vals[i] = vals[j];
+                vals[j] = tmp;
+            }
+            j = j.saturating_add(1);
+        }
+        i = i.saturating_add(1);
+    }
+}
+
+#[partial]
+#[unconfined]
+fn percentile_u64(sorted: &[u64], num: usize, den: usize) -> u64 {
+    if sorted.is_empty() || den == 0 {
+        return 0;
+    }
+    let idx = sorted.len().saturating_sub(1).saturating_mul(num) / den;
+    if idx < sorted.len() {
+        sorted[idx]
+    } else {
+        sorted[sorted.len() - 1]
+    }
+}
+
+#[partial]
+#[unconfined]
+fn sum_bytes(frames: &[Vec<u8>]) -> u64 {
+    let mut acc: u64 = 0;
+    let mut i: usize = 0;
+    while i < frames.len() {
+        acc = acc.saturating_add(frames[i].len() as u64);
+        i = i.saturating_add(1);
+    }
+    acc
+}
+
+#[partial]
+#[unconfined]
+fn chunk_frames(frames: &[Vec<u8>], max_per_batch: usize) -> Vec<Vec<Vec<u8>>> {
+    let mut out: Vec<Vec<Vec<u8>>> = Vec::new();
+    let step = if max_per_batch == 0 { 1 } else { max_per_batch };
+    let mut i: usize = 0;
+    while i < frames.len() {
+        let rem = frames.len() - i;
+        let take = if rem < step { rem } else { step };
+        let mut group: Vec<Vec<u8>> = Vec::with_capacity(take);
+        let mut j: usize = 0;
+        while j < take && i + j < frames.len() {
+            group.push(frames[i + j].clone());
+            j = j.saturating_add(1);
+        }
+        out.push(group);
+        i = i.saturating_add(take);
+    }
+    out
+}
+
+#[partial]
+#[unconfined]
+fn make_real_start_game(fx: &CaptureFixture, to_rid: u64, to_uid: i64) -> Option<Vec<u8>> {
+    let raw = fx.first_frame(DIR_S2C, ids::START_GAME_PACKET)?;
+    if to_rid == ALPHA_RID && to_uid == ALPHA_UID {
+        return Some(raw);
+    }
+    let v = ProtocolVersion::MAXIMUM_VERSION;
+    let pkt = RawPacket::parse(v, Bytes::from_vec(raw.clone())).ok()?;
+    let map = EntityMap {
+        client_runtime: ActorRuntimeID(to_rid),
+        client_unique: ActorUniqueID(to_uid),
+        server_runtime: ActorRuntimeID(ALPHA_RID),
+        server_unique: ActorUniqueID(ALPHA_UID),
+    };
+    match rewrite_frame(&pkt, &map) {
+        RewriteOutcome::Patched(b) => Some(b.into_vec()),
+        RewriteOutcome::Unchanged => Some(raw),
+        RewriteOutcome::Malformed(_) => None,
+    }
+}
+
+#[partial]
+#[unconfined]
+fn run_ping_burst(proxy_port: u16, count: usize) -> bool {
+    let mut lat_us: Vec<u64> = Vec::with_capacity(count);
+    let mut ok_n: usize = 0;
+    let t0 = monotonic_now_ns();
+    let mut i: usize = 0;
+    while i < count {
+        let p0 = monotonic_now_ns();
+        match nethernet_ping("127.0.0.1", proxy_port, 2000) {
+            Some(sp) => {
+                if sp.description == "PluginStressMOTD" && sp.players.max == 999 {
+                    ok_n = ok_n.saturating_add(1);
+                    lat_us.push(monotonic_now_ns().saturating_sub(p0) / 1000);
+                }
+            }
+            None => {}
+        }
+        i = i.saturating_add(1);
+    }
+    let dt_ns = monotonic_now_ns().saturating_sub(t0);
+    sort_u64(&mut lat_us);
+    let qps = if dt_ns > 0 {
+        (ok_n as u64).saturating_mul(1_000_000_000u64) / dt_ns
+    } else {
+        0
+    };
+    write_kv_u64("  pings=", ok_n as u64);
+    write_kv_u64("/", count as u64);
+    write_kv_u64(" qps=", qps);
+    write_kv_u64(" p50_us=", percentile_u64(lat_us.as_slice(), 50, 100));
+    write_kv_u64(" p95_us=", percentile_u64(lat_us.as_slice(), 95, 100));
+    write_kv_u64(" p99_us=", percentile_u64(lat_us.as_slice(), 99, 100));
+    write_stdout("\n");
+    ok_n == count
+}
+
+#[partial]
+#[unconfined]
+fn run_switched_flood(
+    fx: &CaptureFixture,
+    proxy_port: u16,
+    hub: &TestBackend,
+    n_clients: usize,
+    rounds: usize,
+) -> bool {
+    let v = ProtocolVersion::MAXIMUM_VERSION;
+    let comp = Some(Compression::new(CompressionAlgorithm::Zlib, 256, -1));
+    let mut clients: Vec<TestClient> = Vec::with_capacity(n_clients);
+    let mut ci: usize = 0;
+    while ci < n_clients {
+        let mut name = String::from("PBot");
+        push_u64_dec(&mut name, (ci as u64).saturating_add(1));
+        let Some(mut cli) = TestClient::connect(
+            proxy_port,
+            name.as_str(),
+            0x20u8.wrapping_add((ci & 0xff) as u8),
+            0x70u8.wrapping_add((ci & 0xff) as u8),
+            (ci as u64).saturating_add(500),
+        ) else {
+            break;
+        };
+        if cli.switch_server("hub", hub, "SW_P_OK").is_none() {
+            cli.close();
+            break;
+        }
+        clients.push(cli);
+        ci = ci.saturating_add(1);
+    }
+
+    let mut gp_s2c: Vec<Vec<u8>> = Vec::new();
+    let mut gp_c2s: Vec<Vec<u8>> = Vec::new();
+    let mut fi: usize = 0;
+    while fi < fx.frames.len() {
+        let f = &fx.frames[fi];
+        match f.dir {
+            DIR_S2C if !is_static_join_s2c(f.packet_id) => gp_s2c.push(f.raw_frame.clone()),
+            DIR_C2S if !is_skip_c2s(f.packet_id) => {
+                if !(f.packet_id == ids::COMMAND_REQUEST_PACKET
+                    && contains_bytes(f.raw_frame.as_slice(), b"server"))
+                {
+                    gp_c2s.push(f.raw_frame.clone());
+                }
+            }
+            _ => {}
+        }
+        fi = fi.saturating_add(1);
+    }
+
+    let s2c_batches_raw = chunk_frames(gp_s2c.as_slice(), 8);
+    let mut s2c_wire: Vec<Vec<u8>> = Vec::with_capacity(s2c_batches_raw.len());
+    let mut bi: usize = 0;
+    while bi < s2c_batches_raw.len() {
+        if let Ok(w) = batch::encode(s2c_batches_raw[bi].as_slice(), comp) {
+            s2c_wire.push(w);
+        }
+        bi = bi.saturating_add(1);
+    }
+    let c2s_batches_raw = chunk_frames(gp_c2s.as_slice(), 4);
+    let mut c2s_wire: Vec<Vec<u8>> = Vec::with_capacity(c2s_batches_raw.len());
+    let mut bi2: usize = 0;
+    while bi2 < c2s_batches_raw.len() {
+        if let Ok(w) = batch::encode(c2s_batches_raw[bi2].as_slice(), comp) {
+            c2s_wire.push(w);
+        }
+        bi2 = bi2.saturating_add(1);
+    }
+
+    let sentinel_str = "PSTRESS_ROUND_DONE";
+    let sentinel_wire = match batch::encode(&[encode::encode_text(v, sentinel_str).into_vec()], comp)
+    {
+        Ok(w) => w,
+        Err(_) => Vec::new(),
+    };
+
+    let s2c_raw_per_round = sum_bytes(gp_s2c.as_slice());
+    let c2s_raw_per_round = sum_bytes(gp_c2s.as_slice());
+    let c2s_base_rx = hub.rx_frame_count();
+
+    let mut rtt_us: Vec<u64> = Vec::with_capacity(rounds);
+    let mut total_s2c_frames: u64 = 0;
+    let mut disconnects: u64 = 0;
+
+    let flood_start = monotonic_now_ns();
+    let mut round: usize = 0;
+    while round < rounds {
+        let r0 = monotonic_now_ns();
+        let mut wi: usize = 0;
+        while wi < s2c_wire.len() {
+            hub.broadcast_wire_batch(s2c_wire[wi].clone());
+            wi = wi.saturating_add(1);
+        }
+        hub.broadcast_wire_batch(sentinel_wire.clone());
+
+        let mut ci2: usize = 0;
+        while ci2 < clients.len() {
+            let mut cw: usize = 0;
+            while cw < c2s_wire.len() && ci2 < clients.len() {
+                clients[ci2].send_wire_batch(c2s_wire[cw].clone());
+                cw = cw.saturating_add(1);
+            }
+            ci2 = ci2.saturating_add(1);
+        }
+
+        let mut done_flags: Vec<bool> = Vec::with_capacity(clients.len());
+        let mut di: usize = 0;
+        while di < clients.len() {
+            done_flags.push(false);
+            di = di.saturating_add(1);
+        }
+        let mut done_count: usize = 0;
+        let mut spins: usize = 0;
+        while done_count < clients.len() && spins < 10000 {
+            spins = spins.saturating_add(1);
+            let mut k: usize = 0;
+            while k < clients.len() && k < done_flags.len() {
+                let (alive, got_n, hit) = clients[k].pump_decoded_count(sentinel_str.as_bytes());
+                total_s2c_frames = total_s2c_frames.saturating_add(got_n as u64);
+                if !alive && !done_flags[k] {
+                    done_flags[k] = true;
+                    done_count = done_count.saturating_add(1);
+                    disconnects = disconnects.saturating_add(1);
+                } else if hit && !done_flags[k] {
+                    done_flags[k] = true;
+                    done_count = done_count.saturating_add(1);
+                }
+                k = k.saturating_add(1);
+            }
+            if done_count < clients.len() {
+                let _ = thread::try_sleep(Duration::from_millis(1));
+            }
+        }
+        rtt_us.push(monotonic_now_ns().saturating_sub(r0) / 1000);
+        round = round.saturating_add(1);
+    }
+    let flood_ns = monotonic_now_ns().saturating_sub(flood_start);
+    let total_c2s_frames = hub.rx_frame_count().saturating_sub(c2s_base_rx) as u64;
+    let total_frames = total_s2c_frames.saturating_add(total_c2s_frames);
+    let total_raw = (s2c_raw_per_round.saturating_add(c2s_raw_per_round))
+        .saturating_mul(clients.len() as u64)
+        .saturating_mul(rounds as u64);
+    let fps = if flood_ns > 0 {
+        total_frames.saturating_mul(1_000_000_000u64) / flood_ns
+    } else {
+        0
+    };
+    let rss_kib = read_proc_status_kib("VmRSS:");
+    let hwm_kib = read_proc_status_kib("VmHWM:");
+
+    let mut close_i: usize = 0;
+    while close_i < clients.len() {
+        clients[close_i].close();
+        close_i = close_i.saturating_add(1);
+    }
+
+    sort_u64(&mut rtt_us);
+    write_kv_u64("  clients=", clients.len() as u64);
+    write_kv_u64(" rounds=", rounds as u64);
+    write_kv_u64(" s2c_frames=", total_s2c_frames);
+    write_kv_u64(" c2s_frames=", total_c2s_frames);
+    write_kv_u64(" total_fps=", fps);
+    write_stdout(" raw_mib_s=");
+    write_mib_per_s(total_raw, flood_ns);
+    write_kv_u64(" round_p50_ms=", percentile_u64(rtt_us.as_slice(), 50, 100) / 1000);
+    write_kv_u64(" p95_ms=", percentile_u64(rtt_us.as_slice(), 95, 100) / 1000);
+    write_kv_u64(" p99_ms=", percentile_u64(rtt_us.as_slice(), 99, 100) / 1000);
+    write_kv_u64(" rss_kib=", rss_kib);
+    write_kv_u64(" hwm_kib=", hwm_kib);
+    write_kv_u64(" disc=", disconnects);
+    write_stdout("\n");
+
+    clients.len() == n_clients && disconnects == 0 && total_s2c_frames > 0
+}
+
+#[partial]
+#[unconfined]
+fn run_join_switch_churn(proxy_port: u16, hub: &TestBackend, cycles: usize) -> bool {
+    let mut join_us: Vec<u64> = Vec::with_capacity(cycles);
+    let mut sw_us: Vec<u64> = Vec::with_capacity(cycles);
+    let mut ok_n: usize = 0;
+    let mut cmd_injected_n: usize = 0;
+    let t_all = monotonic_now_ns();
+    let mut i: usize = 0;
+    while i < cycles {
+        let mut name = String::from("PChurn");
+        push_u64_dec(&mut name, (i as u64).saturating_add(1));
+        let j0 = monotonic_now_ns();
+        let Some(mut cli) = TestClient::connect(
+            proxy_port,
+            name.as_str(),
+            0xa0u8.wrapping_add((i & 0xff) as u8),
+            0xc0u8.wrapping_add((i & 0xff) as u8),
+            (i as u64).saturating_add(900),
+        ) else {
+            break;
+        };
+        let j_dt = monotonic_now_ns().saturating_sub(j0) / 1000;
+        let mut has_plugin_cmd = false;
+        let mut ji: usize = 0;
+        while ji < cli.join_frames.len() {
+            if contains_bytes(cli.join_frames[ji].as_slice(), b"pstress") {
+                has_plugin_cmd = true;
+                break;
+            }
+            ji = ji.saturating_add(1);
+        }
+        if has_plugin_cmd {
+            cmd_injected_n = cmd_injected_n.saturating_add(1);
+        }
+        let s0 = monotonic_now_ns();
+        let switched = cli.switch_server("hub", hub, "CHURN_SW_OK").is_some();
+        let s_dt = monotonic_now_ns().saturating_sub(s0) / 1000;
+        cli.close();
+        if !switched {
+            break;
+        }
+        join_us.push(j_dt);
+        sw_us.push(s_dt);
+        ok_n = ok_n.saturating_add(1);
+        i = i.saturating_add(1);
+    }
+    let dt_ms = monotonic_now_ns().saturating_sub(t_all) / 1_000_000;
+    sort_u64(&mut join_us);
+    sort_u64(&mut sw_us);
+    write_kv_u64("  cycles=", ok_n as u64);
+    write_kv_u64("/", cycles as u64);
+    write_kv_u64(" plugin_cmd_injected=", cmd_injected_n as u64);
+    write_kv_u64(" total_ms=", dt_ms);
+    write_kv_u64(" join_p50_ms=", percentile_u64(join_us.as_slice(), 50, 100) / 1000);
+    write_kv_u64(" sw_p50_ms=", percentile_u64(sw_us.as_slice(), 50, 100) / 1000);
+    write_kv_u64(" sw_p95_ms=", percentile_u64(sw_us.as_slice(), 95, 100) / 1000);
+    write_stdout("\n");
+    ok_n == cycles && cmd_injected_n == cycles
+}
+
+#[partial]
+#[unconfined]
+fn run_giant_burst(fx: &CaptureFixture, proxy_port: u16, hub: &TestBackend, bursts: usize) -> bool {
+    let v = ProtocolVersion::MAXIMUM_VERSION;
+    let comp = Some(Compression::new(CompressionAlgorithm::Zlib, 256, -1));
+    let Some(mut cli) = TestClient::connect(proxy_port, "PGiantBot", 0xe1, 0xe2, 1500) else {
+        return false;
+    };
+    if cli.switch_server("hub", hub, "GIANT_SW_OK").is_none() {
+        cli.close();
+        return false;
+    }
+    let giant_pids = [
+        CRAFTING_DATA_PACKET,
+        ids::AVAILABLE_COMMANDS_PACKET,
+        FEATURE_REGISTRY_PACKET,
+    ];
+    let mut giant_wire: Vec<Vec<u8>> = Vec::new();
+    let mut burst_raw_bytes: u64 = 0;
+    let mut gi: usize = 0;
+    while gi < giant_pids.len() {
+        if let Some(fr) = fx.first_frame(DIR_S2C, giant_pids[gi]) {
+            burst_raw_bytes = burst_raw_bytes.saturating_add(fr.len() as u64);
+            if let Ok(w) = batch::encode(&[fr], comp) {
+                giant_wire.push(w);
+            }
+        }
+        gi = gi.saturating_add(1);
+    }
+    let sentinel = "PGIANT_DONE";
+    let sent_wire = match batch::encode(&[encode::encode_text(v, sentinel).into_vec()], comp) {
+        Ok(w) => w,
+        Err(_) => Vec::new(),
+    };
+    let mut lat_us: Vec<u64> = Vec::with_capacity(bursts);
+    let mut ok_bursts: usize = 0;
+    let t0 = monotonic_now_ns();
+    let mut bi: usize = 0;
+    while bi < bursts {
+        let b0 = monotonic_now_ns();
+        let mut wi: usize = 0;
+        while wi < giant_wire.len() {
+            hub.broadcast_wire_batch(giant_wire[wi].clone());
+            wi = wi.saturating_add(1);
+        }
+        hub.broadcast_wire_batch(sent_wire.clone());
+        let mut hit = false;
+        let mut spins: usize = 0;
+        while !hit && spins < 8000 {
+            spins = spins.saturating_add(1);
+            let (alive, _n, h) = cli.pump_decoded_count(sentinel.as_bytes());
+            if !alive {
+                break;
+            }
+            if h {
+                hit = true;
+            } else {
+                let _ = thread::try_sleep(Duration::from_millis(1));
+            }
+        }
+        if hit {
+            ok_bursts = ok_bursts.saturating_add(1);
+            lat_us.push(monotonic_now_ns().saturating_sub(b0) / 1000);
+        } else {
+            break;
+        }
+        bi = bi.saturating_add(1);
+    }
+    let dt_ns = monotonic_now_ns().saturating_sub(t0);
+    let rss_kib = read_proc_status_kib("VmRSS:");
+    let hwm_kib = read_proc_status_kib("VmHWM:");
+    cli.close();
+
+    sort_u64(&mut lat_us);
+    let total_raw = burst_raw_bytes.saturating_mul(ok_bursts as u64);
+    write_kv_u64("  bursts=", ok_bursts as u64);
+    write_kv_u64("/", bursts as u64);
+    write_kv_u64(" burst_kib=", burst_raw_bytes / 1024);
+    write_stdout(" raw_mib_s=");
+    write_mib_per_s(total_raw, dt_ns);
+    write_kv_u64(" p50_ms=", percentile_u64(lat_us.as_slice(), 50, 100) / 1000);
+    write_kv_u64(" p95_ms=", percentile_u64(lat_us.as_slice(), 95, 100) / 1000);
+    write_kv_u64(" rss_kib=", rss_kib);
+    write_kv_u64(" hwm_kib=", hwm_kib);
+    write_stdout("\n");
+    ok_bursts == bursts
+}
+
+#[partial]
+#[unconfined]
+fn run_plugin_msg_isolation_check(
+    proxy_port: u16,
+    lobby: &TestBackend,
+    vanilla: &TestBackend,
+) -> bool {
+    let Some(mut cli) = TestClient::connect(proxy_port, "PGuard", 0x71, 0x72, 777) else {
+        write_stdout("FAIL PGuard connect\n");
+        return false;
+    };
+    let mut leaked_1023 = false;
+    let mut ji: usize = 0;
+    while ji < cli.join_frames.len() {
+        if let Ok(plan) =
+            plan_frame_slice(ProtocolVersion::MAXIMUM_VERSION, cli.join_frames[ji].as_slice())
+        {
+            if plan.id == PLUGIN_MESSAGE_PACKET_ID {
+                leaked_1023 = true;
+            }
+        }
+        ji = ji.saturating_add(1);
+    }
+    let forged = encode_plugin_message_frame("coop:forged", b"spoofed-by-client").into_vec();
+    cli.send_raw(forged);
+    let sentinel = encode::encode_text(ProtocolVersion::MAXIMUM_VERSION, "GUARD_PING").into_vec();
+    cli.send_raw(sentinel);
+    let mut spins: usize = 0;
+    while spins < 80 {
+        spins = spins.saturating_add(1);
+        let _ = cli.pump();
+        let inbox = cli.drain_inbox();
+        let mut ii: usize = 0;
+        while ii < inbox.len() {
+            if let Ok(plan) =
+                plan_frame_slice(ProtocolVersion::MAXIMUM_VERSION, inbox[ii].as_slice())
+            {
+                if plan.id == PLUGIN_MESSAGE_PACKET_ID {
+                    leaked_1023 = true;
+                }
+            }
+            ii = ii.saturating_add(1);
+        }
+        let _ = thread::try_sleep(Duration::from_millis(2));
+    }
+    let switched_vanilla = cli.switch_server("vanilla", vanilla, "VANILLA_OK").is_some();
+    let _ = thread::try_sleep(Duration::from_millis(80));
+    let _ = cli.pump();
+    let inbox = cli.drain_inbox();
+    let mut ii: usize = 0;
+    while ii < inbox.len() {
+        if let Ok(plan) =
+            plan_frame_slice(ProtocolVersion::MAXIMUM_VERSION, inbox[ii].as_slice())
+        {
+            if plan.id == PLUGIN_MESSAGE_PACKET_ID {
+                leaked_1023 = true;
+            }
+        }
+        ii = ii.saturating_add(1);
+    }
+    cli.close();
+    let forged_count = lobby.forged_plugin_msg_count();
+    let vanilla_pm = vanilla.plugin_msg_rx_count();
+    write_kv_u64("  leaked_1023=", if leaked_1023 { 1 } else { 0 });
+    write_kv_u64(" forged_rx=", forged_count as u64);
+    write_kv_u64(" vanilla_pm_rx=", vanilla_pm as u64);
+    write_kv_u64(" lobby_pm_rx=", lobby.plugin_msg_rx_count() as u64);
+    write_stdout("\n");
+    !leaked_1023 && forged_count == 0 && vanilla_pm == 0 && switched_vanilla
+}
+
+#[partial]
+#[unconfined]
+fn main() {
+    if env::var("ENDGATE_PLUGIN_SOCKET").is_err() {
+        write_stdout("FAIL missing ENDGATE_PLUGIN_SOCKET\n");
+        linux::exit_group(1);
+    }
+    let Ok(ready_file) = env::var("ENDGATE_READY_FILE") else {
+        write_stdout("FAIL missing ENDGATE_READY_FILE\n");
+        linux::exit_group(1);
+    };
+    let Some(fx) = load_capture_fixture() else {
+        write_stdout("FAIL load_capture_fixture\n");
+        linux::exit_group(1);
+    };
+
+    let Some(sk1) = make_p384_key(0x31) else {
+        linux::exit_group(1);
+    };
+    let Some(sk2) = make_p384_key(0x32) else {
+        linux::exit_group(1);
+    };
+    let Some(sk3) = make_p384_key(0x33) else {
+        linux::exit_group(1);
+    };
+    let item_reg = fx.first_frame(DIR_S2C, ids::ITEM_REGISTRY_PACKET);
+    let dim_data = fx.first_frame(DIR_S2C, ids::DIMENSION_DATA_PACKET);
+    let cmd_raw = fx.first_frame(DIR_S2C, ids::AVAILABLE_COMMANDS_PACKET);
+
+    let mut lobby_cfg = BackendConfig::simple("lobby", sk1, ALT_RID, ALT_UID, 0, 0x33);
+    lobby_cfg.echo_text = false;
+    lobby_cfg.record_inbox = false;
+    lobby_cfg.enable_plugin_bridge = true;
+    lobby_cfg.start_game_raw = make_real_start_game(&fx, ALT_RID, ALT_UID);
+    lobby_cfg.item_registry_raw = item_reg.clone();
+    lobby_cfg.commands_raw = cmd_raw.clone();
+    if let Some(ref dd) = dim_data {
+        lobby_cfg.extra_join_raw.push(dd.clone());
+    }
+
+    let mut hub_cfg = BackendConfig::simple("hub", sk2, ALPHA_RID, ALPHA_UID, 0, 0x34);
+    hub_cfg.echo_text = false;
+    hub_cfg.record_inbox = false;
+    hub_cfg.enable_plugin_bridge = true;
+    hub_cfg.start_game_raw = make_real_start_game(&fx, ALPHA_RID, ALPHA_UID);
+    hub_cfg.item_registry_raw = item_reg.clone();
+    hub_cfg.commands_raw = cmd_raw.clone();
+    if let Some(ref dd) = dim_data {
+        hub_cfg.extra_join_raw.push(dd.clone());
+    }
+
+    let mut vanilla_cfg = BackendConfig::simple("vanilla", sk3, ALT_RID, ALT_UID, 0, 0x35);
+    vanilla_cfg.echo_text = false;
+    vanilla_cfg.record_inbox = false;
+    vanilla_cfg.enable_plugin_bridge = false;
+    vanilla_cfg.start_game_raw = make_real_start_game(&fx, ALT_RID, ALT_UID);
+    vanilla_cfg.item_registry_raw = item_reg;
+    vanilla_cfg.commands_raw = cmd_raw;
+    if let Some(dd) = dim_data {
+        vanilla_cfg.extra_join_raw.push(dd);
+    }
+
+    let Some(mut lobby) = TestBackend::start(lobby_cfg) else {
+        write_stdout("FAIL start lobby\n");
+        linux::exit_group(1);
+    };
+    let Some(mut hub) = TestBackend::start(hub_cfg) else {
+        lobby.shutdown();
+        write_stdout("FAIL start hub\n");
+        linux::exit_group(1);
+    };
+    let Some(mut vanilla) = TestBackend::start(vanilla_cfg) else {
+        lobby.shutdown();
+        hub.shutdown();
+        write_stdout("FAIL start vanilla\n");
+        linux::exit_group(1);
+    };
+
+    let Some(pcfg) = build_proxy_config_with_control(
+        "DefaultStressMOTD",
+        &[
+            ("lobby", lobby.addr.port()),
+            ("hub", hub.addr.port()),
+            ("vanilla", vanilla.addr.port()),
+        ],
+    ) else {
+        lobby.shutdown();
+        hub.shutdown();
+        vanilla.shutdown();
+        write_stdout("FAIL build_proxy_config_with_control\n");
+        linux::exit_group(1);
+    };
+    let Some((proxy, log)) = start_proxy_with_capture(pcfg, 0x35, "plugin_stress") else {
+        lobby.shutdown();
+        hub.shutdown();
+        vanilla.shutdown();
+        write_stdout("FAIL start_proxy_with_capture\n");
+        linux::exit_group(1);
+    };
+
+    let proxy_port = proxy.local_addr().port();
+    let mut proxy_ready_path = ready_file.clone();
+    proxy_ready_path.push_str(".proxy");
+    let mut port_text = String::new();
+    push_u64_dec(&mut port_text, proxy_port as u64);
+    let _ = fs::write(proxy_ready_path.as_str(), port_text.as_bytes());
+
+    let mut waited: usize = 0;
+    let mut plugins_ready = false;
+    while waited < 3000 {
+        if fs::metadata(ready_file.as_str()).is_ok() {
+            plugins_ready = true;
+            break;
+        }
+        let _ = thread::try_sleep(Duration::from_millis(10));
+        waited = waited.saturating_add(1);
+    }
+    if !plugins_ready {
+        proxy.shutdown();
+        lobby.shutdown();
+        hub.shutdown();
+        vanilla.shutdown();
+        write_stdout("FAIL wait plugins ready\n");
+        linux::exit_group(1);
+    }
+
+    write_stdout("=== LIVE PLUGIN + PLAYER-CHANNEL (1023) STRESS (REAL BDS 1.26.71 FIXTURE) ===\n");
+    write_stdout("[1] ProxyPingEvent Burst (live dynamic MOTD)\n");
+    let ok_ping = run_ping_burst(proxy_port, 50);
+
+    write_stdout("[1B] Player-Channel 1023 Isolation (client drop, S2C hide, vanilla safety)\n");
+    let ok_iso = run_plugin_msg_isolation_check(proxy_port, &lobby, &vanilla);
+
+    write_stdout("[2] 16-Client Switched Flood + Active Plugins & Player-Channel 1023 Messaging\n");
+    let ok_flood = run_switched_flood(&fx, proxy_port, &hub, 16, 8);
+
+    write_stdout("[3] 8-Cycle Join + Plugin Command Injection + Switch Churn\n");
+    let ok_churn = run_join_switch_churn(proxy_port, &hub, 8);
+
+    write_stdout("[4] Giant Packet Burst (6x 1.58MiB under Active Plugins)\n");
+    let ok_giant = run_giant_burst(&fx, proxy_port, &hub, 6);
+
+    let _ = thread::try_sleep(Duration::from_millis(150));
+    let malformed = log.has_malformed();
+    let forged_total = lobby
+        .forged_plugin_msg_count()
+        .saturating_add(hub.forged_plugin_msg_count())
+        .saturating_add(vanilla.forged_plugin_msg_count());
+    let pm_rx_total = lobby
+        .plugin_msg_rx_count()
+        .saturating_add(hub.plugin_msg_rx_count());
+    proxy.shutdown();
+    lobby.shutdown();
+    hub.shutdown();
+    vanilla.shutdown();
+
+    if !(ok_ping && ok_iso && ok_flood && ok_churn && ok_giant && !malformed && forged_total == 0 && pm_rx_total >= 50) {
+        write_stdout("RATTLE_PLUGIN_STRESS_FAILED\n");
+        linux::exit_group(1);
+    }
+    write_stdout("RATTLE_PLUGIN_STRESS_OK\n");
+}

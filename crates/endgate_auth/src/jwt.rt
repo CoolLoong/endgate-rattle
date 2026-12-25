@@ -1,0 +1,281 @@
+use core::str;
+use endgate_crypto::{P384SigningKey, P384VerifyingKey, decode_url_safe, encode_url_safe_no_pad, sign_es384, verify_es384};
+use endgate_formats::{JsonValue, parse_json, to_json_string};
+
+pub const ES384: &str = "ES384";
+pub const DEFAULT_MAX_JWT_SIZE: usize = 64 * 1024;
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct JsonWebToken {
+    header: JsonValue,
+    claims: JsonValue,
+    signing_input: String,
+    signature: Vec<u8>,
+}
+
+fn find_dot(bytes: &[u8]) -> Option<usize>
+    ensures exact { result ≡ specs.find_byte_in bytes.now 46 0 }
+    ensures found {
+        (idx : ℕ) → result ≡ Some idx →
+        (idx < length bytes.now) × (specs.byte_at bytes.now idx ≡ 46)
+    }
+{
+    let mut i: usize = 0;
+    'dot_scan: while i < bytes.len() {
+        if bytes[i] == 46 {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn split_at_ascii<'a>(s: &'a str, idx: usize) -> (&'a str, &'a str)
+    requires {
+        (idx < length s.now)
+        × (specs.byte_at s.now idx < 0x80)
+    }
+    ensures {
+        (result.0.now ≡ take idx s.now)
+        × (result.1.now ≡ drop (idx + 1) s.now)
+    }
+{
+    let (front, tail) = s.split_at(idx);
+    let _ = tail.is_char_boundary(0);
+    let (_, rest) = tail.split_at(1);
+    (front, rest)
+}
+
+fn strip_trailing_eq<'a>(s: &'a str) -> &'a str
+    ensures { result.now ≡ specs.strip_trailing_eq s.now }
+{
+    let _ = s.is_char_boundary(0);
+    let bytes = s.as_bytes();
+    let mut end: usize = bytes.len();
+    'eq_trim: while end > 0 && bytes[end - 1] == 61 {
+        end -= 1;
+    }
+    let (prefix, _) = s.split_at(end);
+    prefix
+}
+
+fn split_jwt_three<'a>(token: &'a str) -> Option<(&'a str, &'a str, &'a str)>
+    ensures {
+        elim result [
+          | Some parts ↦ specs.split_jwt_three token.now ≡ Some (parts.0.now, parts.1.now, parts.2.now)
+          | None ↦ specs.split_jwt_three token.now ≡ None
+        ]
+    }
+{
+    let Some(d1) = find_dot(token.as_bytes()) else {
+        return None;
+    };
+    let (header_part, after_d1) = split_at_ascii(token, d1);
+    let Some(d2) = find_dot(after_d1.as_bytes()) else {
+        return None;
+    };
+    let (claims_part, sig_part) = split_at_ascii(after_d1, d2);
+    if find_dot(sig_part.as_bytes()).is_some() {
+        return None;
+    }
+    Some((header_part, claims_part, sig_part))
+}
+
+fn decode_jwt_json_object(part: &str) -> Option<JsonValue>
+    ensures {
+        elim result [
+          | Some v ↦
+              (specs.json_is_object v ≡ true)
+              × ((raw : List ℕ) × (specs.decode_url_safe (specs.strip_trailing_eq part.now) ≡ Some raw))
+          | None ↦ ⊤
+        ]
+    }
+{
+    let cleaned = strip_trailing_eq(part);
+    let Some(bytes) = decode_url_safe(cleaned) else {
+        return None;
+    };
+    let Ok(text) = str::from_utf8(bytes.as_slice()) else {
+        return None;
+    };
+    let Ok(val) = parse_json(text) else {
+        return None;
+    };
+    match val {
+        JsonValue::Object(_) => Some(val),
+        _ => None,
+    }
+}
+
+impl JsonWebToken {
+    pub fn decode(token: &str, max_size: usize) -> Option<JsonWebToken>
+        ensures {
+            elim result [
+              | Some jwt ↦
+                  (length token.now ≤ max_size)
+                  × (specs.json_is_object jwt.header ≡ true)
+                  × (specs.json_is_object jwt.claims ≡ true)
+                  × ((p0 : List ℕ) × (p1 : List ℕ) × (p2 : List ℕ)
+                     × (specs.split_jwt_three token.now ≡ Some (p0, p1, p2))
+                     × (jwt.signing_input ≡ (p0 ++ [ 46 ]) ++ p1)
+                     × (specs.decode_url_safe (specs.strip_trailing_eq p2) ≡ Some jwt.signature))
+              | None ↦ ⊤
+            ]
+        }
+        ensures rejects_oversize { max_size < length token.now → result ≡ None }
+        ensures rejects_bad_parts { specs.split_jwt_three token.now ≡ None → result ≡ None }
+    {
+        if token.len() > max_size {
+            return None;
+        }
+        let Some((header_part, claims_part, sig_part)) = split_jwt_three(token) else {
+            return None;
+        };
+        let Some(header) = decode_jwt_json_object(header_part) else {
+            return None;
+        };
+        let Some(claims) = decode_jwt_json_object(claims_part) else {
+            return None;
+        };
+        let Some(signature) = decode_url_safe(strip_trailing_eq(sig_part)) else {
+            return None;
+        };
+        let mut signing_input = String::with_capacity(header_part.len() + 1 + claims_part.len());
+        signing_input.push_str(header_part);
+        signing_input.push_str(".");
+        signing_input.push_str(claims_part);
+        Some(JsonWebToken {
+            header,
+            claims,
+            signing_input,
+            signature,
+        })
+    }
+
+    pub fn sign(
+        key: &P384SigningKey,
+        header: &JsonValue,
+        claims: &JsonValue,
+    ) -> Option<String>
+        ensures { result ≡ specs.jwt_sign_es384 key.now.secret header.now claims.now }
+    {
+        let h_json = to_json_string(header);
+        let c_json = to_json_string(claims);
+        let h_b64 = encode_url_safe_no_pad(h_json.as_bytes());
+        let c_b64 = encode_url_safe_no_pad(c_json.as_bytes());
+        let cap = h_b64.len().saturating_add(1).saturating_add(c_b64.len());
+        let mut input = String::with_capacity(cap);
+        input.push_str(h_b64.as_str());
+        input.push_str(".");
+        input.push_str(c_b64.as_str());
+        let Some(sig) = sign_es384(key, input.as_bytes()) else {
+            return None;
+        };
+        let sig_b64 = encode_url_safe_no_pad(&sig);
+        let out_cap = input.len().saturating_add(1).saturating_add(sig_b64.len());
+        let mut out = String::with_capacity(out_cap);
+        out.push_str(input.as_str());
+        out.push_str(".");
+        out.push_str(sig_b64.as_str());
+        Some(out)
+    }
+
+    pub fn header(&self) -> &JsonValue
+        ensures { result.now ≡ self.now.header }
+    {
+        &self.header
+    }
+
+    pub fn claims(&self) -> &JsonValue
+        ensures { result.now ≡ self.now.claims }
+    {
+        &self.claims
+    }
+
+    pub fn algorithm(&self) -> &str
+        ensures { result.now ≡ specs.jwt_str_field self.now.header specs.k_alg }
+    {
+        match self.header.get("alg") {
+            Some(v) => match v.as_str() {
+                Some(s) => s,
+                None => "",
+            },
+            None => "",
+        }
+    }
+
+    pub fn key_id(&self) -> &str
+        ensures { result.now ≡ specs.jwt_str_field self.now.header specs.k_kid }
+    {
+        match self.header.get("kid") {
+            Some(v) => match v.as_str() {
+                Some(s) => s,
+                None => "",
+            },
+            None => "",
+        }
+    }
+
+    pub fn x5u(&self) -> &str
+        ensures { result.now ≡ specs.jwt_str_field self.now.header specs.k_x5u }
+    {
+        match self.header.get("x5u") {
+            Some(v) => match v.as_str() {
+                Some(s) => s,
+                None => "",
+            },
+            None => "",
+        }
+    }
+
+    pub fn signing_input(&self) -> &[u8]
+        ensures { result.now ≡ self.now.signing_input }
+    {
+        self.signing_input.as_bytes()
+    }
+
+    pub fn signature(&self) -> &[u8]
+        ensures { result.now ≡ self.now.signature }
+    {
+        self.signature.as_slice()
+    }
+
+    pub fn claim(&self, name: &str) -> &str
+        ensures { result.now ≡ specs.jwt_str_field self.now.claims name.now }
+    {
+        match self.claims.get(name) {
+            Some(v) => match v.as_str() {
+                Some(s) => s,
+                None => "",
+            },
+            None => "",
+        }
+    }
+
+    pub fn verify(&self, key: &P384VerifyingKey) -> bool
+        ensures { result ≡ specs.jwt_verify_es384 self.now key.now.x key.now.y }
+    {
+        if self.algorithm() != ES384 {
+            return false;
+        }
+        verify_es384(key, self.signing_input.as_bytes(), self.signature.as_slice())
+    }
+}
+
+pub fn encode_subject_public_key_info(key: &P384VerifyingKey) -> String
+    ensures layout { result ≡ specs.encode_p384_spki_base64 key.now.x key.now.y }
+    ensures roundtrip { specs.p384_from_spki_base64 result ≡ Some (key.now.x, key.now.y) }
+{
+    key.to_spki_base64()
+}
+
+pub fn decode_subject_public_key_info(b64: &str) -> Option<P384VerifyingKey>
+    ensures {
+        elim (specs.p384_from_spki_base64 b64.now) [
+          | Some xy ↦ (vk : _) × (result ≡ Some vk) × (vk.x ≡ xy.0) × (vk.y ≡ xy.1)
+          | None ↦ result ≡ None
+        ]
+    }
+{
+    P384VerifyingKey::from_spki_base64(b64)
+}

@@ -1,0 +1,896 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.endgate_auth.specs.Binding use binding_ok
+use Rattle.endgate_kernel.crate.given as given
+use Rattle.endgate_kernel.specs as specs
+from Rattle.endgate_session.specs use sum_lengths
+from Rattle.endgate_session.types use player-OnlineData as OnlineDataV
+from Rattle.std.contracts use collections-vec_deque-VecDeque-read-Hidden
+from RattleGenerated.Prelude use [], drop, length, take, ℕ, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌
+from Rattle.endgate_kernel.types use arena-Entry as Entry
+from Rattle.endgate_kernel.contracts use arena-Entry-read
+from RattleOwnership.Model use Model, left_of, right_of, unlisted
+from std.Bool use true
+from std.List use List, map, ◌∷◌
+from std.Path use refl
+
+abbrev OnlineDataInv : OnlineDataV → Type 0
+OnlineDataInv p =
+    (binding_ok p.offer p.profile.client_key p.profile.xuid p.profile.cpk ≡ true)
+    × (p.pending_len ≤ 65536)
+    × (p.pending_len ≡ sum_lengths p.pending_bytes)
+
+same_count_live_map : {A B : Type 0} (f : Model → Entry A) (g : Model → Entry B)
+    → ((x : Model) → specs.entry_is_live (f x) ≡ specs.entry_is_live (g x))
+    → (xs : List Model)
+    → specs.count_live (map f xs) ≡ specs.count_live (map g xs)
+same_count_live_map _ _ _ [] = refl
+same_count_live_map f g eq (x ∷ xs) =
+    let h1 = eq x in
+    let ih = same_count_live_map f g eq xs in
+    omega only (h1, ih)
+
+same_count_taken_map : {A B : Type 0} (f : Model → Entry A) (g : Model → Entry B)
+    → ((x : Model) → specs.entry_is_taken (f x) ≡ specs.entry_is_taken (g x))
+    → (xs : List Model)
+    → specs.count_taken (map f xs) ≡ specs.count_taken (map g xs)
+same_count_taken_map _ _ _ [] = refl
+same_count_taken_map f g eq (x ∷ xs) =
+    let h1 = eq x in
+    let ih = same_count_taken_map f g eq xs in
+    omega only (h1, ih)
+
+pub arena-GenerationalArena-is_parametric {𝓁} : given.arena-GenerationalArena-is_parametric-goal {𝓁}
+arena-GenerationalArena-is_parametric D T ends T-read m =
+    let xs = unlisted (left_of (right_of m)) in
+    let f = arena-Entry-read {𝓁} D T ends T-read in
+    let g = arena-Entry-read {𝓁} D Model ends (λ x. x) in
+    let h1 = same_count_live_map f g (λ x. grind) xs in
+    let h2 = same_count_taken_map f g (λ x. grind) xs in
+    (λ it. record { lower = record { wf = grind only (h1, h2, it.lower.wf); }; },
+     λ it. record { lower = record { wf = grind only (h1, h2, it.lower.wf); }; })
+
+abbrev pub limits-counter-evict_front {𝓁} : given.limits-counter-evict_front-given {𝓁, _}
+limits-counter-evict_front = record {
+  evict = λ now.
+    (now.sum ≡ specs.sum_counts now.entries)
+    × (specs.evict_expired now.interval_ms now.now_ms now.entries
+       ≡ specs.evict_expired now.args.interval_ms now.args.now_ms now.args.entries);
+  evict-measure = λ now. length now.entries;
+}
+
+abbrev pub limits-ratelimit-prune_active {𝓁} :
+    ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+    → (generics : _) → given.limits-ratelimit-prune_active-given {𝓁, _} generics
+limits-ratelimit-prune_active _ = record {
+  prune = λ now.
+    (now.rem ≡ length now.entries)
+    × (now.kept ++ specs.filter_active now.window_ms now.now_ms now.entries
+       ≡ specs.filter_active now.args.window_ms now.args.now_ms now.args.entries);
+  prune-measure = λ now. now.rem;
+}
+
+abbrev pub limits-ratelimit-check_active {𝓁} :
+    ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+    → (generics : _) → given.limits-ratelimit-check_active-given {𝓁, _} generics
+limits-ratelimit-check_active generics = record {
+  scan = λ now.
+    (now.i ≤ now.len)
+    × (now.len ≡ length now.entries.now)
+    × (specs.has_active_entry generics.K-PartialEq.eq now.key.now now.window_ms now.now_ms
+         (drop now.i now.entries.now)
+       ≡ specs.has_active_entry generics.K-PartialEq.eq now.args.key.now now.args.window_ms
+           now.args.now_ms now.args.entries.now);
+  scan-measure = λ now. now.len - now.i;
+}
+
+abbrev pub limits-ratelimit-remove_matching_key {𝓁} :
+    ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+    → (generics : _) → given.limits-ratelimit-remove_matching_key-given {𝓁, _} generics
+limits-ratelimit-remove_matching_key generics = record {
+  filter = λ now.
+    (now.rem ≡ length now.entries)
+    × (now.kept ++ specs.remove_key generics.K-PartialEq.eq now.key.now now.entries
+       ≡ specs.remove_key generics.K-PartialEq.eq now.args.key.now now.args.entries);
+  filter-measure = λ now. now.rem;
+}
+
+abbrev pub config-server_info-starts_with_bytes {𝓁} : given.config-server_info-starts_with_bytes-given {𝓁, _}
+config-server_info-starts_with_bytes = record {
+  prefix_cmp = λ now.
+    (now.i ≤ length now.args.prefix.now)
+    × (specs.starts_with_from now.args.haystack.now now.args.prefix.now now.i (length now.args.prefix.now - now.i)
+       ≡ specs.starts_with_from now.args.haystack.now now.args.prefix.now 0 (length now.args.prefix.now));
+  prefix_cmp-measure = λ now. length now.args.prefix - now.i;
+}
+
+abbrev pub config-server_info-contains_scheme_sep {𝓁} : given.config-server_info-contains_scheme_sep-given {𝓁, _}
+config-server_info-contains_scheme_sep = record {
+  sep_scan = λ now.
+    (now.i ≤ now.limit)
+    × (specs.has_scheme_sep_from now.args.bytes.now now.i (now.limit - now.i)
+       ≡ specs.has_scheme_sep_from now.args.bytes.now 0 now.limit);
+  sep_scan-measure = λ now. now.limit - now.i;
+}
+
+abbrev pub config-server_info-find_byte {𝓁} : given.config-server_info-find_byte-given {𝓁, _}
+config-server_info-find_byte = record {
+  find_loop = λ now.
+    (now.i ≤ length now.args.bytes.now)
+    × (specs.find_byte_rem now.args.bytes.now now.args.target now.i (length now.args.bytes.now - now.i)
+       ≡ specs.find_byte_rem now.args.bytes.now now.args.target 0 (length now.args.bytes.now));
+  find_loop-measure = λ now. length now.args.bytes - now.i;
+}
+
+abbrev pub config-server_info-rfind_byte {𝓁} : given.config-server_info-rfind_byte-given {𝓁, _}
+config-server_info-rfind_byte = record {
+  rfind_loop = λ now.
+    (now.i ≤ length now.args.bytes.now)
+    × (specs.rfind_byte_prefix now.args.bytes.now now.args.target now.i
+       ≡ specs.rfind_byte_prefix now.args.bytes.now now.args.target (length now.args.bytes.now));
+  rfind_loop-measure = λ now. now.i;
+}
+
+abbrev pub config-server_info-parse_port_bytes {𝓁} : given.config-server_info-parse_port_bytes-given {𝓁, _}
+config-server_info-parse_port_bytes = record {
+  port_digits = λ now.
+    (now.i ≤ length now.args.bytes.now)
+    × (now.acc ≤ 65535)
+    × (specs.parse_port_acc now.args.bytes.now now.acc now.i (length now.args.bytes.now - now.i)
+       ≡ specs.parse_port_acc now.args.bytes.now 0 0 (length now.args.bytes.now));
+  port_digits-measure = λ now. length now.args.bytes - now.i;
+}
+
+abbrev pub config-config-parse_string_array {𝓁} : given.config-config-parse_string_array-given {𝓁, _}
+config-config-parse_string_array = record {
+  str_arr = λ now.
+    (now.i ≤ length now.items.now)
+    × (specs.parse_str_list_acc (drop now.i now.items.now) now.out
+       ≡ specs.parse_str_list_acc now.items.now []);
+  str_arr-measure = λ now. length now.items - now.i;
+}
+
+abbrev pub config-config-parse_plugins {𝓁} : given.config-config-parse_plugins-given {𝓁, _}
+config-config-parse_plugins = record {
+  plg_loop = λ now.
+    (now.i ≤ length now.entries.now)
+    × (specs.parse_plugins_entries (drop now.i now.entries.now) now.plg.old
+       ≡ specs.parse_plugins_entries now.entries.now now.args.plg.old);
+  plg_loop-measure = λ now. length now.entries - now.i;
+}
+
+abbrev pub config-config-parse_rp_servers {𝓁} : given.config-config-parse_rp_servers-given {𝓁, _}
+config-config-parse_rp_servers = record {
+  rps_loop = λ now.
+    (now.i ≤ length now.entries.now)
+    × (specs.parse_rp_servers_acc (drop now.i now.entries.now) now.out
+       ≡ specs.parse_rp_servers_acc now.entries.now []);
+  rps_loop-measure = λ now. length now.entries - now.i;
+}
+
+abbrev pub config-config-parse_resource_packs {𝓁} : given.config-config-parse_resource_packs-given {𝓁, _}
+config-config-parse_resource_packs = record {
+  rp_loop = λ now.
+    (now.i ≤ length now.entries.now)
+    × (specs.parse_rp_entries (drop now.i now.entries.now) now.rp.old
+       ≡ specs.parse_rp_entries now.entries.now now.args.rp.old);
+  rp_loop-measure = λ now. length now.entries - now.i;
+}
+
+abbrev pub config-config-parse_metrics {𝓁} : given.config-config-parse_metrics-given {𝓁, _}
+config-config-parse_metrics = record {
+  met_loop = λ now.
+    (now.i ≤ length now.entries.now)
+    × (specs.parse_metrics_entries (drop now.i now.entries.now) now.metrics.old
+       ≡ specs.parse_metrics_entries now.entries.now now.args.metrics.old);
+  met_loop-measure = λ now. length now.entries - now.i;
+}
+
+abbrev pub config-config-parse_query {𝓁} : given.config-config-parse_query-given {𝓁, _}
+config-config-parse_query = record {
+  q_loop = λ now.
+    (now.i ≤ length now.entries.now)
+    × (specs.parse_query_entries (drop now.i now.entries.now) now.q.old
+       ≡ specs.parse_query_entries now.entries.now now.args.q.old);
+  q_loop-measure = λ now. length now.entries - now.i;
+}
+
+abbrev pub config-config-parse_packet_limiter {𝓁} : given.config-config-parse_packet_limiter-given {𝓁, _}
+config-config-parse_packet_limiter = record {
+  pl_loop = λ now.
+    (now.i ≤ length now.entries.now)
+    × (specs.parse_pl_entries (drop now.i now.entries.now) now.lim.old
+       ≡ specs.parse_pl_entries now.entries.now now.args.lim.old);
+  pl_loop-measure = λ now. length now.entries - now.i;
+}
+
+abbrev pub config-config-parse_servers {𝓁} : given.config-config-parse_servers-given {𝓁, _}
+config-config-parse_servers = record {
+  srv_loop = λ now.
+    (now.i ≤ length now.entries.now)
+    × (specs.parse_servers_acc (drop now.i now.entries.now) now.servers now.order
+       ≡ specs.parse_servers_acc now.entries.now [] []);
+  srv_loop-measure = λ now. length now.entries - now.i;
+}
+
+abbrev pub config-config-parse_forced_hosts {𝓁} : given.config-config-parse_forced_hosts-given {𝓁, _}
+config-config-parse_forced_hosts = record {
+  fh_loop = λ now.
+    (now.i ≤ length now.entries.now)
+    × (specs.parse_forced_hosts_acc (drop now.i now.entries.now) now.out
+       ≡ specs.parse_forced_hosts_acc now.entries.now []);
+  fh_loop-measure = λ now. length now.entries - now.i;
+}
+
+abbrev pub config-config-apply_advanced {𝓁} : given.config-config-apply_advanced-given {𝓁, _}
+config-config-apply_advanced = record {
+  adv_loop = λ now.
+    (now.i ≤ length now.entries.now)
+    × (specs.apply_adv_entries (drop now.i now.entries.now) now.cfg.old
+       ≡ specs.apply_adv_entries now.entries.now now.args.cfg.old);
+  adv_loop-measure = λ now. length now.entries - now.i;
+}
+
+abbrev pub config-config-has_server_name {𝓁} : given.config-config-has_server_name-given {𝓁, _}
+config-config-has_server_name = record {
+  srv_has = λ now.
+    (now.i ≤ length now.args.servers.now)
+    × (specs.has_server_key (drop now.i now.args.servers.now) now.args.name.now
+       ≡ specs.has_server_key now.args.servers.now now.args.name.now);
+  srv_has-measure = λ now. length now.args.servers - now.i;
+}
+
+abbrev pub config-config-validate_servers_list {𝓁} : given.config-config-validate_servers_list-given {𝓁, _}
+config-config-validate_servers_list = record {
+  val_srvs = λ now.
+    (now.i ≤ length now.args.srvs.now)
+    × (specs.val_servers_errs (drop now.i now.args.srvs.now) now.errors
+       ≡ specs.val_servers_errs now.args.srvs.now now.args.errors);
+  val_srvs-measure = λ now. length now.args.srvs - now.i;
+}
+
+abbrev pub config-config-validate_order_list {𝓁} : given.config-config-validate_order_list-given {𝓁, _}
+config-config-validate_order_list = record {
+  val_order = λ now.
+    (now.j ≤ length now.args.order.now)
+    × (specs.val_order_errs now.args.srvs.now (drop now.j now.args.order.now) now.errors
+       ≡ specs.val_order_errs now.args.srvs.now now.args.order.now now.args.errors);
+  val_order-measure = λ now. length now.args.order - now.j;
+}
+
+abbrev pub config-config-validate_host_servers {𝓁} : given.config-config-validate_host_servers-given {𝓁, _}
+config-config-validate_host_servers = record {
+  val_host_srvs = λ now.
+    (now.m ≤ length now.args.host_servers.now)
+    × (specs.val_host_srvs_errs now.args.srvs.now now.args.host_name.now (drop now.m now.args.host_servers.now) now.errors
+       ≡ specs.val_host_srvs_errs now.args.srvs.now now.args.host_name.now now.args.host_servers.now now.args.errors);
+  val_host_srvs-measure = λ now. length now.args.host_servers - now.m;
+}
+
+abbrev pub config-config-validate_forced_hosts_list {𝓁} : given.config-config-validate_forced_hosts_list-given {𝓁, _}
+config-config-validate_forced_hosts_list = record {
+  val_hosts = λ now.
+    (now.k ≤ length now.args.hosts.now)
+    × (specs.val_hosts_errs now.args.srvs.now (drop now.k now.args.hosts.now) now.errors
+       ≡ specs.val_hosts_errs now.args.srvs.now now.args.hosts.now now.args.errors);
+  val_hosts-measure = λ now. length now.args.hosts - now.k;
+}
+
+abbrev pub config-config-impl-ProxyConfig-from_toml_value {𝓁} :
+    given.config-config-impl-ProxyConfig-from_toml_value-given {𝓁, _}
+config-config-impl-ProxyConfig-from_toml_value = record {
+  root_loop = λ now.
+    (now.i ≤ length now.entries.now)
+    × (specs.apply_root_entries (drop now.i now.entries.now) now.cfg
+       ≡ specs.apply_root_entries now.entries.now specs.default_base_config);
+  root_loop-measure = λ now. length now.entries - now.i;
+}
+
+abbrev pub config-config-impl-ProxyConfig-lookup_server {𝓁} :
+    given.config-config-impl-ProxyConfig-lookup_server-given {𝓁, _}
+config-config-impl-ProxyConfig-lookup_server = record {
+  srv_lookup = λ now.
+    (now.i ≤ length now.srvs.now)
+    × (specs.lookup_server_val (drop now.i now.srvs.now) now.args.name.now
+       ≡ specs.lookup_server_val now.srvs.now now.args.name.now);
+  srv_lookup-measure = λ now. length now.srvs - now.i;
+}
+
+abbrev pub config-config-impl-ProxyConfig-lookup_forced_host {𝓁} :
+    given.config-config-impl-ProxyConfig-lookup_forced_host-given {𝓁, _}
+config-config-impl-ProxyConfig-lookup_forced_host = record {
+  fh_lookup = λ now.
+    (now.i ≤ length now.hosts.now)
+    × (specs.lookup_forced_host_entries (drop now.i now.hosts.now) now.lower
+       ≡ specs.lookup_forced_host_entries now.hosts.now now.lower);
+  fh_lookup-measure = λ now. length now.hosts - now.i;
+}
+
+abbrev pub arena-impl-GenerationalArena-T-ids {𝓁} :
+    (generics : _) → given.arena-impl-GenerationalArena-T-ids-given {𝓁, _} generics
+arena-impl-GenerationalArena-T-ids _ = record {
+  ar_ids = λ now. now.i ≤ length now.self.now.entries;
+  ar_ids-measure = λ now. length now.self.entries - now.i;
+}
+
+abbrev pub arena-impl-GenerationalArena-T-pop_any {𝓁} :
+    (generics : _) → given.arena-impl-GenerationalArena-T-pop_any-given {𝓁, _} generics
+arena-impl-GenerationalArena-T-pop_any _ = record {
+  ar_pop = λ now.
+    (now.i ≤ length now.self.old.entries)
+    × (specs.count_live (take now.i now.self.old.entries) ≡ 0);
+  ar_pop-measure = λ now. length now.self.entries - now.i;
+}
+
+abbrev pub arena-impl-GenerationalArena-T-destroy {𝓁} :
+    (generics : _) → given.arena-impl-GenerationalArena-T-destroy-given {𝓁, _} generics
+arena-impl-GenerationalArena-T-destroy _ = record {
+  ar_dst = λ now.
+    (specs.count_live now.entries ≡ 0)
+    × (specs.count_taken now.entries ≡ 0);
+  ar_dst-measure = λ now. length now.entries;
+}
+
+abbrev pub registry-impl-Registry-find {𝓁} : given.registry-impl-Registry-find-given {𝓁, _}
+registry-impl-Registry-find = record {
+  reg_find = λ now.
+    (now.i ≤ length now.args.self.now.entries)
+    × specs.Fresh (take now.i now.args.self.now.entries) now.args.uuid (specs.fold now.args.name.now);
+  reg_find-measure = λ now. length now.args.self.entries - now.i;
+}
+
+abbrev pub registry-impl-Registry-find_by_name {𝓁} : given.registry-impl-Registry-find_by_name-given {𝓁, _}
+registry-impl-Registry-find_by_name = record {
+  reg_fbn = λ now. now.i ≤ length now.args.self.now.entries;
+  reg_fbn-measure = λ now. length now.args.self.entries - now.i;
+}
+
+abbrev pub registry-impl-Registry-contains_id {𝓁} : given.registry-impl-Registry-contains_id-given {𝓁, _}
+registry-impl-Registry-contains_id = record {
+  reg_cid = λ now.
+    (now.i ≤ length now.args.self.now.entries)
+    × specs.IdAbsent (take now.i now.args.self.now.entries) now.args.id;
+  reg_cid-measure = λ now. length now.args.self.entries - now.i;
+}
+
+abbrev pub registry-impl-Registry-remove {𝓁} : given.registry-impl-Registry-remove-given {𝓁, _}
+registry-impl-Registry-remove = record {
+  reg_rm = λ now.
+    (now.i ≤ length now.self.old.entries)
+    × (now.kept ≡ specs.without_id (take now.i now.self.old.entries) now.args.id);
+  reg_rm-measure = λ now. length now.self.entries - now.i;
+}
+
+abbrev pub util-eq_ci {𝓁} : given.util-eq_ci-given {𝓁, _}
+util-eq_ci = record {
+  ec_i = λ now. now.i ≤ length now.args.a.now;
+  ec_i-measure = λ now. length now.args.a - now.i;
+}
+
+abbrev pub util-parse_u64_ascii {𝓁} : given.util-parse_u64_ascii-given {𝓁, _}
+util-parse_u64_ascii = record {
+  pu_d = λ now. now.i ≤ length now.b.now;
+  pu_d-measure = λ now. length now.b - now.i;
+}
+
+abbrev pub util-str_lt {𝓁} : given.util-str_lt-given {𝓁, _}
+util-str_lt = record {
+  sl_b = λ now. now.i ≤ now.min_len;
+  sl_b-measure = λ now. now.min_len - now.i;
+}
+
+abbrev pub util-sorted_names {𝓁} : given.util-sorted_names-given {𝓁, _}
+util-sorted_names = record {
+  sn_cp = λ now. now.i ≤ length now.args.names.now;
+  sn_cp-measure = λ now. length now.args.names - now.i;
+  sn_o = λ now. now.a ≤ length now.out;
+  sn_o-measure = λ now. length now.out - now.a;
+  sn_i = λ now. (now.best < length now.out) × (now.b ≤ length now.out);
+  sn_i-measure = λ now. length now.out - now.b;
+}
+
+abbrev pub routing-build_route {𝓁} : given.routing-build_route-given {𝓁, _}
+routing-build_route = record {
+  br_cd = λ now. now.i ≤ length now.cd.now;
+  br_cd-measure = λ now. length now.cd - now.i;
+  br_cp = λ now. now.j ≤ length now.src.now;
+  br_cp-measure = λ now. length now.src - now.j;
+}
+
+abbrev pub routing-lookup_server_target {𝓁} : given.routing-lookup_server_target-given {𝓁, _}
+routing-lookup_server_target = record {
+  lst_l = λ now. now.i ≤ length now.srvs.now;
+  lst_l-measure = λ now. length now.srvs - now.i;
+}
+
+abbrev pub routing-next_server {𝓁} : given.routing-next_server-given {𝓁, _}
+routing-next_server = record {
+  ns_l = λ now. now.args.route.old.next_index ≤ now.route.old.next_index;
+  ns_l-measure = λ now. length now.route.candidates - now.route.next_index;
+}
+
+abbrev pub routing-find_transfer_server {𝓁} : given.routing-find_transfer_server-given {𝓁, _}
+routing-find_transfer_server = record {
+  ft_n = λ now. now.i ≤ length now.srvs.now;
+  ft_n-measure = λ now. length now.srvs - now.i;
+  ft_a = λ now. now.j ≤ length now.srvs.now;
+  ft_a-measure = λ now. length now.srvs - now.j;
+}
+
+abbrev pub ping-select_initial_ping {𝓁} : given.ping-select_initial_ping-given {𝓁, _}
+ping-select_initial_ping = record {
+  sp_try = λ now. now.i ≤ length now.args.servers_to_try.now;
+  sp_try-measure = λ now. length now.args.servers_to_try - now.i;
+  sp_cache = λ now. now.j ≤ length now.args.cached_pings.now;
+  sp_cache-measure = λ now. length now.args.cached_pings - now.j;
+}
+
+abbrev pub motd-build_motd {𝓁} : given.motd-build_motd-given {𝓁, _}
+motd-build_motd = record {
+  motd_fh = λ now. now.i ≤ length now.hosts.now;
+  motd_fh-measure = λ now. length now.hosts - now.i;
+}
+
+abbrev pub command-lookup_permission {𝓁} : given.command-lookup_permission-given {𝓁, _}
+command-lookup_permission = record {
+  lp_p = λ now. now.i ≤ length now.args.perms.now;
+  lp_p-measure = λ now. length now.args.perms - now.i;
+}
+
+abbrev pub command-split_words {𝓁} : given.command-split_words-given {𝓁, _}
+command-split_words = record {
+  sw_lp = λ now. now.pos ≤ length now.b.now;
+  sw_lp-measure = λ now. length now.b - now.pos;
+  sw_ws = λ now. (now.pos-initial ≤ now.pos) × (now.pos ≤ length now.b.now);
+  sw_ws-measure = λ now. length now.b - now.pos;
+  sw_wd = λ now. (now.pos-initial ≤ now.pos) × (now.start < now.pos) × (now.pos ≤ length now.b.now);
+  sw_wd-measure = λ now. length now.b - now.pos;
+}
+
+abbrev pub command-strip_color_codes {𝓁} : given.command-strip_color_codes-given {𝓁, _}
+command-strip_color_codes = record {
+  sc_lp = λ now. now.i ≤ length now.b.now;
+  sc_lp-measure = λ now. length now.b - now.i;
+}
+
+abbrev pub command-find_server {𝓁} : given.command-find_server-given {𝓁, _}
+command-find_server = record {
+  fs_c = λ now. now.i ≤ length now.args.ctx.now.servers;
+  fs_c-measure = λ now. length now.args.ctx.servers - now.i;
+}
+
+abbrev pub command-find_player {𝓁} : given.command-find_player-given {𝓁, _}
+command-find_player = record {
+  fp_c = λ now. now.i ≤ length now.args.ctx.now.players;
+  fp_c-measure = λ now. length now.args.ctx.players - now.i;
+}
+
+abbrev pub command-starts_with_ascii_ci {𝓁} : given.command-starts_with_ascii_ci-given {𝓁, _}
+command-starts_with_ascii_ci = record {
+  sw_ci = λ now. now.i ≤ length now.args.prefix.now;
+  sw_ci-measure = λ now. length now.args.prefix - now.i;
+}
+
+abbrev pub command-contains_ci {𝓁} : given.command-contains_ci-given {𝓁, _}
+command-contains_ci = record {
+  cc_lp = λ now. now.i ≤ length now.args.list.now;
+  cc_lp-measure = λ now. length now.args.list - now.i;
+}
+
+abbrev pub command-strip_leading_ws_and_slash {𝓁} : given.command-strip_leading_ws_and_slash-given {𝓁, _}
+command-strip_leading_ws_and_slash = record {
+  sl_ws = λ now. now.pos ≤ length now.b.now;
+  sl_ws-measure = λ now. length now.b - now.pos;
+}
+
+abbrev pub command-push_matching_strs {𝓁} : given.command-push_matching_strs-given {𝓁, _}
+command-push_matching_strs = record {
+  pms_str = λ now. now.i ≤ length now.args.items.now;
+  pms_str-measure = λ now. length now.args.items - now.i;
+}
+
+abbrev pub command-push_matching_servers {𝓁} : given.command-push_matching_servers-given {𝓁, _}
+command-push_matching_servers = record {
+  pms_l = λ now. now.i ≤ length now.args.servers.now;
+  pms_l-measure = λ now. length now.args.servers - now.i;
+}
+
+abbrev pub command-push_matching_players {𝓁} : given.command-push_matching_players-given {𝓁, _}
+command-push_matching_players = record {
+  pmp_l = λ now. now.i ≤ length now.args.players.now;
+  pmp_l-measure = λ now. length now.args.players - now.i;
+}
+
+abbrev pub command-plugin_decl_matches {𝓁} : given.command-plugin_decl_matches-given {𝓁, _}
+command-plugin_decl_matches = record {
+  pdm_a = λ now. now.i ≤ length now.args.cmd.now.aliases;
+  pdm_a-measure = λ now. length now.args.cmd.aliases - now.i;
+}
+
+abbrev pub command-push_plugin_overload_candidates {𝓁} : given.command-push_plugin_overload_candidates-given {𝓁, _}
+command-push_plugin_overload_candidates = record {
+  pp_ov = λ now. now.oi ≤ length now.args.cmd.now.overloads;
+  pp_ov-measure = λ now. length now.args.cmd.overloads - now.oi;
+}
+
+abbrev pub command-impl-CommandManager-suggest {𝓁} : given.command-impl-CommandManager-suggest-given {𝓁, _}
+command-impl-CommandManager-suggest = record {
+  sg_p0 = λ now. now.pi ≤ length now.args.plugin_commands.now;
+  sg_p0-measure = λ now. length now.args.plugin_commands - now.pi;
+  sg_pm = λ now. now.pi ≤ length now.args.plugin_commands.now;
+  sg_pm-measure = λ now. length now.args.plugin_commands - now.pi;
+}
+
+abbrev pub command-send_server_players {𝓁} : given.command-send_server_players-given {𝓁, _}
+command-send_server_players = record {
+  ssp_l = λ now. now.i ≤ length now.args.srv.now.players;
+  ssp_l-measure = λ now. length now.args.srv.players - now.i;
+}
+
+abbrev pub command-push_authors {𝓁} : given.command-push_authors-given {𝓁, _}
+command-push_authors = record {
+  pa_l = λ now. now.i ≤ length now.args.authors.now;
+  pa_l-measure = λ now. length now.args.authors - now.i;
+}
+
+abbrev pub command-send_plugins_list {𝓁} : given.command-send_plugins_list-given {𝓁, _}
+command-send_plugins_list = record {
+  spl_l = λ now. now.i ≤ length now.args.ctx.now.plugins;
+  spl_l-measure = λ now. length now.args.ctx.plugins - now.i;
+}
+
+abbrev pub command-impl-CommandManager-execute {𝓁} : given.command-impl-CommandManager-execute-given {𝓁, _}
+command-impl-CommandManager-execute = record {
+  sv_ls = λ now. now.i ≤ length now.args.ctx.now.servers;
+  sv_ls-measure = λ now. length now.args.ctx.servers - now.i;
+  gl_all = λ now. now.i ≤ length now.args.ctx.now.servers;
+  gl_all-measure = λ now. length now.args.ctx.servers - now.i;
+  sn_all = λ now. now.i ≤ length now.args.ctx.now.players;
+  sn_all-measure = λ now. length now.args.ctx.players - now.i;
+  sn_cur = λ now. now.i ≤ length now.cur_srv.now.players;
+  sn_cur-measure = λ now. length now.cur_srv.players - now.i;
+}
+
+abbrev pub kernel-impl-Kernel-next_deadline {𝓁} : given.kernel-impl-Kernel-next_deadline-given {𝓁, _}
+kernel-impl-Kernel-next_deadline = record {
+  nd_p = λ now.
+    (now.i ≤ length now.entries.now)
+    × (now.acc ≡ specs.min_opt_list (specs.entry_deadlines (take now.i now.entries.now) now.rt_ms));
+  nd_p-measure = λ now. length now.entries - now.i;
+  nd_o = λ now.
+    (now.j ≤ length now.args.self.now.parked_offers)
+    × (now.acc ≡ specs.min_opt_list (specs.entry_deadlines now.entries.now now.rt_ms ++ specs.parked_deadlines (take now.j now.args.self.now.parked_offers)));
+  nd_o-measure = λ now. length now.args.self.parked_offers - now.j;
+}
+
+abbrev pub kernel-impl-Kernel-shutdown {𝓁} : given.kernel-impl-Kernel-shutdown-given {𝓁, _}
+kernel-impl-Kernel-shutdown = record {
+  sd_p = λ now. now.players.taken ≡ 0;
+  sd_p-measure = λ now. now.players.live;
+  sd_o = λ now. now.i ≤ length now.parked_offers;
+  sd_o-measure = λ now. length now.parked_offers - now.i;
+  sd_r = λ now. now.j ≤ length now.reload_waiters;
+  sd_r-measure = λ now. length now.reload_waiters - now.j;
+}
+
+abbrev pub kernel-impl-Kernel-all_server_names {𝓁} : given.kernel-impl-Kernel-all_server_names-given {𝓁, _}
+kernel-impl-Kernel-all_server_names = record {
+  asn_l = λ now. now.i ≤ length now.srvs.now;
+  asn_l-measure = λ now. length now.srvs - now.i;
+  asn_d = λ now. now.di ≤ length now.args.self.now.dynamic_servers;
+  asn_d-measure = λ now. length now.args.self.dynamic_servers - now.di;
+}
+
+abbrev pub kernel-impl-Kernel-ping_targets {𝓁} : given.kernel-impl-Kernel-ping_targets-given {𝓁, _}
+kernel-impl-Kernel-ping_targets = record {
+  pt_l = λ now. now.i ≤ length now.srvs.now;
+  pt_l-measure = λ now. length now.srvs - now.i;
+}
+
+abbrev pub kernel-impl-Kernel-record_malformed {𝓁} : given.kernel-impl-Kernel-record_malformed-given {𝓁, _}
+kernel-impl-Kernel-record_malformed = record {
+  mf_l = λ now. now.i ≤ length now.malformed.old;
+  mf_l-measure = λ now. length now.malformed - now.i;
+}
+
+abbrev pub kernel-impl-Kernel-online_players_snapshot {𝓁} : given.kernel-impl-Kernel-online_players_snapshot-given {𝓁, _}
+kernel-impl-Kernel-online_players_snapshot = record {
+  ops_r = λ now. now.ri ≤ length now.reg.now;
+  ops_r-measure = λ now. length now.reg - now.ri;
+}
+
+abbrev pub kernel-impl-Kernel-online_players_full_snapshot {𝓁} : given.kernel-impl-Kernel-online_players_full_snapshot-given {𝓁, _}
+kernel-impl-Kernel-online_players_full_snapshot = record {
+  opsf_r = λ now. now.ri ≤ length now.reg.now;
+  opsf_r-measure = λ now. length now.reg - now.ri;
+}
+
+abbrev pub kernel-impl-Kernel-build_command_context {𝓁} : given.kernel-impl-Kernel-build_command_context-given {𝓁, _}
+kernel-impl-Kernel-build_command_context = record {
+  cc_s = λ now. now.si ≤ length now.names;
+  cc_s-measure = λ now. length now.names - now.si;
+  cc_r = λ now. now.ri ≤ length now.reg.now;
+  cc_r-measure = λ now. length now.reg - now.ri;
+  cc_m = λ now. now.k ≤ length now.servers;
+  cc_m-measure = λ now. length now.servers - now.k;
+}
+
+abbrev pub handlers-client-impl-Kernel-on_client_batch {𝓁} : given.handlers-client-impl-Kernel-on_client_batch-given {𝓁, _}
+handlers-client-impl-Kernel-on_client_batch = record {
+  cb_dl = λ now. now.di ≤ length now.frames;
+  cb_dl-measure = λ now. length now.frames - now.di;
+  cb_fr = λ now. (now.fi ≤ length now.frames) × OnlineDataInv now.on.old.data;
+  cb_fr-measure = λ now. length now.frames - now.fi;
+  cb_chat = λ now. (now.chi ≤ length now.pending_chats) × (now.self.old.players.taken ≡ 0);
+  cb_chat-measure = λ now. length now.pending_chats - now.chi;
+  cb_cmd = λ now. (now.ci ≤ length now.pending_cmds) × (now.self.old.players.taken ≡ 0);
+  cb_cmd-measure = λ now. length now.pending_cmds - now.ci;
+}
+
+abbrev pub handlers-client-impl-Kernel-on_authenticated {𝓁} : given.handlers-client-impl-Kernel-on_authenticated-given {𝓁, _}
+handlers-client-impl-Kernel-on_authenticated = record {
+  au_dup = λ now. now.self.old.players.taken ≡ 0;
+  au_dup-measure = λ now. length now.self.registry.entries;
+  au_rt = λ now. now.ri ≤ length now.route.candidates;
+  au_rt-measure = λ now. length now.route.candidates - now.ri;
+}
+
+abbrev pub handlers-client-impl-Kernel-apply_command_actions {𝓁} : given.handlers-client-impl-Kernel-apply_command_actions-given {𝓁, _}
+handlers-client-impl-Kernel-apply_command_actions = record {
+  ca_l = λ now. (now.i ≤ length now.args.actions) × (now.self.old.players.taken ≡ 0);
+  ca_l-measure = λ now. length now.args.actions - now.i;
+}
+
+abbrev pub handlers-config-impl-Kernel-reply_reload_waiters {𝓁} : given.handlers-config-impl-Kernel-reply_reload_waiters-given {𝓁, _}
+handlers-config-impl-Kernel-reply_reload_waiters = record {
+  rw_l = λ now. (now.i ≤ length now.waiters) × (now.self.old.players.taken ≡ 0);
+  rw_l-measure = λ now. length now.waiters - now.i;
+}
+
+abbrev pub handlers-config-impl-Kernel-on_config_text {𝓁} : given.handlers-config-impl-Kernel-on_config_text-given {𝓁, _}
+handlers-config-impl-Kernel-on_config_text = record {
+  ev_l = λ now. (now.i ≤ length now.ids) × (now.self.old.players.taken ≡ 0);
+  ev_l-measure = λ now. length now.ids - now.i;
+  ev_s = λ now. (now.s_idx ≤ length now.switches) × (now.self.old.players.taken ≡ 0);
+  ev_s-measure = λ now. length now.switches - now.s_idx;
+}
+
+abbrev pub handlers-keys-impl-Kernel-resume_awaiting_players {𝓁} : given.handlers-keys-impl-Kernel-resume_awaiting_players-given {𝓁, _}
+handlers-keys-impl-Kernel-resume_awaiting_players = record {
+  ak_l = λ now. (now.i ≤ length now.ids) × (now.self.old.players.taken ≡ 0);
+  ak_l-measure = λ now. length now.ids - now.i;
+  ak_p = λ now. now.self.old.players.taken ≡ 0;
+  ak_p-measure = λ now. length now.pending;
+}
+
+abbrev pub handlers-leg-impl-Kernel-on_leg_batch {𝓁} : given.handlers-leg-impl-Kernel-on_leg_batch-given {𝓁, _}
+handlers-leg-impl-Kernel-on_leg_batch = record {
+  lb_mf = λ now. now.mi ≤ length now.outcome.malformed;
+  lb_mf-measure = λ now. length now.outcome.malformed - now.mi;
+  lb_pm = λ now. now.pi ≤ length now.outcome.plugin_messages;
+  lb_pm-measure = λ now. length now.outcome.plugin_messages - now.pi;
+}
+
+abbrev pub handlers-offer-impl-Kernel-resume_parked_offers {𝓁} : given.handlers-offer-impl-Kernel-resume_parked_offers-given {𝓁, _}
+handlers-offer-impl-Kernel-resume_parked_offers = record {
+  ro_l = λ now. (now.i ≤ length now.parked) × (now.self.old.players.taken ≡ 0);
+  ro_l-measure = λ now. length now.parked - now.i;
+}
+
+abbrev pub handlers-offer-impl-Kernel-reject_parked_offers {𝓁} : given.handlers-offer-impl-Kernel-reject_parked_offers-given {𝓁, _}
+handlers-offer-impl-Kernel-reject_parked_offers = record {
+  rpo_l = λ now. (now.i ≤ length now.parked) × (now.self.old.players.taken ≡ 0);
+  rpo_l-measure = λ now. length now.parked - now.i;
+}
+
+abbrev pub handlers-pings-impl-Kernel-on_pings {𝓁} : given.handlers-pings-impl-Kernel-on_pings-given {𝓁, _}
+handlers-pings-impl-Kernel-on_pings = record {
+  pg_l = λ now. now.i ≤ length now.args.results;
+  pg_l-measure = λ now. length now.args.results - now.i;
+}
+
+abbrev pub handlers-tick-impl-Kernel-on_tick {𝓁} : given.handlers-tick-impl-Kernel-on_tick-given {𝓁, _}
+handlers-tick-impl-Kernel-on_tick = record {
+  tk_p = λ now. (now.i ≤ length now.ids) × (now.self.old.players.taken ≡ 0);
+  tk_p-measure = λ now. length now.ids - now.i;
+  tk_o = λ now. (now.oi ≤ length now.old_offers) × (now.self.old.players.taken ≡ 0);
+  tk_o-measure = λ now. length now.old_offers - now.oi;
+}
+
+abbrev pub kernel-build_cached_inject_specs {𝓁} : given.kernel-build_cached_inject_specs-given {𝓁, _}
+kernel-build_cached_inject_specs = record {
+  cs_n = λ now. now.i ≤ length now.servers.now;
+  cs_n-measure = λ now. length now.servers - now.i;
+  cs_dn = λ now. now.di ≤ length now.args.dynamic_servers.now;
+  cs_dn-measure = λ now. length now.args.dynamic_servers - now.di;
+}
+
+abbrev pub kernel-pending_console_earliest_deadline {𝓁} : given.kernel-pending_console_earliest_deadline-given {𝓁, _}
+kernel-pending_console_earliest_deadline = record {
+  pc_dl = λ now.
+    (now.i ≤ length now.args.hooks.now)
+    × (specs.pending_console_deadline_acc now.acc (drop now.i now.args.hooks.now)
+       ≡ specs.pending_console_deadline now.args.hooks.now);
+  pc_dl-measure = λ now. length now.args.hooks - now.i;
+}
+
+abbrev pub command-impl-CommandManager-build_inject_spec_with_plugins {𝓁} :
+    given.command-impl-CommandManager-build_inject_spec_with_plugins-given {𝓁, _}
+command-impl-CommandManager-build_inject_spec_with_plugins = record {
+  bis_p = λ now. now.i ≤ length now.args.plugin_commands.now;
+  bis_p-measure = λ now. length now.args.plugin_commands - now.i;
+}
+
+abbrev pub routing-lookup_server_target_with_dyn {𝓁} : given.routing-lookup_server_target_with_dyn-given {𝓁, _}
+routing-lookup_server_target_with_dyn = record {
+  lstd_l = λ now. now.i ≤ length now.args.dyn_srvs.now;
+  lstd_l-measure = λ now. length now.args.dyn_srvs - now.i;
+}
+
+abbrev pub routing-next_server_with_dyn {𝓁} : given.routing-next_server_with_dyn-given {𝓁, _}
+routing-next_server_with_dyn = record {
+  nsd_l = λ now. now.args.route.old.next_index ≤ now.route.old.next_index;
+  nsd_l-measure = λ now. length now.route.candidates - now.route.next_index;
+}
+
+abbrev pub handlers-plugin-extract_client_meta {𝓁} : given.handlers-plugin-extract_client_meta-given {𝓁, _}
+handlers-plugin-extract_client_meta = record {
+  ecm_l = λ now. now.i ≤ length now.cd.now;
+  ecm_l-measure = λ now. length now.cd - now.i;
+}
+
+abbrev pub handlers-plugin-split_cmd_alias_args {𝓁} : given.handlers-plugin-split_cmd_alias_args-given {𝓁, _}
+handlers-plugin-split_cmd_alias_args = record {
+  sca_ws = λ now. now.pos ≤ length now.b.now;
+  sca_ws-measure = λ now. length now.b - now.pos;
+  sca_wd = λ now. (now.start ≤ now.pos) × (now.pos ≤ length now.b.now);
+  sca_wd-measure = λ now. length now.b - now.pos;
+  sca_tws = λ now. now.tpos ≤ length now.tb.now;
+  sca_tws-measure = λ now. length now.tb - now.tpos;
+}
+
+abbrev pub handlers-plugin-impl-Kernel-matches_plugin_command {𝓁} :
+    given.handlers-plugin-impl-Kernel-matches_plugin_command-given {𝓁, _}
+handlers-plugin-impl-Kernel-matches_plugin_command = record {
+  mpc_c = λ now. now.i ≤ length now.args.self.now.plugin_commands;
+  mpc_c-measure = λ now. length now.args.self.plugin_commands - now.i;
+  mpc_a = λ now. now.j ≤ length now.cmd.now.aliases;
+  mpc_a-measure = λ now. length now.cmd.aliases - now.j;
+}
+
+abbrev pub handlers-plugin-impl-Kernel-lookup_server_any {𝓁} :
+    given.handlers-plugin-impl-Kernel-lookup_server_any-given {𝓁, _}
+handlers-plugin-impl-Kernel-lookup_server_any = record {
+  lsa_d = λ now. now.i ≤ length now.args.self.now.dynamic_servers;
+  lsa_d-measure = λ now. length now.args.self.dynamic_servers - now.i;
+}
+
+abbrev pub handlers-plugin-impl-Kernel-find_transfer_server_any {𝓁} :
+    given.handlers-plugin-impl-Kernel-find_transfer_server_any-given {𝓁, _}
+handlers-plugin-impl-Kernel-find_transfer_server_any = record {
+  fts_dn = λ now. now.i ≤ length now.args.self.now.dynamic_servers;
+  fts_dn-measure = λ now. length now.args.self.dynamic_servers - now.i;
+  fts_da = λ now. now.j ≤ length now.args.self.now.dynamic_servers;
+  fts_da-measure = λ now. length now.args.self.dynamic_servers - now.j;
+}
+
+abbrev pub handlers-plugin-impl-Kernel-on_plugin_command {𝓁} :
+    given.handlers-plugin-impl-Kernel-on_plugin_command-given {𝓁, _}
+handlers-plugin-impl-Kernel-on_plugin_command = record {
+  rs_u = λ now. now.i ≤ length now.self.old.dynamic_servers;
+  rs_u-measure = λ now. length now.self.dynamic_servers - now.i;
+  us_f = λ now. now.i ≤ length now.self.old.dynamic_servers;
+  us_f-measure = λ now. length now.self.dynamic_servers - now.i;
+  pcr_l = λ now. now.i ≤ length now.lines;
+  pcr_l-measure = λ now. length now.lines - now.i;
+}
+
+abbrev pub handlers-plugin-impl-Kernel-on_plugin_decision {𝓁} :
+    given.handlers-plugin-impl-Kernel-on_plugin_decision-given {𝓁, _}
+handlers-plugin-impl-Kernel-on_plugin_decision = record {
+  pd_c = λ now. now.ci ≤ length now.self.old.pending_console_hooks;
+  pd_c-measure = λ now. length now.self.pending_console_hooks - now.ci;
+  pd_p = λ now. (now.i ≤ length now.ids) × (now.self.old.players.taken ≡ 0);
+  pd_p-measure = λ now. length now.ids - now.i;
+  pd_ah = λ now. now.hi ≤ length now.on.now.data.pending_hooks;
+  pd_ah-measure = λ now. length now.on.data.pending_hooks - now.hi;
+  pd_rm = λ now. now.hi ≤ length now.on.old.data.pending_hooks;
+  pd_rm-measure = λ now. length now.on.data.pending_hooks - now.hi;
+}
+
+abbrev pub handlers-plugin-impl-Kernel-tick_pending_console_hooks {𝓁} :
+    given.handlers-plugin-impl-Kernel-tick_pending_console_hooks-given {𝓁, _}
+handlers-plugin-impl-Kernel-tick_pending_console_hooks = record {
+  tpc_f = λ now. now.i ≤ length now.old;
+  tpc_f-measure = λ now. length now.old - now.i;
+  tpc_e = λ now. (now.j ≤ length now.expired) × (now.self.old.players.taken ≡ 0);
+  tpc_e-measure = λ now. length now.expired - now.j;
+}
+
+abbrev pub handlers-plugin-impl-Kernel-drain_expired_player_action_hooks {𝓁} :
+    given.handlers-plugin-impl-Kernel-drain_expired_player_action_hooks-given {𝓁, _}
+handlers-plugin-impl-Kernel-drain_expired_player_action_hooks = record {
+  dpah_f = λ now. now.i ≤ length now.old;
+  dpah_f-measure = λ now. length now.old - now.i;
+  dpah_e = λ now. (now.j ≤ length now.expired) × (now.self.old.players.taken ≡ 0);
+  dpah_e-measure = λ now. length now.expired - now.j;
+}
+
+abbrev pub handlers-plugin-parse_port_u16 {𝓁} : given.handlers-plugin-parse_port_u16-given {𝓁, _}
+handlers-plugin-parse_port_u16 = record {
+  pp16_l = λ now. (now.i ≤ length now.b.now) × (now.acc ≤ 65535);
+  pp16_l-measure = λ now. length now.b - now.i;
+}
+
+abbrev pub handlers-plugin-parse_host_port_raw {𝓁} : given.handlers-plugin-parse_host_port_raw-given {𝓁, _}
+handlers-plugin-parse_host_port_raw = record {
+  phpr_l = λ now. now.start ≤ length now.b.now;
+  phpr_l-measure = λ now. length now.b - now.start;
+  phpr_r = λ now. (now.start ≤ now.end) × (now.end ≤ length now.b.now);
+  phpr_r-measure = λ now. length now.b - now.end;
+  phpr_t = λ now. (now.start ≤ now.end) × (now.end ≤ length now.b.now);
+  phpr_t-measure = λ now. now.end - now.start;
+  phpr_br = λ now. now.i ≤ length now.tb.now;
+  phpr_br-measure = λ now. length now.tb - now.i;
+  phpr_co = λ now. now.j ≤ length now.tb.now;
+  phpr_co-measure = λ now. length now.tb - now.j;
+}
+
+abbrev pub handlers-plugin-parse_raw_server_address {𝓁} : given.handlers-plugin-parse_raw_server_address-given {𝓁, _}
+handlers-plugin-parse_raw_server_address = record {
+  prsa_l = λ now. now.i ≤ length now.cd.now;
+  prsa_l-measure = λ now. length now.cd - now.i;
+}
+
+abbrev pub handlers-plugin-parse_bind_port {𝓁} : given.handlers-plugin-parse_bind_port-given {𝓁, _}
+handlers-plugin-parse_bind_port = record {
+  pbp_l = λ now. now.i ≤ length now.b.now;
+  pbp_l-measure = λ now. length now.b - now.i;
+}
+
+abbrev pub handlers-plugin-parse_semver3 {𝓁} : given.handlers-plugin-parse_semver3-given {𝓁, _}
+handlers-plugin-parse_semver3 = record {
+  ps3_l = λ now. (now.i ≤ length now.b.now) × (now.pidx ≤ 3);
+  ps3_l-measure = λ now. length now.b - now.i;
+}
+
+abbrev pub handlers-plugin-resolve_spec_in_catalog {𝓁} : given.handlers-plugin-resolve_spec_in_catalog-given {𝓁, _}
+handlers-plugin-resolve_spec_in_catalog = record {
+  rsic_at = λ now. now.i ≤ length now.b.now;
+  rsic_at-measure = λ now. length now.b - now.i;
+  rsic_uv = λ now. now.j ≤ length now.args.catalog.now;
+  rsic_uv-measure = λ now. length now.args.catalog - now.j;
+  rsic_u = λ now. now.j ≤ length now.args.catalog.now;
+  rsic_u-measure = λ now. length now.args.catalog - now.j;
+  rsic_nm = λ now. now.k ≤ length now.args.catalog.now;
+  rsic_nm-measure = λ now. length now.args.catalog - now.k;
+}
+
+abbrev pub handlers-plugin-plan_has_uuid {𝓁} : given.handlers-plugin-plan_has_uuid-given {𝓁, _}
+handlers-plugin-plan_has_uuid = record {
+  phu_l = λ now. now.i ≤ length now.args.list.now;
+  phu_l-measure = λ now. length now.args.list - now.i;
+}
+
+abbrev pub handlers-plugin-find_catalog_exact {𝓁} : given.handlers-plugin-find_catalog_exact-given {𝓁, _}
+handlers-plugin-find_catalog_exact = record {
+  fce_l = λ now. now.i ≤ length now.args.catalog.now;
+  fce_l-measure = λ now. length now.args.catalog - now.i;
+}
+
+abbrev pub handlers-plugin-resolve_pack_plan_cfg {𝓁} : given.handlers-plugin-resolve_pack_plan_cfg-given {𝓁, _}
+handlers-plugin-resolve_pack_plan_cfg = record {
+  rpp_def = λ now. now.i ≤ length now.args.rp.now.default;
+  rpp_def-measure = λ now. length now.args.rp.default - now.i;
+  rpp_srv = λ now. now.si ≤ length now.args.rp.now.servers;
+  rpp_srv-measure = λ now. length now.args.rp.servers - now.si;
+  rpp_ss = λ now. now.j ≤ length now.specs.now;
+  rpp_ss-measure = λ now. length now.specs - now.j;
+}
+
+abbrev pub handlers-plugin-sanitize_pack_plan_list {𝓁} : given.handlers-plugin-sanitize_pack_plan_list-given {𝓁, _}
+handlers-plugin-sanitize_pack_plan_list = record {
+  spp_l = λ now. now.i ≤ length now.args.raw;
+  spp_l-measure = λ now. length now.args.raw - now.i;
+}

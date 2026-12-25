@@ -1,0 +1,77 @@
+from Prim.Native.Nat use min, ℕ, ◌+◌, ◌-◌, ◌^◌
+from Rattle.endgate_session.types use
+    leg-CloseMode as CloseMode,
+    link-ConnectStage as ConnectStage,
+    link-Fade as Fade,
+    link-Link as Link,
+    link-OrphanStage as OrphanStage,
+    player-PendingActionHook as PendingActionHook,
+    player-Player as Player
+from native.Bool use eqb, ltb
+from native.List use length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+abbrev pub is_graceful : CloseMode → Bool
+is_graceful CloseMode.Graceful = true
+is_graceful CloseMode.Abort = false
+
+abbrev pub sum_lengths : List (List ℕ) → ℕ
+sum_lengths [] = 0
+sum_lengths (x ∷ xs) = length x + sum_lengths xs
+
+abbrev pub min_opt : Option ℕ → Option ℕ → Option ℕ
+min_opt (some a) (some b) = some (cond (ltb a b) a b)
+min_opt (some a) none = some a
+min_opt none (some b) = some b
+min_opt none none = none
+
+abbrev pub fade_deadline : Fade → ℕ
+fade_deadline f =
+    elim f.spawn_deadline_ms [
+      | some sd ↦ cond (ltb sd f.next_keep_black_ms) sd f.next_keep_black_ms
+      | none ↦ f.next_keep_black_ms
+    ]
+
+abbrev pub link_deadline : Link → Option ℕ
+link_deadline (Link.Connecting (ConnectStage.Pending p) _) = some p.deadline_ms
+link_deadline (Link.Connecting (ConnectStage.Joining _ dl) _) = some dl
+link_deadline (Link.Linked _) = none
+link_deadline (Link.Switching _ next _) = some next.deadline_ms
+link_deadline (Link.Dark _ _ fade _) = some (fade_deadline fade)
+link_deadline (Link.AwaitingSpawn _ fade) = some (fade_deadline fade)
+link_deadline (Link.Orphaned (OrphanStage.Pending p) _) = some p.deadline_ms
+link_deadline (Link.Orphaned (OrphanStage.Dark _ fade) _) = some (fade_deadline fade)
+link_deadline (Link.AwaitingPluginRoute _ _ dl _) = some dl
+
+abbrev pub pending_hooks_deadline_acc : Option ℕ → List PendingActionHook → Option ℕ
+pending_hooks_deadline_acc acc [] = acc
+pending_hooks_deadline_acc acc (h ∷ hs) = pending_hooks_deadline_acc (min_opt acc (some h.deadline_ms)) hs
+
+abbrev pub pending_hooks_deadline : List PendingActionHook → Option ℕ
+pending_hooks_deadline hs = pending_hooks_deadline_acc none hs
+
+abbrev pub player_deadline : Player → ℕ → ℕ → Option ℕ
+player_deadline p last_read read_timeout =
+    let own : Option ℕ =
+      elim p [
+        | Player.Handshake hs ↦ some hs.deadline_ms
+        | Player.Login lg ↦ some lg.deadline_ms
+        | Player.AwaitingPluginPreLogin ap ↦ some ap.deadline_ms
+        | Player.ComputingLogin cl ↦ some cl.deadline_ms
+        | Player.AwaitingKeys ak ↦ some ak.deadline_ms
+        | Player.ClientHandshake ch ↦ some ch.deadline_ms
+        | Player.AwaitingPluginLogin al ↦ some al.deadline_ms
+        | Player.ResourcePacks rp ↦ some rp.deadline_ms
+        | Player.Online on ↦ min_opt (min_opt (link_deadline on.link) (pending_hooks_deadline on.data.pending_hooks)) on.data.hud_restore_at_ms
+        | Player.Closing cl ↦ cond (eqb cl.deadline_ms (2 ^ 64 - 1)) none (some cl.deadline_ms)
+      ] in
+    let is_cl : Bool =
+      elim p [
+        | Player.Closing _ ↦ true
+        | _ ↦ false
+      ] in
+    let rdl : Option ℕ =
+      cond is_cl none (cond (ltb 0 read_timeout) (some (min (last_read + read_timeout) (2 ^ 64 - 1))) none) in
+    min_opt own rdl

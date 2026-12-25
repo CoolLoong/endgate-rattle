@@ -1,0 +1,708 @@
+#![targets("x86_64-linux")]
+#![total(derives)]
+#![never_panics]
+
+use core::sync::atomic::{AtomicBool, Ordering};
+use endgate_formats::{Compression, CompressionAlgorithm, batch};
+use endgate_kernel::ProxyConfig;
+use endgate_net::{
+    ConnEvent, Connection, HostEvent, TLS_REFUSAL, offer_request, offline_identity, parse_response,
+};
+use endgate_protocol::{
+    Bytes, Clientbound, CompressionAlgo, PlayStatusCode, ProtocolVersion, RawPacket, clientbound,
+    consts, encode, ids,
+};
+use endgate_session::TransportPeer;
+use endgate_shell::pump::handle_host_open_offer;
+use endgate_shell::transport::TransportArena;
+use endgate_shell::{
+    EpollPoller, ProxyServer, ProxyStartOptions, SockAddr, TcpListenerOs, UdpSocketOs,
+    encode_p384_sec1_pem, format_host_port, load_or_create_server_identity_key, monotonic_now_ns,
+    parse_p384_pem, sockaddr_to_std,
+};
+use endgate_testkit::{
+    BackendConfig, TestBackend, build_client_login, build_proxy_config, decode_raw_text,
+    encode_one, fill_det_entropy, http_roundtrip, make_command_request, make_p384_key,
+    nethernet_ping, nethernet_post_offer, pump_client_udp, real_unix_i64, real_unix_u64, run_case,
+    write_stdout,
+};
+use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::os::linux;
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+
+#[partial]
+#[unconfined]
+fn test_keyfile_sec1_pem_roundtrip() -> bool {
+    let Some(sk) = make_p384_key(0x2a) else {
+        return false;
+    };
+    let Some(pem) = encode_p384_sec1_pem(&sk) else {
+        return false;
+    };
+    let Some(parsed) = parse_p384_pem(pem.as_str()) else {
+        return false;
+    };
+    if parsed.to_bytes() != sk.to_bytes() {
+        return false;
+    }
+    let test_path = "/tmp/endgate_rattle_test_key.pem";
+    let _ = fs::remove_file(test_path);
+    let Ok((k1, created1)) = load_or_create_server_identity_key(test_path) else {
+        return false;
+    };
+    if !created1 {
+        return false;
+    }
+    let Ok((k2, created2)) = load_or_create_server_identity_key(test_path) else {
+        return false;
+    };
+    let _ = fs::remove_file(test_path);
+    !created2 && k1.to_bytes() == k2.to_bytes()
+}
+
+#[partial]
+#[unconfined]
+fn test_proxy_boot_probe_tls_refusal_and_console() -> bool {
+    let toml = "config-version = \"0.0.1\"\nbind = \"127.0.0.1:0\"\nmotd = \"Rattle Proxy\"\nshow-max-players = 250\nonline-mode = false\nplayer-info-forwarding-mode = \"none\"\n[servers]\nlobby = \"127.0.0.1:19199\"\ntry = [\"lobby\"]\n";
+    let Ok(cfg) = ProxyConfig::from_toml_str(toml) else {
+        return false;
+    };
+    let Some(sk) = make_p384_key(0x3b) else {
+        return false;
+    };
+    let Ok(proxy) = ProxyServer::start(ProxyStartOptions {
+        config: cfg,
+        config_path: None,
+        key_path: None,
+        server_key: Some(sk),
+        enable_online_keys: false,
+        log_to_stdout: false,
+    }) else {
+        return false;
+    };
+    let port = proxy.local_addr().port();
+
+    let Some(ping) = nethernet_ping("127.0.0.1", port, 2000) else {
+        proxy.shutdown();
+        return false;
+    };
+    if ping.description.as_str() != "Rattle Proxy"
+        || ping.players.max != 250
+        || ping.players.online != 0
+        || ping.version.protocol != ProtocolVersion::MAXIMUM_VERSION.get_protocol()
+    {
+        proxy.shutdown();
+        return false;
+    }
+
+    let target = format_host_port("127.0.0.1", port);
+    let tls_ok = match TcpStream::connect(target.as_str()) {
+        Ok(mut s) => {
+            let _ = s.set_read_timeout(Some(Duration::from_millis(1000)));
+            let _ = s.write_all(&[0x16, 0x03, 0x01, 0x00, 0x01, 0x00]);
+            let mut r = [0u8; 16];
+            match s.read(&mut r) {
+                Ok(n) => n == 7 && &r[0..7] == &TLS_REFUSAL,
+                Err(_) => false,
+            }
+        }
+        Err(_) => false,
+    };
+    if !tls_ok {
+        proxy.shutdown();
+        return false;
+    }
+
+    let info_out = proxy.execute_console_command("endgate info");
+    let glist_out = proxy.execute_console_command("glist");
+    let stop_out = proxy.execute_console_command("stop");
+    proxy.shutdown();
+    info_out.len() == 2 && glist_out.len() == 2 && stop_out.is_empty() && proxy.is_shutdown()
+}
+
+#[partial]
+#[unconfined]
+fn test_e2e_client_proxy_two_backends_login_play_and_switch() -> bool {
+    let v = ProtocolVersion::MAXIMUM_VERSION;
+    let Some(b1_sk) = make_p384_key(0x51) else {
+        return false;
+    };
+    let Some(b2_sk) = make_p384_key(0x62) else {
+        return false;
+    };
+    let Some(proxy_sk) = make_p384_key(0x73) else {
+        return false;
+    };
+    let Some(cli_sk) = make_p384_key(0x84) else {
+        return false;
+    };
+
+    let Some(mut lobby) = TestBackend::start(BackendConfig::simple("lobby", b1_sk, 10, 10, 0, 0x11))
+    else {
+        return false;
+    };
+    let Some(mut survival) =
+        TestBackend::start(BackendConfig::simple("survival", b2_sk, 99, 99, 2, 0x22))
+    else {
+        lobby.shutdown();
+        return false;
+    };
+
+    let Some(cfg) = build_proxy_config(
+        "E2E Proxy",
+        &[("lobby", lobby.addr.port()), ("survival", survival.addr.port())],
+    ) else {
+        lobby.shutdown();
+        survival.shutdown();
+        return false;
+    };
+    let Ok(proxy) = ProxyServer::start(ProxyStartOptions {
+        config: cfg,
+        config_path: None,
+        key_path: None,
+        server_key: Some(proxy_sk),
+        enable_online_keys: false,
+        log_to_stdout: false,
+    }) else {
+        lobby.shutdown();
+        survival.shutdown();
+        return false;
+    };
+
+    let Ok(cli_udp) = UdpSocketOs::bind(SockAddr::v4([127, 0, 0, 1], 0)) else {
+        proxy.shutdown();
+        lobby.shutdown();
+        survival.shutdown();
+        return false;
+    };
+    let Ok(cli_sa) = cli_udp.local_addr() else {
+        proxy.shutdown();
+        lobby.shutdown();
+        survival.shutdown();
+        return false;
+    };
+    let cli_addr = sockaddr_to_std(cli_sa);
+    let now_u = real_unix_u64();
+    let now_i = real_unix_i64();
+    let Some(cli_id) = offline_identity(&cli_sk, now_i) else {
+        proxy.shutdown();
+        lobby.shutdown();
+        survival.shutdown();
+        return false;
+    };
+    let cli_ent = fill_det_entropy(0x44);
+    let Ok((mut cli_conn, offer_sdp)) = Connection::offer(cli_addr, &cli_id, &cli_ent, now_u)
+    else {
+        proxy.shutdown();
+        lobby.shutdown();
+        survival.shutdown();
+        return false;
+    };
+    let Some(ans_sdp) =
+        nethernet_post_offer("127.0.0.1", proxy.local_addr().port(), 1, offer_sdp.as_str(), 3000)
+    else {
+        proxy.shutdown();
+        lobby.shutdown();
+        survival.shutdown();
+        return false;
+    };
+    let t0 = monotonic_now_ns() / 1_000_000;
+    if cli_conn.accept_answer(ans_sdp.as_str(), now_i, t0).is_err() {
+        proxy.shutdown();
+        lobby.shutdown();
+        survival.shutdown();
+        return false;
+    }
+
+    let mut buf = [0u8; 65536];
+    let mut cli_open = false;
+    let mut spins: usize = 0;
+    while spins < 400 && !cli_open {
+        spins += 1;
+        let t = monotonic_now_ns() / 1_000_000;
+        pump_client_udp(&mut cli_conn, &cli_udp, t, &mut buf);
+        while let Some(ev) = cli_conn.poll_event() {
+            if ev == ConnEvent::Open {
+                cli_open = true;
+            }
+        }
+        let _ = thread::try_sleep(Duration::from_millis(5));
+    }
+    if !cli_open {
+        proxy.shutdown();
+        lobby.shutdown();
+        survival.shutdown();
+        return false;
+    }
+
+    let req_ns = encode::encode_request_network_settings(v, v.get_protocol()).into_vec();
+    let t1 = monotonic_now_ns() / 1_000_000;
+    cli_conn.send(encode_one(req_ns, None), t1);
+
+    let mut cli_comp: Option<Compression> = None;
+    let mut got_login_ok = false;
+    let mut got_start_game = false;
+    let mut got_lobby_echo = false;
+    let mut sent_lobby_ping = false;
+    let mut sent_switch = false;
+    let mut saw_change_dim = false;
+    let mut sent_surv_ping = false;
+    let mut got_surv_echo = false;
+
+    let Some(login_frame) = build_client_login(&cli_sk, "Steve") else {
+        proxy.shutdown();
+        lobby.shutdown();
+        survival.shutdown();
+        return false;
+    };
+
+    let mut step: usize = 0;
+    while step < 1200 && !got_surv_echo {
+        step += 1;
+        let t = monotonic_now_ns() / 1_000_000;
+        pump_client_udp(&mut cli_conn, &cli_udp, t, &mut buf);
+        while let Some(batch_bytes) = cli_conn.poll_message() {
+            if let Ok(frames) = batch::decode(batch_bytes.as_slice(), cli_comp) {
+                let mut fi: usize = 0;
+                while fi < frames.len() {
+                    if let Ok(rp) = RawPacket::parse(v, Bytes::from_vec(frames[fi].clone())) {
+                        match clientbound(v, &rp) {
+                            Some(Ok(Clientbound::NetworkSettings(ns))) => {
+                                let algo = match ns.algorithm {
+                                    CompressionAlgo::Zlib => CompressionAlgorithm::Zlib,
+                                    CompressionAlgo::Snappy => CompressionAlgorithm::Snappy,
+                                    CompressionAlgo::None => CompressionAlgorithm::None,
+                                };
+                                cli_comp = Some(Compression::new(algo, ns.threshold, 6));
+                                cli_conn.send(encode_one(login_frame.clone(), cli_comp), t);
+                            }
+                            Some(Ok(Clientbound::ServerHandshake(_))) => {
+                                let c2s = encode::encode_client_to_server_handshake(v).into_vec();
+                                cli_conn.send(encode_one(c2s, cli_comp), t);
+                            }
+                            Some(Ok(Clientbound::PlayStatus(PlayStatusCode(code))))
+                                if code == consts::play_status_login_success(v) =>
+                            {
+                                got_login_ok = true;
+                            }
+                            Some(Ok(Clientbound::StartGame(sg))) => {
+                                let body = rp.body().as_slice();
+                                let seed_zero = sg.seed_span.1 == 8
+                                    && sg.seed_span.0 <= body.len()
+                                    && body.len() - sg.seed_span.0 >= 8
+                                    && &body[sg.seed_span.0..sg.seed_span.0 + 8] == &[0u8; 8];
+                                let csg_off = sg.client_side_generation_span.0;
+                                let csg_false = csg_off < body.len() && body[csg_off] == 0;
+                                if sg.runtime_id.0 == 10 && seed_zero && csg_false {
+                                    got_start_game = true;
+                                }
+                            }
+                            Some(Ok(Clientbound::ChangeDimension(_))) => {
+                                saw_change_dim = true;
+                            }
+                            _ if rp.id() == ids::TEXT_PACKET => {
+                                if let Some(tm) = decode_raw_text(rp.body()) {
+                                    match tm.as_bytes() {
+                                        b"lobby:ping-lobby" => got_lobby_echo = true,
+                                        b"survival:ping-survival" => got_surv_echo = true,
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    fi += 1;
+                }
+            }
+        }
+        if got_login_ok && got_start_game && !sent_lobby_ping {
+            sent_lobby_ping = true;
+            cli_conn.send(
+                encode_one(encode::encode_text(v, "ping-lobby").into_vec(), cli_comp),
+                t,
+            );
+        }
+        if got_lobby_echo && !sent_switch {
+            sent_switch = true;
+            cli_conn.send(
+                encode_one(make_command_request("/server survival"), cli_comp),
+                t,
+            );
+        }
+        if saw_change_dim && !sent_surv_ping {
+            sent_surv_ping = true;
+            cli_conn.send(
+                encode_one(encode::encode_text(v, "ping-survival").into_vec(), cli_comp),
+                t,
+            );
+        }
+        let _ = thread::try_sleep(Duration::from_millis(5));
+    }
+
+    let glist_after = proxy.execute_console_command("glist survival");
+    let count_ok = proxy.player_count() == 1
+        && !glist_after.is_empty()
+        && glist_after[0].as_str() == "§3[survival] §7(1)§r: Steve";
+    cli_conn.close();
+    proxy.shutdown();
+    lobby.shutdown();
+    survival.shutdown();
+    got_login_ok && got_start_game && got_lobby_echo && saw_change_dim && got_surv_echo && count_ok
+}
+
+#[partial]
+#[unconfined]
+fn test_peer_without_offer_is_closed() -> bool {
+    let Some(proxy_sk) = make_p384_key(0x95) else {
+        return false;
+    };
+    let toml = "config-version = \"0.0.1\"\nbind = \"127.0.0.1:0\"\nmotd = \"NoOffer\"\nshow-max-players = 10\nonline-mode = false\nplayer-info-forwarding-mode = \"none\"\n[servers]\nlobby = \"127.0.0.1:19199\"\ntry = [\"lobby\"]\n";
+    let Ok(cfg) = ProxyConfig::from_toml_str(toml) else {
+        return false;
+    };
+    let Ok(proxy) = ProxyServer::start(ProxyStartOptions {
+        config: cfg,
+        config_path: None,
+        key_path: None,
+        server_key: Some(proxy_sk),
+        enable_online_keys: false,
+        log_to_stdout: false,
+    }) else {
+        return false;
+    };
+    let port = proxy.local_addr().port();
+
+    let authority = format_host_port("127.0.0.1", port);
+    let unsigned_sdp = "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 127.0.0.1\r\na=ice-ufrag:aaaa\r\na=ice-pwd:bbbbbbbbbbbbbbbbbbbbbbbb\r\na=fingerprint:sha-256 00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00\r\na=setup:actpass\r\n";
+    let req = offer_request(authority.as_str(), 42, unsigned_sdp);
+    let refused_unsigned = match http_roundtrip("127.0.0.1", port, req.as_slice(), 2000) {
+        Some(raw) => match parse_response(raw.as_slice()) {
+            Ok((200, body)) => body == b"37",
+            _ => false,
+        },
+        None => false,
+    };
+
+    let Ok(poller) = EpollPoller::create() else {
+        proxy.shutdown();
+        return false;
+    };
+    let Ok(host_udp) = UdpSocketOs::bind_v4([127, 0, 0, 1], 0) else {
+        proxy.shutdown();
+        return false;
+    };
+    let Some(sk2) = make_p384_key(0x96) else {
+        proxy.shutdown();
+        return false;
+    };
+    let mut arena = TransportArena::new(sk2, host_udp);
+    let missing_offer = arena.take_pending_offer(TransportPeer(999)).is_none();
+    let offerless_peer_closed = {
+        let Some(cli_id) = offline_identity(&sk2, real_unix_i64()) else {
+            arena.destroy(&poller);
+            proxy.shutdown();
+            return false;
+        };
+        let ent1 = fill_det_entropy(0x97);
+        let ent2 = fill_det_entropy(0x98);
+        let local_std = sockaddr_to_std(SockAddr::v4([127, 0, 0, 1], 19132));
+        match Connection::offer(local_std, &cli_id, &ent1, real_unix_u64()) {
+            Ok((_c, offer_sdp)) => match arena.host.answer(
+                offer_sdp.as_str(),
+                local_std,
+                &ent2,
+                real_unix_u64(),
+                monotonic_now_ns() / 1_000_000,
+            ) {
+                Ok((pid, _ans)) => {
+                    let refused = handle_host_open_offer(&mut arena, pid).is_none();
+                    let mut saw_closed = false;
+                    while let Some(ev) = arena.host.poll_event() {
+                        if let HostEvent::Closed(cp) = ev {
+                            if cp == pid {
+                                saw_closed = true;
+                            }
+                        }
+                    }
+                    refused && saw_closed
+                }
+                Err(_) => false,
+            },
+            Err(_) => false,
+        }
+    };
+    let cap_fail_closed = {
+        let Some(vk) = sk2.verifying_key() else {
+            arena.destroy(&poller);
+            proxy.shutdown();
+            return false;
+        };
+        let mut all_ok = true;
+        let mut i: u64 = 0;
+        while i < 512 {
+            let ok = arena.insert_pending_offer(
+                TransportPeer(i),
+                endgate_auth::OfferCheck {
+                    key: vk,
+                    expected_xuid: None,
+                    expected_cpk: None,
+                },
+            );
+            if !ok {
+                all_ok = false;
+            }
+            i += 1;
+        }
+        let overflow_rejected = !arena.insert_pending_offer(
+            TransportPeer(512),
+            endgate_auth::OfferCheck {
+                key: vk,
+                expected_xuid: None,
+                expected_cpk: None,
+            },
+        );
+        all_ok && overflow_rejected
+    };
+    arena.destroy(&poller);
+
+    let count_zero = proxy.player_count() == 0;
+    proxy.shutdown();
+    refused_unsigned && missing_offer && offerless_peer_closed && cap_fail_closed && count_zero
+}
+
+#[partial]
+#[unconfined]
+fn test_probe_answered_during_5s_backend_stall() -> bool {
+    let v = ProtocolVersion::MAXIMUM_VERSION;
+    let Ok(stall_tcp) = TcpListenerOs::bind(SockAddr::v4([127, 0, 0, 1], 0)) else {
+        return false;
+    };
+    let Ok(stall_sa) = stall_tcp.local_addr() else {
+        return false;
+    };
+    let stall_port = stall_sa.port();
+    let stall_stop = Arc::new(AtomicBool::new(false));
+    let stall_stop_bg = Arc::clone(&stall_stop);
+    let stall_accepted = Arc::new(AtomicBool::new(false));
+    let stall_accepted_bg = Arc::clone(&stall_accepted);
+
+    let stall_thread = thread::spawn(move || {
+        let mut held = Vec::new();
+        while !stall_stop_bg.load(Ordering::Acquire) {
+            if let Ok((s, _)) = stall_tcp.accept() {
+                stall_accepted_bg.store(true, Ordering::Release);
+                held.push(s);
+            }
+            let _ = thread::try_sleep(Duration::from_millis(5));
+        }
+    });
+
+    let Some(proxy_sk) = make_p384_key(0xa1) else {
+        stall_stop.store(true, Ordering::Release);
+        let _ = stall_thread.join();
+        return false;
+    };
+    let Some(cli_sk) = make_p384_key(0xa2) else {
+        stall_stop.store(true, Ordering::Release);
+        let _ = stall_thread.join();
+        return false;
+    };
+
+    let stall_hp = format_host_port("127.0.0.1", stall_port);
+    let mut toml = String::from("config-version = \"0.0.1\"\nbind = \"127.0.0.1:0\"\nmotd = \"NonBlocking\"\nshow-max-players = 42\nonline-mode = false\nplayer-info-forwarding-mode = \"none\"\n[servers]\nstall = \"");
+    toml.push_str(stall_hp.as_str());
+    toml.push_str("\"\ntry = [\"stall\"]\n[advanced]\nlogin-ratelimit = 0\nconnection-timeout = 5000\n");
+
+    let Ok(cfg) = ProxyConfig::from_toml_str(toml.as_str()) else {
+        stall_stop.store(true, Ordering::Release);
+        let _ = stall_thread.join();
+        return false;
+    };
+    let Ok(proxy) = ProxyServer::start(ProxyStartOptions {
+        config: cfg,
+        config_path: None,
+        key_path: None,
+        server_key: Some(proxy_sk),
+        enable_online_keys: false,
+        log_to_stdout: false,
+    }) else {
+        stall_stop.store(true, Ordering::Release);
+        let _ = stall_thread.join();
+        return false;
+    };
+
+    let Ok(cli_udp) = UdpSocketOs::bind(SockAddr::v4([127, 0, 0, 1], 0)) else {
+        proxy.shutdown();
+        stall_stop.store(true, Ordering::Release);
+        let _ = stall_thread.join();
+        return false;
+    };
+    let Ok(cli_sa) = cli_udp.local_addr() else {
+        proxy.shutdown();
+        stall_stop.store(true, Ordering::Release);
+        let _ = stall_thread.join();
+        return false;
+    };
+    let now_u = real_unix_u64();
+    let now_i = real_unix_i64();
+    let Some(cli_id) = offline_identity(&cli_sk, now_i) else {
+        proxy.shutdown();
+        stall_stop.store(true, Ordering::Release);
+        let _ = stall_thread.join();
+        return false;
+    };
+    let cli_ent = fill_det_entropy(0xa3);
+    let Ok((mut cli_conn, offer_sdp)) =
+        Connection::offer(sockaddr_to_std(cli_sa), &cli_id, &cli_ent, now_u)
+    else {
+        proxy.shutdown();
+        stall_stop.store(true, Ordering::Release);
+        let _ = stall_thread.join();
+        return false;
+    };
+    let Some(ans_sdp) =
+        nethernet_post_offer("127.0.0.1", proxy.local_addr().port(), 7, offer_sdp.as_str(), 3000)
+    else {
+        proxy.shutdown();
+        stall_stop.store(true, Ordering::Release);
+        let _ = stall_thread.join();
+        return false;
+    };
+    let t0 = monotonic_now_ns() / 1_000_000;
+    if cli_conn.accept_answer(ans_sdp.as_str(), now_i, t0).is_err() {
+        proxy.shutdown();
+        stall_stop.store(true, Ordering::Release);
+        let _ = stall_thread.join();
+        return false;
+    }
+
+    let mut buf = [0u8; 65536];
+    let mut cli_open = false;
+    let mut spins: usize = 0;
+    while spins < 400 && !cli_open {
+        spins += 1;
+        let t = monotonic_now_ns() / 1_000_000;
+        pump_client_udp(&mut cli_conn, &cli_udp, t, &mut buf);
+        while let Some(ev) = cli_conn.poll_event() {
+            if ev == ConnEvent::Open {
+                cli_open = true;
+            }
+        }
+        let _ = thread::try_sleep(Duration::from_millis(5));
+    }
+    if !cli_open {
+        proxy.shutdown();
+        stall_stop.store(true, Ordering::Release);
+        let _ = stall_thread.join();
+        return false;
+    }
+
+    let req_ns = encode::encode_request_network_settings(v, v.get_protocol()).into_vec();
+    let t1 = monotonic_now_ns() / 1_000_000;
+    cli_conn.send(encode_one(req_ns, None), t1);
+    let Some(login_frame) = build_client_login(&cli_sk, "StallTest") else {
+        proxy.shutdown();
+        stall_stop.store(true, Ordering::Release);
+        let _ = stall_thread.join();
+        return false;
+    };
+    let mut cli_comp: Option<Compression> = None;
+
+    let mut step: usize = 0;
+    while step < 600 && !stall_accepted.load(Ordering::Acquire) {
+        step += 1;
+        let t = monotonic_now_ns() / 1_000_000;
+        pump_client_udp(&mut cli_conn, &cli_udp, t, &mut buf);
+        while let Some(batch_bytes) = cli_conn.poll_message() {
+            if let Ok(frames) = batch::decode(batch_bytes.as_slice(), cli_comp) {
+                let mut fi: usize = 0;
+                while fi < frames.len() {
+                    if let Ok(rp) = RawPacket::parse(v, Bytes::from_vec(frames[fi].clone())) {
+                        match clientbound(v, &rp) {
+                            Some(Ok(Clientbound::NetworkSettings(ns))) => {
+                                let algo = match ns.algorithm {
+                                    CompressionAlgo::Zlib => CompressionAlgorithm::Zlib,
+                                    CompressionAlgo::Snappy => CompressionAlgorithm::Snappy,
+                                    CompressionAlgo::None => CompressionAlgorithm::None,
+                                };
+                                cli_comp = Some(Compression::new(algo, ns.threshold, 6));
+                                cli_conn.send(encode_one(login_frame.clone(), cli_comp), t);
+                            }
+                            Some(Ok(Clientbound::ServerHandshake(_))) => {
+                                let c2s = encode::encode_client_to_server_handshake(v).into_vec();
+                                cli_conn.send(encode_one(c2s, cli_comp), t);
+                            }
+                            _ => {}
+                        }
+                    }
+                    fi += 1;
+                }
+            }
+        }
+        let _ = thread::try_sleep(Duration::from_millis(5));
+    }
+
+    let accepted_ok = stall_accepted.load(Ordering::Acquire);
+    let probe_start_ns = monotonic_now_ns();
+    let ping_opt = nethernet_ping("127.0.0.1", proxy.local_addr().port(), 1000);
+    let probe_elapsed_ms = monotonic_now_ns().saturating_sub(probe_start_ns) / 1_000_000;
+
+    let ping_ok = match ping_opt {
+        Some(p) => p.description.as_str() == "NonBlocking" && p.players.max == 42,
+        None => false,
+    };
+
+    cli_conn.close();
+    proxy.shutdown();
+    stall_stop.store(true, Ordering::Release);
+    let _ = stall_thread.join();
+
+    accepted_ok && ping_ok && probe_elapsed_ms < 50
+}
+
+#[partial]
+#[unconfined]
+fn main() {
+    let mut passed: usize = 0;
+    let mut failed: usize = 0;
+    run_case(
+        "keyfile_sec1_pem_roundtrip",
+        test_keyfile_sec1_pem_roundtrip(),
+        &mut passed,
+        &mut failed,
+    );
+    run_case(
+        "proxy_boot_probe_tls_refusal_and_console",
+        test_proxy_boot_probe_tls_refusal_and_console(),
+        &mut passed,
+        &mut failed,
+    );
+    run_case(
+        "e2e_client_proxy_two_backends_login_play_and_switch",
+        test_e2e_client_proxy_two_backends_login_play_and_switch(),
+        &mut passed,
+        &mut failed,
+    );
+    run_case(
+        "peer_without_offer_is_closed",
+        test_peer_without_offer_is_closed(),
+        &mut passed,
+        &mut failed,
+    );
+    run_case(
+        "probe_answered_during_5s_backend_stall",
+        test_probe_answered_during_5s_backend_stall(),
+        &mut passed,
+        &mut failed,
+    );
+    if failed > 0 {
+        write_stdout("FAILED\n");
+        linux::exit_group(1);
+    }
+    write_stdout("ALL_PASSED 5/5\n");
+}

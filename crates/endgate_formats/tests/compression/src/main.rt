@@ -1,0 +1,384 @@
+#![targets("x86_64-linux")]
+#![never_panics]
+
+use endgate_formats::{
+    Compression, CompressionAlgorithm, CompressionError, DEFLATE_HEADER, MAX_DECOMPRESSED,
+    SNAPPY_HEADER, STORED_HEADER, can_pass_through, decode, decode_with_limit, encode,
+    encode_decode_roundtrip, join, join_split_roundtrip, raw_deflate, raw_deflate_roundtrip,
+    raw_inflate_bounded, snappy_compress, snappy_decompress, snappy_roundtrip, split,
+};
+use std::os::linux;
+
+#[total]
+fn make_vec(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::<u8>::with_capacity(bytes.len());
+    out.extend_from_copies(bytes);
+    out
+}
+
+#[total]
+fn make_repeated_byte(val: u8, count: usize) -> Vec<u8>
+    requires { count ≤ 67108864 }
+    ensures { length result ≡ count }
+{
+    let mut out = Vec::<u8>::new();
+    out.resize_with_copies(count, val);
+    out
+}
+
+#[total]
+fn zlib(threshold: u16) -> Compression {
+    Compression::new(CompressionAlgorithm::Zlib, threshold, -1)
+}
+
+#[total]
+fn snappy_cfg(threshold: u16) -> Compression {
+    Compression::new(CompressionAlgorithm::Snappy, threshold, -1)
+}
+
+#[total]
+fn test_can_pass_through() -> bool {
+    let z = Some(Compression::new(CompressionAlgorithm::Zlib, 256, 6));
+    let s = Some(Compression::new(CompressionAlgorithm::Snappy, 256, 6));
+    let n = Some(Compression::new(CompressionAlgorithm::None, 256, 6));
+    let deflated: [u8; 3] = [DEFLATE_HEADER, 1, 2];
+    let snapped: [u8; 3] = [SNAPPY_HEADER, 1, 2];
+    let stored: [u8; 3] = [STORED_HEADER, 1, 2];
+    let unknown: [u8; 3] = [0x42, 1, 2];
+    let empty: [u8; 0] = [];
+
+    can_pass_through(&deflated, z, z)
+        && !can_pass_through(&deflated, z, s)
+        && !can_pass_through(&deflated, z, n)
+        && can_pass_through(&snapped, s, s)
+        && !can_pass_through(&snapped, s, z)
+        && !can_pass_through(&snapped, s, n)
+        && can_pass_through(&stored, s, z)
+        && can_pass_through(&stored, z, n)
+        && !can_pass_through(&stored, None, z)
+        && !can_pass_through(&stored, z, None)
+        && !can_pass_through(&unknown, z, z)
+        && !can_pass_through(&empty, z, z)
+}
+
+#[total]
+fn check_mode_roundtrip(frames: &[Vec<u8>], mode: Option<Compression>) -> bool {
+    let ok1 = match encode(frames, mode) {
+        Ok(batch) => match decode(batch.as_slice(), mode) {
+            Ok(got) => got.as_slice() == frames,
+            Err(_) => false,
+        },
+        Err(_) => false,
+    };
+    let ok2 = match encode_decode_roundtrip(frames, mode) {
+        Ok(got) => got.as_slice() == frames,
+        Err(_) => false,
+    };
+    ok1 && ok2
+}
+
+#[total]
+fn test_batch_roundtrip_all_modes() -> bool {
+    let mut frames: Vec<Vec<u8>> = Vec::new();
+    frames.push(make_repeated_byte(7, 300));
+    frames.push(make_vec(b"\x09hello"));
+
+    let m0: Option<Compression> = None;
+    let m1 = Some(zlib(1));
+    let m2 = Some(zlib(10_000));
+    let m3 = Some(snappy_cfg(1));
+    let m4 = Some(Compression::new(CompressionAlgorithm::None, 0, -1));
+
+    let js_ok = match join_split_roundtrip(frames.as_slice()) {
+        Ok(got) => got == frames,
+        Err(_) => false,
+    };
+
+    let empty_frames: Vec<Vec<u8>> = Vec::new();
+    let empty_ok = check_mode_roundtrip(empty_frames.as_slice(), m1)
+        && check_mode_roundtrip(empty_frames.as_slice(), m3)
+        && check_mode_roundtrip(empty_frames.as_slice(), m0);
+
+    js_ok
+        && empty_ok
+        && check_mode_roundtrip(frames.as_slice(), m0)
+        && check_mode_roundtrip(frames.as_slice(), m1)
+        && check_mode_roundtrip(frames.as_slice(), m2)
+        && check_mode_roundtrip(frames.as_slice(), m3)
+        && check_mode_roundtrip(frames.as_slice(), m4)
+}
+
+#[total]
+fn test_under_threshold_stored() -> bool {
+    let mut frames: Vec<Vec<u8>> = Vec::new();
+    frames.push(make_repeated_byte(7, 300));
+
+    let under_ok = match encode(frames.as_slice(), Some(zlib(1000))) {
+        Ok(batch) => matches!(batch.as_slice(), &[STORED_HEADER, ..]),
+        Err(_) => false,
+    };
+    let over_zlib_ok = match encode(frames.as_slice(), Some(zlib(1))) {
+        Ok(batch) => matches!(batch.as_slice(), &[DEFLATE_HEADER, ..]),
+        Err(_) => false,
+    };
+    let over_snappy_ok = match encode(frames.as_slice(), Some(snappy_cfg(1))) {
+        Ok(batch) => matches!(batch.as_slice(), &[SNAPPY_HEADER, ..]),
+        Err(_) => false,
+    };
+    let level0_ok = match encode(
+        frames.as_slice(),
+        Some(Compression::new(CompressionAlgorithm::Zlib, 1, 0)),
+    ) {
+        Ok(batch) => matches!(batch.as_slice(), &[STORED_HEADER, ..]),
+        Err(_) => false,
+    };
+
+    under_ok && over_zlib_ok && over_snappy_ok && level0_ok
+}
+
+#[total]
+fn test_wrong_algorithm_and_empty_refused() -> bool {
+    let mut frames: Vec<Vec<u8>> = Vec::new();
+    frames.push(make_repeated_byte(7, 300));
+
+    let snappy_on_zlib = match encode(frames.as_slice(), Some(snappy_cfg(1))) {
+        Ok(snappy_batch) => match decode(snappy_batch.as_slice(), Some(zlib(1))) {
+            Err(CompressionError::UnsupportedAlgorithm) => true,
+            _ => false,
+        },
+        Err(_) => false,
+    };
+
+    let zlib_on_snappy = match encode(frames.as_slice(), Some(zlib(1))) {
+        Ok(zlib_batch) => match decode(zlib_batch.as_slice(), Some(snappy_cfg(1))) {
+            Err(CompressionError::UnsupportedAlgorithm) => true,
+            _ => false,
+        },
+        Err(_) => false,
+    };
+
+    let empty_batch: [u8; 0] = [];
+    let empty_refused = match decode(&empty_batch, Some(zlib(1))) {
+        Err(CompressionError::Corrupt) => true,
+        _ => false,
+    };
+
+    let trunc_split = match split(&[0x05, 1, 2]) {
+        Err(CompressionError::Corrupt) => true,
+        _ => false,
+    };
+
+    let bad_varint_split = match split(&[0x80, 0x80, 0x80, 0x80, 0x20]) {
+        Err(CompressionError::Corrupt) => true,
+        _ => false,
+    };
+
+    let join_check = match join(frames.as_slice()) {
+        Ok(j) => match split(j.as_slice()) {
+            Ok(s) => s == frames,
+            Err(_) => false,
+        },
+        Err(_) => false,
+    };
+
+    snappy_on_zlib && zlib_on_snappy && empty_refused && trunc_split && bad_varint_split && join_check
+}
+
+#[total]
+fn test_decompression_bombs_refused() -> bool {
+    let mut small_frames: Vec<Vec<u8>> = Vec::new();
+    small_frames.push(make_repeated_byte(0, 4096));
+
+    let fast_zlib_bomb = match encode(small_frames.as_slice(), Some(zlib(1))) {
+        Ok(batch) => {
+            let rej = match decode_with_limit(batch.as_slice(), Some(zlib(1)), 4095) {
+                Err(CompressionError::TooLarge) => true,
+                _ => false,
+            };
+            let acc = match decode_with_limit(batch.as_slice(), Some(zlib(1)), 4100) {
+                Ok(got) => got == small_frames,
+                Err(_) => false,
+            };
+            rej && acc
+        }
+        Err(_) => false,
+    };
+
+    let fast_snappy_bomb = match encode(small_frames.as_slice(), Some(snappy_cfg(1))) {
+        Ok(batch) => {
+            let rej = match decode_with_limit(batch.as_slice(), Some(snappy_cfg(1)), 4095) {
+                Err(CompressionError::TooLarge) => true,
+                _ => false,
+            };
+            let acc = match decode_with_limit(batch.as_slice(), Some(snappy_cfg(1)), 4100) {
+                Ok(got) => got == small_frames,
+                Err(_) => false,
+            };
+            rej && acc
+        }
+        Err(_) => false,
+    };
+
+    let huge_zeros = Vec::<u8>::zeroed(MAX_DECOMPRESSED + 1);
+    let bomb = raw_deflate(huge_zeros.as_slice(), 9);
+    let mut bomb_batch = Vec::<u8>::new();
+    bomb_batch.push(DEFLATE_HEADER);
+    bomb_batch.extend_from_copies(bomb.as_slice());
+    let full_64mib_bomb_ok = match decode(bomb_batch.as_slice(), Some(zlib(1))) {
+        Err(CompressionError::TooLarge) => true,
+        _ => false,
+    };
+
+    let snappy_hdr_bomb: [u8; 6] = [SNAPPY_HEADER, 0x81, 0x80, 0x80, 0x20, 0x00];
+    let snappy_64mib_bomb_ok = match decode(&snappy_hdr_bomb, Some(snappy_cfg(1))) {
+        Err(CompressionError::TooLarge) => true,
+        _ => false,
+    };
+
+    fast_zlib_bomb && fast_snappy_bomb && full_64mib_bomb_ok && snappy_64mib_bomb_ok
+}
+
+#[total]
+fn test_raw_deflate_and_inflate() -> bool {
+    let empty: [u8; 0] = [];
+    let empty_ok = match raw_deflate_roundtrip(&empty, 6, 0) {
+        Ok(out) => out.is_empty(),
+        Err(_) => false,
+    };
+
+    let mut pattern = Vec::<u8>::new();
+    pattern.extend_repeating(b"endgate-bedrock-packet-frame-", 64);
+    if pattern.len() > MAX_DECOMPRESSED {
+        return false;
+    }
+    let l0 = match raw_deflate_roundtrip(pattern.as_slice(), 0, pattern.len()) {
+        Ok(out) => out == pattern,
+        Err(_) => false,
+    };
+    let l1 = match raw_deflate_roundtrip(pattern.as_slice(), 1, pattern.len()) {
+        Ok(out) => out == pattern,
+        Err(_) => false,
+    };
+    let l6 = match raw_deflate_roundtrip(pattern.as_slice(), 6, pattern.len()) {
+        Ok(out) => out == pattern,
+        Err(_) => false,
+    };
+    let l9 = match raw_deflate_roundtrip(pattern.as_slice(), 9, pattern.len()) {
+        Ok(out) => out == pattern,
+        Err(_) => false,
+    };
+
+    let mut with_trailing = raw_deflate(b"hello world", 6);
+    with_trailing.push(0x99);
+    let trailing_rej = match raw_inflate_bounded(with_trailing.as_slice(), 1024) {
+        Err(CompressionError::Corrupt) => true,
+        _ => false,
+    };
+
+    let corrupt_rej = match raw_inflate_bounded(&[0xFF, 0xFF, 0xFF], 1024) {
+        Err(CompressionError::Corrupt) => true,
+        _ => false,
+    };
+
+    let too_large_rej = match raw_inflate_bounded(raw_deflate(pattern.as_slice(), 6).as_slice(), 10) {
+        Err(CompressionError::TooLarge) => true,
+        _ => false,
+    };
+
+    empty_ok && l0 && l1 && l6 && l9 && trailing_rej && corrupt_rej && too_large_rej
+}
+
+#[total]
+fn test_snappy_rle_multitag_and_corrupt() -> bool {
+    let rle_stream: [u8; 6] = [10, 0x04, b'a', b'b', 0x11, 0x02];
+    let rle_ok = match snappy_decompress(&rle_stream, 64) {
+        Ok(out) => out.as_slice() == b"ababababab",
+        Err(_) => false,
+    };
+
+    let multitag_stream: [u8; 21] = [
+        15,
+        240, 2, b'x', b'y', b'z',
+        0x01, 0x03,
+        0x0A, 0x06, 0x00,
+        0x0B, 0x09, 0x00, 0x00, 0x00,
+        244, 1, 0, b'!', b'?',
+    ];
+    let multitag_ok = match snappy_decompress(&multitag_stream, 64) {
+        Ok(out) => out.as_slice() == b"xyzxyzxyzxyzx!?",
+        Err(_) => false,
+    };
+
+    let bad_off0_t1: [u8; 5] = [5, 0x00, b'a', 0x01, 0x00];
+    let bad_off0_t2: [u8; 6] = [2, 0x00, b'a', 0x02, 0x00, 0x00];
+    let bad_off0_t3: [u8; 8] = [2, 0x00, b'a', 0x03, 0x00, 0x00, 0x00, 0x00];
+    let bad_off_oob: [u8; 5] = [5, 0x00, b'a', 0x01, 0x02];
+    let bad_overflow_decl: [u8; 5] = [2, 0x08, b'a', b'b', b'c'];
+    let bad_short_decl: [u8; 3] = [5, 0x00, b'a'];
+    let bad_varint: [u8; 5] = [0x80, 0x80, 0x80, 0x80, 0x10];
+
+    let corrupt_checks = matches!(snappy_decompress(&bad_off0_t1, 64), Err(CompressionError::Corrupt))
+        && matches!(snappy_decompress(&bad_off0_t2, 64), Err(CompressionError::Corrupt))
+        && matches!(snappy_decompress(&bad_off0_t3, 64), Err(CompressionError::Corrupt))
+        && matches!(snappy_decompress(&bad_off_oob, 64), Err(CompressionError::Corrupt))
+        && matches!(snappy_decompress(&bad_overflow_decl, 64), Err(CompressionError::Corrupt))
+        && matches!(snappy_decompress(&bad_short_decl, 64), Err(CompressionError::Corrupt))
+        && matches!(snappy_decompress(&bad_varint, 64), Err(CompressionError::Corrupt));
+
+    let empty_rt = match snappy_roundtrip(&[], 0) {
+        Ok(out) => out.is_empty(),
+        Err(_) => false,
+    };
+    let tiny_rt = match snappy_roundtrip(b"abc", 16) {
+        Ok(out) => out.as_slice() == b"abc",
+        Err(_) => false,
+    };
+    let mut big = Vec::<u8>::new();
+    big.extend_repeating(b"snappy-lz77-bedrock-block-1234567890", 200);
+    if big.len() > MAX_DECOMPRESSED {
+        return false;
+    }
+    let compressed = snappy_compress(big.as_slice());
+    let big_rt = compressed.len() < big.len()
+        && match snappy_decompress(compressed.as_slice(), big.len()) {
+            Ok(out) => out == big,
+            Err(_) => false,
+        };
+
+    rle_ok && multitag_ok && corrupt_checks && empty_rt && tiny_rt && big_rt
+}
+
+#[unconfined]
+fn report(ok: bool, name: &[u8]) -> bool {
+    if ok {
+        let _ = linux::write(1, b"PASS ");
+    } else {
+        let _ = linux::write(1, b"FAIL ");
+    }
+    let _ = linux::write(1, name);
+    let _ = linux::write(1, b"\n");
+    ok
+}
+
+#[unconfined]
+#[never_panics]
+fn main() -> u8 {
+    if !report(test_can_pass_through(), b"can_pass_through") {
+        1
+    } else if !report(test_batch_roundtrip_all_modes(), b"batch_roundtrip_all_modes") {
+        2
+    } else if !report(test_under_threshold_stored(), b"under_threshold_stored") {
+        3
+    } else if !report(test_wrong_algorithm_and_empty_refused(), b"wrong_algorithm_and_empty_refused") {
+        4
+    } else if !report(test_decompression_bombs_refused(), b"decompression_bombs_refused") {
+        5
+    } else if !report(test_raw_deflate_and_inflate(), b"raw_deflate_and_inflate") {
+        6
+    } else if !report(test_snappy_rle_multitag_and_corrupt(), b"snappy_rle_multitag_and_corrupt") {
+        7
+    } else {
+        let _ = linux::write(1, b"ALL_PASSED 7/7\n");
+        0
+    }
+}

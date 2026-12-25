@@ -1,0 +1,917 @@
+use crate::compute::{ClientLoginOutcome, ComputeJob};
+use crate::frames::{
+    batch_to_proto_algo, play_status_for, reason_of, send_client_one,
+};
+use crate::player::{
+    AWAIT_KEYS_DEADLINE_MS, AwaitingKeys, AwaitingPluginPreLogin, CLOSING_FLUSH_MS,
+    ClientHandshake, Closing, ComputingLogin, DEFAULT_LOGIN_DEADLINE_MS, Handshake, Login, Player,
+    ProxyPackPhase,
+};
+use crate::types::{Effect, PackPlanEntry, PlayerId, PluginHookEvent, PluginHookId, RemoteAddr};
+use endgate_auth::{
+    AuthReject, ConnectionRequest, GameProfile, JwksSnapshot, clean_vhost, verify_offer_binding,
+};
+use endgate_crypto::{Drbg, P384SigningKey, Uuid as CryptoUuid, parse_uuid};
+use endgate_formats::{Compression, CompressionAlgorithm, MAX_DECOMPRESSED, batch};
+use endgate_protocol::{
+    Bytes, NetworkSettings, PackInfoEntry, ProtocolVersion, RawPacket, ResourcePackResponseKind,
+    Serverbound, Uuid as WireUuid, consts, encode, ids, parse_preversion,
+    read_request_network_settings, serverbound,
+};
+
+#[derive(Clone, Copy)]
+pub struct LoginCfg<'a> {
+    pub compression_threshold: i32,
+    pub compression_level: i32,
+    pub read_timeout_ms: u64,
+    pub max_decompressed: usize,
+    pub online_mode: bool,
+    pub server_key: &'a P384SigningKey,
+}
+
+pub enum LoginStep {
+    Next(Player),
+    NeedKeys(AwaitingKeys),
+    Authenticated(ClientHandshake),
+    DropNow,
+}
+
+pub const fn login_deadline(now_ms: u64, read_timeout_ms: u64) -> u64 {
+    let dur = if read_timeout_ms > 0 {
+        read_timeout_ms
+    } else {
+        DEFAULT_LOGIN_DEADLINE_MS
+    };
+    now_ms.saturating_add(dur)
+}
+
+pub fn close_with_disconnect(
+    player: PlayerId,
+    v: ProtocolVersion,
+    comp: Option<Compression>,
+    reason: i32,
+    message: &str,
+    now_ms: u64,
+    was_online: Option<(GameProfile, Option<String>)>,
+    fx: &mut Vec<Effect>,
+) -> Player {
+    let frame = encode::encode_disconnect(v, reason, message);
+    send_client_one(player, comp, frame, fx);
+    Player::Closing(Closing {
+        deadline_ms: now_ms.saturating_add(CLOSING_FLUSH_MS),
+        was_online,
+    })
+}
+
+pub fn close_with_play_status(
+    player: PlayerId,
+    v: ProtocolVersion,
+    comp: Option<Compression>,
+    status: i32,
+    now_ms: u64,
+    fx: &mut Vec<Effect>,
+) -> Player {
+    let frame = encode::encode_play_status(v, status);
+    send_client_one(player, comp, frame, fx);
+    Player::Closing(Closing {
+        deadline_ms: now_ms.saturating_add(CLOSING_FLUSH_MS),
+        was_online: None,
+    })
+}
+
+pub fn on_handshake_batch(
+    hs: Handshake,
+    player: PlayerId,
+    batch_bytes: &[u8],
+    ip_allowed: bool,
+    cfg: &LoginCfg<'_>,
+    now_ms: u64,
+    fx: &mut Vec<Effect>,
+) -> LoginStep {
+    if !ip_allowed {
+        let max_v = ProtocolVersion::MAXIMUM_VERSION;
+        return LoginStep::Next(close_with_disconnect(
+            player,
+            max_v,
+            None,
+            consts::disconnect_reason_not_authenticated(max_v),
+            "You are logging in too fast, try again later.",
+            now_ms,
+            None,
+            fx,
+        ));
+    }
+    let cap = if cfg.max_decompressed > MAX_DECOMPRESSED {
+        MAX_DECOMPRESSED
+    } else {
+        cfg.max_decompressed
+    };
+    let Ok(frames) = batch::decode_with_limit(batch_bytes, None, cap) else {
+        fx.push(Effect::CloseClient { player });
+        return LoginStep::DropNow;
+    };
+    if frames.is_empty() {
+        fx.push(Effect::CloseClient { player });
+        return LoginStep::DropNow;
+    }
+    let first = Bytes::from_vec(frames[0].clone());
+    let Ok((hdr, body)) = parse_preversion(first) else {
+        fx.push(Effect::CloseClient { player });
+        return LoginStep::DropNow;
+    };
+    if (hdr & endgate_protocol::ID_MASK) != ids::REQUEST_NETWORK_SETTINGS_PACKET {
+        fx.push(Effect::CloseClient { player });
+        return LoginStep::DropNow;
+    }
+    let Ok(proto_num) = read_request_network_settings(&body) else {
+        fx.push(Effect::CloseClient { player });
+        return LoginStep::DropNow;
+    };
+    let Some(version) = ProtocolVersion::get_protocol_version(proto_num) else {
+        let max_v = ProtocolVersion::MAXIMUM_VERSION;
+        return LoginStep::Next(close_with_play_status(
+            player,
+            max_v,
+            None,
+            play_status_for(proto_num),
+            now_ms,
+            fx,
+        ));
+    };
+    let raw_thr = cfg.compression_threshold;
+    let algo = if raw_thr < 0 {
+        CompressionAlgorithm::None
+    } else {
+        CompressionAlgorithm::Zlib
+    };
+    let threshold: u16 = if raw_thr <= 0 {
+        0
+    } else if raw_thr > 65535 {
+        65535
+    } else {
+        raw_thr as u16
+    };
+    let ns_frame = encode::encode_network_settings(
+        version,
+        NetworkSettings {
+            threshold,
+            algorithm: batch_to_proto_algo(algo),
+        },
+    );
+    send_client_one(player, None, ns_frame, fx);
+    let compression = Compression::new(algo, threshold, cfg.compression_level);
+    LoginStep::Next(Player::Login(Login {
+        offer: hs.offer,
+        version,
+        compression,
+        deadline_ms: login_deadline(now_ms, cfg.read_timeout_ms),
+    }))
+}
+
+pub fn peek_prelogin_info(connection_request: &[u8]) -> (String, String) {
+    let Some(req) = ConnectionRequest::from_bytes(connection_request) else {
+        return (String::new(), String::new());
+    };
+    let mut name = String::from(req.client_data.claim("ThirdPartyName"));
+    if name.is_empty() {
+        if let Some(ref tok) = req.token {
+            let xn = tok.claim("xname");
+            if !xn.is_empty() {
+                name = String::from(xn);
+            }
+        }
+    }
+    let raw_vhost = req.client_data.claim("ServerAddress");
+    let vhost = if raw_vhost.is_empty() {
+        String::new()
+    } else {
+        clean_vhost(raw_vhost)
+    };
+    (name, vhost)
+}
+
+pub fn start_login_compute(
+    ap: AwaitingPluginPreLogin,
+    player: PlayerId,
+    job_id: u64,
+    online_mode: bool,
+    cfg: &LoginCfg<'_>,
+    jwks: Option<&JwksSnapshot>,
+    drbg: &mut Drbg,
+    now_ms: u64,
+    now_unix: i64,
+    fx: &mut Vec<Effect>,
+) -> LoginStep {
+    let mut salt = [0u8; 16];
+    drbg.generate(&mut salt);
+    fx.push(Effect::Compute(ComputeJob::VerifyClientLogin {
+        player,
+        job_id,
+        offer: ap.offer.clone(),
+        connection_request: ap.connection_request,
+        online_mode,
+        jwks: jwks.cloned(),
+        server_key: *cfg.server_key,
+        salt,
+        now_unix,
+    }));
+    LoginStep::Next(Player::ComputingLogin(ComputingLogin {
+        offer: ap.offer,
+        version: ap.version,
+        compression: ap.compression,
+        job_id,
+        deadline_ms: login_deadline(now_ms, cfg.read_timeout_ms),
+    }))
+}
+
+pub fn on_login_batch_with_hook(
+    lg: Login,
+    player: PlayerId,
+    job_id: u64,
+    batch_bytes: &[u8],
+    cfg: &LoginCfg<'_>,
+    jwks: Option<&JwksSnapshot>,
+    drbg: &mut Drbg,
+    now_ms: u64,
+    now_unix: i64,
+    prelogin_hook: Option<(PluginHookId, u64, RemoteAddr)>,
+    fx: &mut Vec<Effect>,
+) -> LoginStep {
+    let cap = if cfg.max_decompressed > MAX_DECOMPRESSED {
+        MAX_DECOMPRESSED
+    } else {
+        cfg.max_decompressed
+    };
+    let Ok(frames) = batch::decode_with_limit(batch_bytes, Some(lg.compression), cap) else {
+        fx.push(Effect::CloseClient { player });
+        return LoginStep::DropNow;
+    };
+    if frames.is_empty() {
+        fx.push(Effect::CloseClient { player });
+        return LoginStep::DropNow;
+    }
+    let Ok(raw_pkt) = RawPacket::parse(lg.version, Bytes::from_vec(frames[0].clone())) else {
+        fx.push(Effect::CloseClient { player });
+        return LoginStep::DropNow;
+    };
+    if raw_pkt.id() != ids::LOGIN_PACKET {
+        fx.push(Effect::CloseClient { player });
+        return LoginStep::DropNow;
+    }
+    let Some(Ok(Serverbound::Login(req))) = serverbound(lg.version, &raw_pkt) else {
+        return LoginStep::Next(close_with_disconnect(
+            player,
+            lg.version,
+            Some(lg.compression),
+            consts::disconnect_reason_not_authenticated(lg.version),
+            "",
+            now_ms,
+            None,
+            fx,
+        ));
+    };
+    if req.protocol != lg.version.get_protocol() {
+        return LoginStep::Next(close_with_play_status(
+            player,
+            lg.version,
+            Some(lg.compression),
+            play_status_for(req.protocol),
+            now_ms,
+            fx,
+        ));
+    }
+    let req_bytes = req.connection_request.into_vec();
+    if let Some((hook_id, deadline_ms, remote)) = prelogin_hook {
+        let (username, virtual_host) = peek_prelogin_info(req_bytes.as_slice());
+        fx.push(Effect::EmitPluginHook {
+            hook_id,
+            deadline_ms,
+            event: PluginHookEvent::PreLogin {
+                remote,
+                username,
+                protocol: lg.version,
+                virtual_host,
+            },
+        });
+        return LoginStep::Next(Player::AwaitingPluginPreLogin(AwaitingPluginPreLogin {
+            offer: lg.offer,
+            version: lg.version,
+            compression: lg.compression,
+            connection_request: req_bytes,
+            hook_id,
+            deadline_ms,
+        }));
+    }
+    let mut salt = [0u8; 16];
+    drbg.generate(&mut salt);
+    fx.push(Effect::Compute(ComputeJob::VerifyClientLogin {
+        player,
+        job_id,
+        offer: lg.offer.clone(),
+        connection_request: req_bytes,
+        online_mode: cfg.online_mode,
+        jwks: jwks.cloned(),
+        server_key: *cfg.server_key,
+        salt,
+        now_unix,
+    }));
+    LoginStep::Next(Player::ComputingLogin(ComputingLogin {
+        offer: lg.offer,
+        version: lg.version,
+        compression: lg.compression,
+        job_id,
+        deadline_ms: login_deadline(now_ms, cfg.read_timeout_ms),
+    }))
+}
+
+pub fn on_login_batch(
+    lg: Login,
+    player: PlayerId,
+    job_id: u64,
+    batch_bytes: &[u8],
+    cfg: &LoginCfg<'_>,
+    jwks: Option<&JwksSnapshot>,
+    drbg: &mut Drbg,
+    now_ms: u64,
+    now_unix: i64,
+    fx: &mut Vec<Effect>,
+) -> LoginStep {
+    on_login_batch_with_hook(
+        lg,
+        player,
+        job_id,
+        batch_bytes,
+        cfg,
+        jwks,
+        drbg,
+        now_ms,
+        now_unix,
+        None,
+        fx,
+    )
+}
+
+pub fn resume_awaiting_keys(
+    ak: AwaitingKeys,
+    player: PlayerId,
+    job_id: u64,
+    snap: &JwksSnapshot,
+    cfg: &LoginCfg<'_>,
+    drbg: &mut Drbg,
+    now_ms: u64,
+    now_unix: i64,
+    fx: &mut Vec<Effect>,
+) -> LoginStep {
+    let mut salt = [0u8; 16];
+    drbg.generate(&mut salt);
+    fx.push(Effect::Compute(ComputeJob::ResumeOnlineLogin {
+        player,
+        job_id,
+        offer: ak.offer.clone(),
+        identity: ak.identity,
+        jwks: snap.clone(),
+        server_key: *cfg.server_key,
+        salt,
+        now_unix,
+    }));
+    LoginStep::Next(Player::ComputingLogin(ComputingLogin {
+        offer: ak.offer,
+        version: ak.version,
+        compression: ak.compression,
+        job_id,
+        deadline_ms: login_deadline(now_ms, cfg.read_timeout_ms),
+    }))
+}
+
+pub fn on_client_login_computed(
+    cl: ComputingLogin,
+    player: PlayerId,
+    outcome: ClientLoginOutcome,
+    cfg: &LoginCfg<'_>,
+    now_ms: u64,
+    fx: &mut Vec<Effect>,
+) -> LoginStep {
+    match outcome {
+        ClientLoginOutcome::Ready {
+            identity,
+            handshake_jwt,
+            reconnect_target,
+        } => {
+            if !verify_offer_binding(&cl.offer, &identity) {
+                return LoginStep::Next(close_with_disconnect(
+                    player,
+                    cl.version,
+                    Some(cl.compression),
+                    consts::disconnect_reason_not_authenticated(cl.version),
+                    "",
+                    now_ms,
+                    None,
+                    fx,
+                ));
+            }
+            let hs_frame =
+                encode::encode_server_to_client_handshake(cl.version, handshake_jwt.as_str());
+            send_client_one(player, Some(cl.compression), hs_frame, fx);
+            let profile = GameProfile::from_identity(&identity);
+            LoginStep::Next(Player::ClientHandshake(ClientHandshake {
+                version: cl.version,
+                compression: cl.compression,
+                offer: cl.offer,
+                profile,
+                reconnect_target,
+                deadline_ms: login_deadline(now_ms, cfg.read_timeout_ms),
+            }))
+        }
+        ClientLoginOutcome::NeedKeys { identity } => {
+            if !verify_offer_binding(&cl.offer, &identity) {
+                return LoginStep::Next(close_with_disconnect(
+                    player,
+                    cl.version,
+                    Some(cl.compression),
+                    consts::disconnect_reason_not_authenticated(cl.version),
+                    "",
+                    now_ms,
+                    None,
+                    fx,
+                ));
+            }
+            LoginStep::NeedKeys(AwaitingKeys {
+                offer: cl.offer,
+                version: cl.version,
+                compression: cl.compression,
+                identity,
+                deadline_ms: now_ms.saturating_add(AWAIT_KEYS_DEADLINE_MS),
+            })
+        }
+        ClientLoginOutcome::Reject(rej) => LoginStep::Next(close_with_disconnect(
+            player,
+            cl.version,
+            Some(cl.compression),
+            reason_of(cl.version, rej),
+            "",
+            now_ms,
+            None,
+            fx,
+        )),
+    }
+}
+
+pub fn on_client_handshake_batch(
+    ch: ClientHandshake,
+    player: PlayerId,
+    batch_bytes: &[u8],
+    max_decompressed: usize,
+    now_ms: u64,
+    fx: &mut Vec<Effect>,
+) -> LoginStep {
+    let cap = if max_decompressed > MAX_DECOMPRESSED {
+        MAX_DECOMPRESSED
+    } else {
+        max_decompressed
+    };
+    let Ok(frames) = batch::decode_with_limit(batch_bytes, Some(ch.compression), cap) else {
+        fx.push(Effect::CloseClient { player });
+        return LoginStep::DropNow;
+    };
+    if frames.is_empty() {
+        fx.push(Effect::CloseClient { player });
+        return LoginStep::DropNow;
+    }
+    let Ok(raw_pkt) = RawPacket::parse(ch.version, Bytes::from_vec(frames[0].clone())) else {
+        fx.push(Effect::CloseClient { player });
+        return LoginStep::DropNow;
+    };
+    if raw_pkt.id() == ids::LOGIN_PACKET {
+        return LoginStep::Next(close_with_disconnect(
+            player,
+            ch.version,
+            Some(ch.compression),
+            consts::disconnect_reason_unexpected_packet(ch.version),
+            "",
+            now_ms,
+            None,
+            fx,
+        ));
+    }
+    if raw_pkt.id() != ids::CLIENT_TO_SERVER_HANDSHAKE_PACKET {
+        fx.push(Effect::CloseClient { player });
+        return LoginStep::DropNow;
+    }
+    let Some(Ok(Serverbound::ClientHandshake)) = serverbound(ch.version, &raw_pkt) else {
+        fx.push(Effect::CloseClient { player });
+        return LoginStep::DropNow;
+    };
+    let ps = encode::encode_play_status(ch.version, consts::play_status_login_success(ch.version));
+    send_client_one(player, Some(ch.compression), ps, fx);
+    LoginStep::Authenticated(ch)
+}
+
+pub fn encode_plan_packs_info(
+    v: ProtocolVersion,
+    required: bool,
+    force_disable_vibrant_visuals: bool,
+    plan: &[PackPlanEntry],
+) -> Bytes {
+    let mut entries: Vec<PackInfoEntry> = Vec::with_capacity(plan.len());
+    let mut i: usize = 0;
+    'eppi_l: while i < plan.len() {
+        let p = &plan[i];
+        let cu = CryptoUuid { bytes: p.uuid };
+        let (msb, lsb) = cu.to_msb_lsb();
+        let cid = if !p.content_identity.is_empty() {
+            p.content_identity.clone()
+        } else if !p.content_key.is_empty() {
+            cu.to_dashed_string()
+        } else {
+            String::new()
+        };
+        let cdn = match &p.cdn_url {
+            Some(s) => s.clone(),
+            None => String::new(),
+        };
+        entries.push(PackInfoEntry {
+            uuid: WireUuid {
+                most_significant_bits: msb,
+                least_significant_bits: lsb,
+            },
+            version: p.version.clone(),
+            size: p.size,
+            content_key: p.content_key.clone(),
+            subpack_name: p.subpack.clone(),
+            content_identity: cid,
+            raytracing: p.raytracing,
+            cdn_url: cdn,
+        });
+        i += 1;
+    }
+    encode::encode_resource_packs_info(v, required, force_disable_vibrant_visuals, entries.as_slice())
+}
+
+const MAX_CHUNK_REQS_PER_BATCH: usize = 16;
+const MAX_PACK_CHUNKS_PER_PACK: u64 = 65_536;
+
+fn find_plan_entry(plan: &[PackPlanEntry], resource_name: &str) -> Option<usize> {
+    let b = resource_name.as_bytes();
+    let mut sep: Option<usize> = None;
+    let mut i: usize = 0;
+    'fpe_s: while i < b.len() {
+        if b[i] == 95 {
+            sep = Some(i);
+            break;
+        }
+        i += 1;
+    }
+    if let Some(pos) = sep {
+        if resource_name.is_char_boundary(pos) {
+            let (uid_s, rest) = resource_name.split_at(pos);
+            if rest.is_char_boundary(1) {
+                let (_, ver_s) = rest.split_at(1);
+                if let Some(u) = parse_uuid(uid_s) {
+                    let target_uuid = *u.as_bytes();
+                    let mut j: usize = 0;
+                    'fpe_uv: while j < plan.len() {
+                        if plan[j].uuid == target_uuid && plan[j].version.as_str() == ver_s {
+                            return Some(j);
+                        }
+                        j += 1;
+                    }
+                }
+            }
+        }
+    }
+    if let Some(u) = parse_uuid(resource_name) {
+        let target_uuid = *u.as_bytes();
+        let mut k: usize = 0;
+        'fpe_u: while k < plan.len() {
+            if plan[k].uuid == target_uuid {
+                return Some(k);
+            }
+            k += 1;
+        }
+    }
+    None
+}
+
+fn mark_chunk_sent(bits: &mut Vec<u64>, chunk_idx: usize) -> bool {
+    let word = chunk_idx / 64;
+    let bit = 1u64 << (chunk_idx % 64);
+    let need = word.saturating_add(1);
+    if bits.len() < need {
+        bits.extend_with_copies(0u64, need - bits.len());
+    }
+    if word < bits.len() {
+        if (bits[word] & bit) != 0 {
+            return false;
+        }
+        bits[word] = bits[word] | bit;
+        true
+    } else {
+        false
+    }
+}
+
+fn clamp_pack_deadline(now_ms: u64, read_timeout_ms: u64, hard_deadline_ms: u64) -> u64 {
+    let idle_dl = login_deadline(now_ms, read_timeout_ms);
+    if idle_dl < hard_deadline_ms {
+        idle_dl
+    } else {
+        hard_deadline_ms
+    }
+}
+
+pub enum ProxyPackStep {
+    Continue(ProxyPackPhase),
+    Done {
+        phase: ProxyPackPhase,
+        applied: Vec<PackPlanEntry>,
+        declined: bool,
+    },
+    Close(Player),
+    DropNow,
+}
+
+pub fn on_proxy_packs_batch(
+    mut rp: ProxyPackPhase,
+    player: PlayerId,
+    frames: &[Vec<u8>],
+    read_timeout_ms: u64,
+    now_ms: u64,
+    fx: &mut Vec<Effect>,
+) -> ProxyPackStep {
+    let v = rp.data.version;
+    let comp = rp.data.compression;
+    let mut chunk_reqs: usize = 0;
+    let mut fi: usize = 0;
+    'rpb_f: while fi < frames.len() {
+        let Ok(raw_pkt) = RawPacket::parse(v, Bytes::from_vec(frames[fi].clone())) else {
+            fi += 1;
+            continue;
+        };
+        if raw_pkt.id() == ids::LOGIN_PACKET || raw_pkt.id() == ids::CLIENT_TO_SERVER_HANDSHAKE_PACKET {
+            return ProxyPackStep::Close(close_with_disconnect(
+                player,
+                v,
+                Some(comp),
+                consts::disconnect_reason_unexpected_packet(v),
+                "",
+                now_ms,
+                None,
+                fx,
+            ));
+        }
+        if let Some(Ok(sb)) = serverbound(v, &raw_pkt) {
+            match sb {
+                Serverbound::CacheStatus(en) => {
+                    rp.data.settings.cache_enabled = Some(en);
+                }
+                Serverbound::ResourcePacksReadyForValidation => {}
+                Serverbound::ResourcePackClientResponse(kind) => match kind {
+                    ResourcePackResponseKind::Cancel => {
+                        if rp.required {
+                            return ProxyPackStep::Close(close_with_disconnect(
+                                player,
+                                v,
+                                Some(comp),
+                                consts::disconnect_reason_disconnected(v),
+                                "You must accept resource packs to join this server.",
+                                now_ms,
+                                None,
+                                fx,
+                            ));
+                        }
+                        return ProxyPackStep::Done {
+                            phase: rp,
+                            applied: Vec::new(),
+                            declined: true,
+                        };
+                    }
+                    ResourcePackResponseKind::Downloading(req_ids) => {
+                        if req_ids.len() > rp.plan.len() {
+                            return ProxyPackStep::Close(close_with_disconnect(
+                                player,
+                                v,
+                                Some(comp),
+                                consts::disconnect_reason_disconnected(v),
+                                "Resource pack download failed.",
+                                now_ms,
+                                None,
+                                fx,
+                            ));
+                        }
+                        let mut made_progress = false;
+                        let mut di: usize = 0;
+                        'rpb_dl: while di < req_ids.len() {
+                            let Ok(id_str) = core::str::from_utf8(req_ids[di].as_bytes()) else {
+                                return ProxyPackStep::Close(close_with_disconnect(
+                                    player,
+                                    v,
+                                    Some(comp),
+                                    consts::disconnect_reason_disconnected(v),
+                                    "Resource pack download failed.",
+                                    now_ms,
+                                    None,
+                                    fx,
+                                ));
+                            };
+                            let Some(idx) = find_plan_entry(rp.plan.as_slice(), id_str) else {
+                                return ProxyPackStep::Close(close_with_disconnect(
+                                    player,
+                                    v,
+                                    Some(comp),
+                                    consts::disconnect_reason_disconnected(v),
+                                    "Resource pack download failed.",
+                                    now_ms,
+                                    None,
+                                    fx,
+                                ));
+                            };
+                            if idx >= rp.plan.len() || idx >= rp.info_requested.len() || rp.info_requested[idx] {
+                                return ProxyPackStep::Close(close_with_disconnect(
+                                    player,
+                                    v,
+                                    Some(comp),
+                                    consts::disconnect_reason_disconnected(v),
+                                    "Resource pack download failed.",
+                                    now_ms,
+                                    None,
+                                    fx,
+                                ));
+                            }
+                            let entry = &rp.plan[idx];
+                            let Some(hash) = entry.sha256 else {
+                                return ProxyPackStep::Close(close_with_disconnect(
+                                    player,
+                                    v,
+                                    Some(comp),
+                                    consts::disconnect_reason_disconnected(v),
+                                    "Resource pack download failed.",
+                                    now_ms,
+                                    None,
+                                    fx,
+                                ));
+                            };
+                            rp.info_requested[idx] = true;
+                            let cs = if rp.chunk_size > 0 { rp.chunk_size as u64 } else { 262144u64 };
+                            let nb_chunks_u64 = if entry.size == 0 {
+                                1u64
+                            } else {
+                                entry.size.saturating_add(cs - 1) / cs
+                            };
+                            if nb_chunks_u64 > MAX_PACK_CHUNKS_PER_PACK {
+                                return ProxyPackStep::Close(close_with_disconnect(
+                                    player,
+                                    v,
+                                    Some(comp),
+                                    consts::disconnect_reason_disconnected(v),
+                                    "Resource pack download failed.",
+                                    now_ms,
+                                    None,
+                                    fx,
+                                ));
+                            }
+                            let nb_chunks: i32 = nb_chunks_u64 as i32;
+                            let pkt = encode::encode_rp_data_info(
+                                v,
+                                id_str,
+                                rp.chunk_size,
+                                nb_chunks,
+                                entry.size,
+                                hash.as_slice(),
+                                false,
+                            );
+                            send_client_one(player, Some(comp), pkt, fx);
+                            made_progress = true;
+                            di += 1;
+                        }
+                        if made_progress {
+                            rp.deadline_ms = clamp_pack_deadline(now_ms, read_timeout_ms, rp.hard_deadline_ms);
+                        }
+                    }
+                    ResourcePackResponseKind::DownloadingFinished => {
+                        let applied = rp.plan.clone();
+                        return ProxyPackStep::Done {
+                            phase: rp,
+                            applied,
+                            declined: false,
+                        };
+                    }
+                    ResourcePackResponseKind::StackFinished => {}
+                },
+                Serverbound::ResourcePackChunkRequest(req) => {
+                    if chunk_reqs >= MAX_CHUNK_REQS_PER_BATCH {
+                        return ProxyPackStep::Close(close_with_disconnect(
+                            player,
+                            v,
+                            Some(comp),
+                            consts::disconnect_reason_disconnected(v),
+                            "Packet rate limit exceeded",
+                            now_ms,
+                            None,
+                            fx,
+                        ));
+                    }
+                    chunk_reqs += 1;
+                    let Ok(rn_str) = core::str::from_utf8(req.resource_name.as_bytes()) else {
+                        return ProxyPackStep::Close(close_with_disconnect(
+                            player,
+                            v,
+                            Some(comp),
+                            consts::disconnect_reason_disconnected(v),
+                            "Invalid resource pack chunk request.",
+                            now_ms,
+                            None,
+                            fx,
+                        ));
+                    };
+                    let Some(idx) = find_plan_entry(rp.plan.as_slice(), rn_str) else {
+                        return ProxyPackStep::Close(close_with_disconnect(
+                            player,
+                            v,
+                            Some(comp),
+                            consts::disconnect_reason_disconnected(v),
+                            "Resource pack download failed.",
+                            now_ms,
+                            None,
+                            fx,
+                        ));
+                    };
+                    if idx >= rp.plan.len() || idx >= rp.chunks_sent.len() || req.chunk < 0 {
+                        return ProxyPackStep::Close(close_with_disconnect(
+                            player,
+                            v,
+                            Some(comp),
+                            consts::disconnect_reason_disconnected(v),
+                            "Resource pack download failed.",
+                            now_ms,
+                            None,
+                            fx,
+                        ));
+                    }
+                    let entry = &rp.plan[idx];
+                    if entry.sha256.is_none() {
+                        return ProxyPackStep::Close(close_with_disconnect(
+                            player,
+                            v,
+                            Some(comp),
+                            consts::disconnect_reason_disconnected(v),
+                            "Resource pack download failed.",
+                            now_ms,
+                            None,
+                            fx,
+                        ));
+                    }
+                    let cs = if rp.chunk_size > 0 { rp.chunk_size as u64 } else { 262144u64 };
+                    let nb_chunks_u64 = if entry.size == 0 {
+                        1u64
+                    } else {
+                        entry.size.saturating_add(cs - 1) / cs
+                    };
+                    let chunk_u64 = req.chunk as u64;
+                    if nb_chunks_u64 > MAX_PACK_CHUNKS_PER_PACK || chunk_u64 >= nb_chunks_u64 {
+                        return ProxyPackStep::Close(close_with_disconnect(
+                            player,
+                            v,
+                            Some(comp),
+                            consts::disconnect_reason_disconnected(v),
+                            "Invalid resource pack chunk request.",
+                            now_ms,
+                            None,
+                            fx,
+                        ));
+                    }
+                    let uuid = entry.uuid;
+                    let pack_version = entry.version.clone();
+                    if !mark_chunk_sent(&mut rp.chunks_sent[idx], chunk_u64 as usize) {
+                        return ProxyPackStep::Close(close_with_disconnect(
+                            player,
+                            v,
+                            Some(comp),
+                            consts::disconnect_reason_disconnected(v),
+                            "Invalid resource pack chunk request.",
+                            now_ms,
+                            None,
+                            fx,
+                        ));
+                    }
+                    rp.total_chunks_sent = rp.total_chunks_sent.saturating_add(1);
+                    fx.push(Effect::SendPackChunk {
+                        player,
+                        version: v,
+                        compression: comp,
+                        uuid,
+                        pack_version,
+                        resource_name: String::from(rn_str),
+                        chunk_id: req.chunk,
+                        chunk_size: rp.chunk_size,
+                    });
+                    rp.deadline_ms = clamp_pack_deadline(now_ms, read_timeout_ms, rp.hard_deadline_ms);
+                }
+                _ => {}
+            }
+        }
+        fi += 1;
+    }
+    ProxyPackStep::Continue(rp)
+}
+
+pub fn auth_reject_unused_check(_r: AuthReject) {}

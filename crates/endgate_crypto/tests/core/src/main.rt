@@ -1,0 +1,284 @@
+#![targets("x86_64-linux")]
+#![never_panics]
+
+use endgate_formats::{crc32_ieee, crc32c, mask_crc32c, unmask_crc32c};
+use endgate_crypto::{
+    Uuid, UuidUtils, decode_standard, decode_url_safe, encode_standard,
+    encode_url_safe_no_pad, generate_offline_player_uuid, generate_xuid_player_uuid,
+    md5, name_uuid_from_bytes, parse_uuid,
+};
+use std::os::linux;
+
+#[total]
+fn test_md5_rfc1321_vectors() -> bool {
+    let empty_ok = md5(b"")
+        == [
+            0xd4, 0x1d, 0x8c, 0xd9, 0x8f, 0x00, 0xb2, 0x04,
+            0xe9, 0x80, 0x09, 0x98, 0xec, 0xf8, 0x42, 0x7e,
+        ];
+    let a_ok = md5(b"a")
+        == [
+            0x0c, 0xc1, 0x75, 0xb9, 0xc0, 0xf1, 0xb6, 0xa8,
+            0x31, 0xc3, 0x99, 0xe2, 0x69, 0x77, 0x26, 0x61,
+        ];
+    let abc_ok = md5(b"abc")
+        == [
+            0x90, 0x01, 0x50, 0x98, 0x3c, 0xd2, 0x4f, 0xb0,
+            0xd6, 0x96, 0x3f, 0x7d, 0x28, 0xe1, 0x7f, 0x72,
+        ];
+    let msg_ok = md5(b"message digest")
+        == [
+            0xf9, 0x6b, 0x69, 0x7d, 0x7c, 0xb7, 0x93, 0x8d,
+            0x52, 0x5a, 0x2f, 0x31, 0xaa, 0xf1, 0x61, 0xd0,
+        ];
+    let alpha_ok = md5(b"abcdefghijklmnopqrstuvwxyz")
+        == [
+            0xc3, 0xfc, 0xd3, 0xd7, 0x61, 0x92, 0xe4, 0x00,
+            0x7d, 0xfb, 0x49, 0x6c, 0xca, 0x67, 0xe1, 0x3b,
+        ];
+    let alnum_ok = md5(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789")
+        == [
+            0xd1, 0x74, 0xab, 0x98, 0xd2, 0x77, 0xd9, 0xf5,
+            0xa5, 0x61, 0x1c, 0x2c, 0x9f, 0x41, 0x9d, 0x9f,
+        ];
+    let digits_ok =
+        md5(b"12345678901234567890123456789012345678901234567890123456789012345678901234567890")
+            == [
+                0x57, 0xed, 0xf4, 0xa2, 0x2b, 0xe3, 0xc9, 0x55,
+                0xac, 0x49, 0xda, 0x2e, 0x21, 0x07, 0xb6, 0x7a,
+            ];
+    empty_ok && a_ok && abc_ok && msg_ok && alpha_ok && alnum_ok && digits_ok
+}
+
+#[total]
+fn test_md5_padding_boundaries() -> bool {
+    let b55: [u8; 55] = [b'a'; 55];
+    let b56: [u8; 56] = [b'a'; 56];
+    let b64: [u8; 64] = [b'a'; 64];
+    let b128: [u8; 128] = [b'a'; 128];
+
+    let ok55 = md5(&b55)
+        == [
+            0xef, 0x17, 0x72, 0xb6, 0xdf, 0xf9, 0xa1, 0x22,
+            0x35, 0x85, 0x52, 0x95, 0x4a, 0xd0, 0xdf, 0x65,
+        ];
+    let ok56 = md5(&b56)
+        == [
+            0x3b, 0x0c, 0x8a, 0xc7, 0x03, 0xf8, 0x28, 0xb0,
+            0x4c, 0x6c, 0x19, 0x70, 0x06, 0xd1, 0x72, 0x18,
+        ];
+    let ok64 = md5(&b64)
+        == [
+            0x01, 0x48, 0x42, 0xd4, 0x80, 0xb5, 0x71, 0x49,
+            0x5a, 0x4a, 0x03, 0x63, 0x79, 0x3f, 0x73, 0x67,
+        ];
+    let ok128 = md5(&b128)
+        == [
+            0xe5, 0x10, 0x68, 0x3b, 0x3f, 0x5f, 0xfe, 0x40,
+            0x93, 0xd0, 0x21, 0x80, 0x8b, 0xc6, 0xff, 0x70,
+        ];
+    ok55 && ok56 && ok64 && ok128
+}
+
+#[total]
+fn test_uuid_velocity_and_xuid() -> bool {
+    let notch = generate_offline_player_uuid("Notch");
+    let notch2 = UuidUtils::generate_offline_player_uuid("Notch");
+    let dashed = notch.to_dashed_string();
+    let undashed = notch.to_undashed_string();
+
+    let notch_ok = notch == notch2
+        && dashed.as_str() == "b50ad385-829d-3141-a216-7e7d7539ba7f"
+        && undashed.as_str() == "b50ad385829d3141a2167e7d7539ba7f"
+        && notch.version() == 3
+        && notch.variant() == 2;
+
+    let xuid = generate_xuid_player_uuid("2535400000000000");
+    let xuid2 = UuidUtils::generate_xuid_player_uuid("2535400000000000");
+    let xuid_ok = xuid == xuid2
+        && xuid.version() == 3
+        && xuid.variant() == 2
+        && (xuid.as_bytes()[6] >> 4) == 3
+        && (xuid.as_bytes()[8] >> 6) == 0b10;
+
+    let named = name_uuid_from_bytes(b"OfflinePlayer:Notch");
+    notch_ok && xuid_ok && named == notch
+}
+
+#[total]
+fn test_uuid_roundtrips_and_rejection() -> bool {
+    let notch = generate_offline_player_uuid("Notch");
+    let (msb, lsb) = notch.to_msb_lsb();
+    let msb_lsb_ok = msb == 0xb50a_d385_829d_3141
+        && lsb == 0xa216_7e7d_7539_ba7f
+        && Uuid::from_msb_lsb(msb, lsb) == notch
+        && Uuid::from_bytes(*notch.as_bytes()) == notch;
+
+    let dashed = notch.to_dashed_string();
+    let undashed = notch.to_undashed_string();
+    let rt_dashed = parse_uuid(dashed.as_str()) == Some(notch);
+    let rt_undashed = parse_uuid(undashed.as_str()) == Some(notch);
+    let upper_dashed = parse_uuid("B50AD385-829D-3141-A216-7E7D7539BA7F") == Some(notch);
+    let upper_undashed = parse_uuid("B50AD385829D3141A2167E7D7539BA7F") == Some(notch);
+    let mixed = Uuid::parse("b50ad385-829D-3141-A216-7e7d7539BA7f") == Some(notch);
+
+    let bad_empty = parse_uuid("").is_none();
+    let bad_short = parse_uuid("b50ad385-829d-3141").is_none();
+    let bad_len35 = parse_uuid("b50ad385-829d-3141-a216-7e7d7539ba7").is_none();
+    let bad_len37 = parse_uuid("b50ad385-829d-3141-a216-7e7d7539ba7ff").is_none();
+    let bad_dash_pos = parse_uuid("b50ad38-5829d-3141-a216-7e7d7539ba7f").is_none();
+    let bad_no_dash36 = parse_uuid("b50ad3850829d031410a21607e7d7539ba7f").is_none();
+    let bad_hex_dashed = parse_uuid("g50ad385-829d-3141-a216-7e7d7539ba7f").is_none();
+    let bad_hex_undashed = parse_uuid("b50ad385829d3141a2167e7d7539ba7z").is_none();
+
+    msb_lsb_ok
+        && rt_dashed
+        && rt_undashed
+        && upper_dashed
+        && upper_undashed
+        && mixed
+        && bad_empty
+        && bad_short
+        && bad_len35
+        && bad_len37
+        && bad_dash_pos
+        && bad_no_dash36
+        && bad_hex_dashed
+        && bad_hex_undashed
+}
+
+#[total]
+fn check_b64_pair(raw: &[u8], expected_std: &str, expected_url: &str) -> bool {
+    let std_enc = encode_standard(raw);
+    let url_enc = encode_url_safe_no_pad(raw);
+    let std_dec_ok = match decode_standard(std_enc.as_str()) {
+        Some(v) => v.as_slice() == raw,
+        None => false,
+    };
+    let url_dec_ok = match decode_url_safe(url_enc.as_str()) {
+        Some(v) => v.as_slice() == raw,
+        None => false,
+    };
+    std_enc.as_str() == expected_std && url_enc.as_str() == expected_url && std_dec_ok && url_dec_ok
+}
+
+#[total]
+fn test_base64_rfc4648_vectors() -> bool {
+    let v0 = check_b64_pair(b"", "", "");
+    let v1 = check_b64_pair(b"f", "Zg==", "Zg");
+    let v2 = check_b64_pair(b"fo", "Zm8=", "Zm8");
+    let v3 = check_b64_pair(b"foo", "Zm9v", "Zm9v");
+    let v4 = check_b64_pair(b"foob", "Zm9vYg==", "Zm9vYg");
+    let v5 = check_b64_pair(b"fooba", "Zm9vYmE=", "Zm9vYmE");
+    let v6 = check_b64_pair(b"foobar", "Zm9vYmFy", "Zm9vYmFy");
+
+    let hi3: [u8; 3] = [0xfb, 0xff, 0xfe];
+    let hi2: [u8; 2] = [0xfb, 0xff];
+    let hi1: [u8; 1] = [0xfb];
+    let v7 = check_b64_pair(&hi3, "+//+", "-__-");
+    let v8 = check_b64_pair(&hi2, "+/8=", "-_8");
+    let v9 = check_b64_pair(&hi1, "+w==", "-w");
+
+    let url_padded2_ok = match decode_url_safe("-_8=") {
+        Some(v) => v.as_slice() == &hi2,
+        None => false,
+    };
+    let url_padded1_ok = match decode_url_safe("-w==") {
+        Some(v) => v.as_slice() == &hi1,
+        None => false,
+    };
+
+    v0 && v1 && v2 && v3 && v4 && v5 && v6 && v7 && v8 && v9 && url_padded2_ok && url_padded1_ok
+}
+
+#[total]
+fn test_base64_rejection() -> bool {
+    let std_reject = decode_standard("a").is_none()
+        && decode_standard("Zg").is_none()
+        && decode_standard("Zm8").is_none()
+        && decode_standard("====").is_none()
+        && decode_standard("a===").is_none()
+        && decode_standard("ab=c").is_none()
+        && decode_standard("Zg==Zg==").is_none()
+        && decode_standard("Zh==").is_none()
+        && decode_standard("Zm9=").is_none()
+        && decode_standard("-__-").is_none()
+        && decode_standard("Zm9?").is_none();
+
+    let url_reject = decode_url_safe("a").is_none()
+        && decode_url_safe("=").is_none()
+        && decode_url_safe("==").is_none()
+        && decode_url_safe("===").is_none()
+        && decode_url_safe("====").is_none()
+        && decode_url_safe("a===").is_none()
+        && decode_url_safe("abc==").is_none()
+        && decode_url_safe("ab=c").is_none()
+        && decode_url_safe("Zg==Zg").is_none()
+        && decode_url_safe("Zh").is_none()
+        && decode_url_safe("Zh==").is_none()
+        && decode_url_safe("Zm9").is_none()
+        && decode_url_safe("+//+").is_none();
+
+    std_reject && url_reject
+}
+
+#[total]
+fn test_crc32_and_crc32c() -> bool {
+    let ieee_empty = crc32_ieee(b"") == 0x0000_0000;
+    let ieee_vec = crc32_ieee(b"123456789") == 0xcbf4_3926;
+
+    let c_empty = crc32c(b"") == 0x0000_0000;
+    let c_vec = crc32c(b"123456789") == 0xe306_9283;
+    let zeros32: [u8; 32] = [0u8; 32];
+    let ones32: [u8; 32] = [0xffu8; 32];
+    let c_zeros = crc32c(&zeros32) == 0x8a91_36aa;
+    let c_ones = crc32c(&ones32) == 0x62a8_ab43;
+
+    let raw_crc = crc32c(b"123456789");
+    let masked = mask_crc32c(raw_crc);
+    let mask_expected = raw_crc.rotate_right(15).wrapping_add(0xa282_ead8);
+    let foo_masked = mask_crc32c(crc32c(b"foo"));
+    let mask_ok = masked == mask_expected
+        && masked != raw_crc
+        && unmask_crc32c(masked) == raw_crc
+        && unmask_crc32c(foo_masked) == crc32c(b"foo")
+        && unmask_crc32c(mask_crc32c(0)) == 0
+        && unmask_crc32c(mask_crc32c(0xffff_ffff)) == 0xffff_ffff;
+
+    ieee_empty && ieee_vec && c_empty && c_vec && c_zeros && c_ones && mask_ok
+}
+
+#[unconfined]
+fn report(ok: bool, name: &[u8]) -> bool {
+    if ok {
+        let _ = linux::write(1, b"PASS ");
+    } else {
+        let _ = linux::write(1, b"FAIL ");
+    }
+    let _ = linux::write(1, name);
+    let _ = linux::write(1, b"\n");
+    ok
+}
+
+#[unconfined]
+#[never_panics]
+fn main() -> u8 {
+    if !report(test_md5_rfc1321_vectors(), b"md5_rfc1321_vectors") {
+        1
+    } else if !report(test_md5_padding_boundaries(), b"md5_padding_boundaries") {
+        2
+    } else if !report(test_uuid_velocity_and_xuid(), b"uuid_velocity_and_xuid") {
+        3
+    } else if !report(test_uuid_roundtrips_and_rejection(), b"uuid_roundtrips_and_rejection") {
+        4
+    } else if !report(test_base64_rfc4648_vectors(), b"base64_rfc4648_vectors") {
+        5
+    } else if !report(test_base64_rejection(), b"base64_rejection") {
+        6
+    } else if !report(test_crc32_and_crc32c(), b"crc32_and_crc32c") {
+        7
+    } else {
+        let _ = linux::write(1, b"ALL_PASSED 7/7\n");
+        0
+    }
+}

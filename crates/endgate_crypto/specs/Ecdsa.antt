@@ -1,0 +1,271 @@
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌^◌
+from Rattle.core.specs.Numbers.Bits use of_big_endian
+from Rattle.endgate_crypto.specs.Bigint use
+    u256_limbs_of_be, u256_limbs_of_nat, u256_to_be_bytes, u384_limbs_of_be, u384_limbs_of_nat,
+    u384_to_be_bytes
+from Rattle.endgate_crypto.specs.Curve use
+    AffInf, AffPt, AffineNat, is_on_curve, p256_b, p256_base_mul, p256_double_scalar_mul, p256_n,
+    p256_p, p384_b, p384_base_mul, p384_double_scalar_mul, p384_n, p384_p
+from Rattle.endgate_crypto.specs.Der use
+    decode_p256_spki_base64, decode_p256_spki_der, decode_p384_spki_base64, decode_p384_spki_der,
+    ecdsa_der_to_raw
+pub from Rattle.endgate_crypto.specs.Der use
+    encode_p256_spki_base64, encode_p256_spki_der, encode_p384_spki_base64, encode_p384_spki_der
+from Rattle.endgate_crypto.specs.Hmac use hmac_sha256, hmac_sha384
+from Rattle.endgate_crypto.specs.Sha256 use sha256
+from Rattle.endgate_crypto.specs.Sha512 use sha384
+from native.Bool use eqb, ltb
+from native.List use drop, get_or, length, replicate, take
+from std.Bool use Bool, cond, false, not, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from Rattle.core.specs.Traits.Cmp use is_eq, list_eq, nat_cmp
+from Rattle.endgate_crypto.types use ecdsa-P384VerifyingKey as P384VerifyingKey
+from std.Bool use true
+from std.Option use Option, none as None, some as Some
+from std.Path use refl, ◌≡◌
+
+abbrev pub p256_valid_pubkey : List ℕ → List ℕ → Bool
+p256_valid_pubkey xb yb =
+    is_on_curve p256_p p256_b (of_big_endian xb) (of_big_endian yb)
+
+abbrev pub p384_valid_pubkey : List ℕ → List ℕ → Bool
+p384_valid_pubkey xb yb =
+    is_on_curve p384_p p384_b (of_big_endian xb) (of_big_endian yb)
+
+abbrev pub p256_valid_scalar : List ℕ → Bool
+p256_valid_scalar db =
+    let d = of_big_endian db in
+    ltb 0 d && ltb d p256_n
+
+abbrev pub p384_valid_scalar : List ℕ → Bool
+p384_valid_scalar db =
+    let d = of_big_endian db in
+    ltb 0 d && ltb d p384_n
+
+abbrev pub p256_encode_sec1 : List ℕ → List ℕ → List ℕ
+p256_encode_sec1 xb yb = ([ 0x04 ] ++ xb) ++ yb
+
+abbrev pub p256_decode_sec1 : List ℕ → Option (List ℕ × List ℕ)
+p256_decode_sec1 sec1 =
+    cond (eqb (length sec1) 65 && eqb (get_or sec1 0 0) 0x04)
+      (let xb = take 32 (drop 1 sec1) in
+       let yb = take 32 (drop 33 sec1) in
+       cond (p256_valid_pubkey xb yb) (Some (xb, yb)) None)
+      None
+
+abbrev pub p384_encode_sec1 : List ℕ → List ℕ → List ℕ
+p384_encode_sec1 xb yb = ([ 0x04 ] ++ xb) ++ yb
+
+abbrev pub p384_decode_sec1 : List ℕ → Option (List ℕ × List ℕ)
+p384_decode_sec1 sec1 =
+    cond (eqb (length sec1) 97 && eqb (get_or sec1 0 0) 0x04)
+      (let xb = take 48 (drop 1 sec1) in
+       let yb = take 48 (drop 49 sec1) in
+       cond (p384_valid_pubkey xb yb) (Some (xb, yb)) None)
+      None
+
+abbrev pub p256_from_spki_der : List ℕ → Option (List ℕ × List ℕ)
+p256_from_spki_der der =
+    elim (decode_p256_spki_der der) [
+      | None ↦ None
+      | Some xy ↦ cond (p256_valid_pubkey xy.0 xy.1) (Some xy) None
+    ]
+
+abbrev pub p256_from_spki_base64 : List ℕ → Option (List ℕ × List ℕ)
+p256_from_spki_base64 b64 =
+    elim (decode_p256_spki_base64 b64) [
+      | None ↦ None
+      | Some xy ↦ cond (p256_valid_pubkey xy.0 xy.1) (Some xy) None
+    ]
+
+abbrev pub p384_from_spki_der : List ℕ → Option (List ℕ × List ℕ)
+p384_from_spki_der der =
+    elim (decode_p384_spki_der der) [
+      | None ↦ None
+      | Some xy ↦ cond (p384_valid_pubkey xy.0 xy.1) (Some xy) None
+    ]
+
+abbrev pub p384_from_spki_base64 : List ℕ → Option (List ℕ × List ℕ)
+p384_from_spki_base64 b64 =
+    elim (decode_p384_spki_base64 b64) [
+      | None ↦ None
+      | Some xy ↦ cond (p384_valid_pubkey xy.0 xy.1) (Some xy) None
+    ]
+
+abbrev pub p256_pubkey_of_secret : List ℕ → List ℕ × List ℕ
+p256_pubkey_of_secret db =
+    elim (p256_base_mul (u256_limbs_of_be db)) [
+      | AffInf ↦ (replicate 32 0, replicate 32 0)
+      | AffPt x y ↦ (u256_to_be_bytes (u256_limbs_of_nat x), u256_to_be_bytes (u256_limbs_of_nat y))
+    ]
+
+abbrev pub p384_pubkey_of_secret : List ℕ → List ℕ × List ℕ
+p384_pubkey_of_secret db =
+    elim (p384_base_mul (u384_limbs_of_be db)) [
+      | AffInf ↦ (replicate 48 0, replicate 48 0)
+      | AffPt x y ↦ (u384_to_be_bytes (u384_limbs_of_nat x), u384_to_be_bytes (u384_limbs_of_nat y))
+    ]
+
+abbrev pub verify_es256_rs : List ℕ → List ℕ → List ℕ → List ℕ → List ℕ → Bool
+verify_es256_rs vx vy msg rb sb =
+    let r = of_big_endian rb in
+    let s = of_big_endian sb in
+    cond (p256_valid_pubkey vx vy && ltb 0 r && ltb r p256_n && ltb 0 s && ltb s p256_n)
+      (let e = of_big_endian (sha256 msg) % p256_n in
+       let w = (s ^ (p256_n - 2)) % p256_n in
+       let u1 = (e * w) % p256_n in
+       let u2 = (r * w) % p256_n in
+       let pt = p256_double_scalar_mul (u256_limbs_of_nat u1) (u256_limbs_of_nat u2) (of_big_endian vx) (of_big_endian vy) in
+       elim pt [
+         | AffInf ↦ false
+         | AffPt rx _ ↦ eqb (rx % p256_n) r
+       ])
+      false
+
+abbrev pub verify_es256 : List ℕ → List ℕ → List ℕ → List ℕ → Bool
+verify_es256 vx vy msg sig_raw =
+    cond (eqb (length sig_raw) 64)
+      (verify_es256_rs vx vy msg (take 32 sig_raw) (take 32 (drop 32 sig_raw)))
+      false
+
+abbrev pub verify_es256_der : List ℕ → List ℕ → List ℕ → List ℕ → Bool
+verify_es256_der vx vy msg sig_der =
+    elim (ecdsa_der_to_raw 32 sig_der) [
+      | None ↦ false
+      | Some rs ↦ verify_es256_rs vx vy msg rs.0 rs.1
+    ]
+
+abbrev pub verify_es384_rs : List ℕ → List ℕ → List ℕ → List ℕ → List ℕ → Bool
+verify_es384_rs vx vy msg rb sb =
+    let r = of_big_endian rb in
+    let s = of_big_endian sb in
+    cond (p384_valid_pubkey vx vy && ltb 0 r && ltb r p384_n && ltb 0 s && ltb s p384_n)
+      (let e = of_big_endian (sha384 msg) % p384_n in
+       let w = (s ^ (p384_n - 2)) % p384_n in
+       let u1 = (e * w) % p384_n in
+       let u2 = (r * w) % p384_n in
+       let pt = p384_double_scalar_mul (u384_limbs_of_nat u1) (u384_limbs_of_nat u2) (of_big_endian vx) (of_big_endian vy) in
+       elim pt [
+         | AffInf ↦ false
+         | AffPt rx _ ↦ eqb (rx % p384_n) r
+       ])
+      false
+
+abbrev pub verify_es384 : List ℕ → List ℕ → List ℕ → List ℕ → Bool
+verify_es384 vx vy msg sig_raw =
+    cond (eqb (length sig_raw) 96)
+      (verify_es384_rs vx vy msg (take 48 sig_raw) (take 48 (drop 48 sig_raw)))
+      false
+
+abbrev pub verify_es384_der : List ℕ → List ℕ → List ℕ → List ℕ → Bool
+verify_es384_der vx vy msg sig_der =
+    elim (ecdsa_der_to_raw 48 sig_der) [
+      | None ↦ false
+      | Some rs ↦ verify_es384_rs vx vy msg rs.0 rs.1
+    ]
+
+abbrev pub sign_es256_with_nonce : List ℕ → List ℕ → List ℕ → Option (List ℕ)
+sign_es256_with_nonce secret msg kb =
+    let d = of_big_endian secret in
+    let k = of_big_endian kb in
+    cond (ltb 0 d && ltb d p256_n && ltb 0 k && ltb k p256_n)
+      (elim (p256_base_mul (u256_limbs_of_be kb)) [
+         | AffInf ↦ None
+         | AffPt rx _ ↦
+             let r = rx % p256_n in
+             let e = of_big_endian (sha256 msg) % p256_n in
+             let kinv = (k ^ (p256_n - 2)) % p256_n in
+             let s = (kinv * ((e + (r * d) % p256_n) % p256_n)) % p256_n in
+             cond (not (eqb r 0) && not (eqb s 0))
+               (Some (u256_to_be_bytes (u256_limbs_of_nat r) ++ u256_to_be_bytes (u256_limbs_of_nat s)))
+               None
+       ])
+      None
+
+abbrev pub sign_es384_with_nonce : List ℕ → List ℕ → List ℕ → Option (List ℕ)
+sign_es384_with_nonce secret msg kb =
+    let d = of_big_endian secret in
+    let k = of_big_endian kb in
+    cond (ltb 0 d && ltb d p384_n && ltb 0 k && ltb k p384_n)
+      (elim (p384_base_mul (u384_limbs_of_be kb)) [
+         | AffInf ↦ None
+         | AffPt rx _ ↦
+             let r = rx % p384_n in
+             let e = of_big_endian (sha384 msg) % p384_n in
+             let kinv = (k ^ (p384_n - 2)) % p384_n in
+             let s = (kinv * ((e + (r * d) % p384_n) % p384_n)) % p384_n in
+             cond (not (eqb r 0) && not (eqb s 0))
+               (Some (u384_to_be_bytes (u384_limbs_of_nat r) ++ u384_to_be_bytes (u384_limbs_of_nat s)))
+               None
+       ])
+      None
+
+unfoldable pub rfc6979_p256_loop : List ℕ → List ℕ → List ℕ → List ℕ → ℕ → Option (List ℕ)
+rfc6979_p256_loop _ _ _ _ zero = None
+rfc6979_p256_loop secret msg kmac v (suc rem) =
+    let v1 = hmac_sha256 kmac v in
+    elim (sign_es256_with_nonce secret msg v1) [
+      | Some sig ↦ Some sig
+      | None ↦
+          let kmac2 = hmac_sha256 kmac (v1 ++ [ 0x00 ]) in
+          let v2 = hmac_sha256 kmac2 v1 in
+          rfc6979_p256_loop secret msg kmac2 v2 rem
+    ]
+
+abbrev pub sign_es256 : List ℕ → List ℕ → Option (List ℕ)
+sign_es256 secret msg =
+    cond (p256_valid_scalar secret)
+      (let h1 = sha256 msg in
+       let bh = u256_to_be_bytes (u256_limbs_of_nat (of_big_endian h1 % p256_n)) in
+       let v0 = replicate 32 0x01 in
+       let k0 = replicate 32 0x00 in
+       let k1 = hmac_sha256 k0 (((v0 ++ [ 0x00 ]) ++ secret) ++ bh) in
+       let v1 = hmac_sha256 k1 v0 in
+       let k2 = hmac_sha256 k1 (((v1 ++ [ 0x01 ]) ++ secret) ++ bh) in
+       let v2 = hmac_sha256 k2 v1 in
+       rfc6979_p256_loop secret msg k2 v2 32)
+      None
+
+unfoldable pub rfc6979_p384_loop : List ℕ → List ℕ → List ℕ → List ℕ → ℕ → Option (List ℕ)
+rfc6979_p384_loop _ _ _ _ zero = None
+rfc6979_p384_loop secret msg kmac v (suc rem) =
+    let v1 = hmac_sha384 kmac v in
+    elim (sign_es384_with_nonce secret msg v1) [
+      | Some sig ↦ Some sig
+      | None ↦
+          let kmac2 = hmac_sha384 kmac (v1 ++ [ 0x00 ]) in
+          let v2 = hmac_sha384 kmac2 v1 in
+          rfc6979_p384_loop secret msg kmac2 v2 rem
+    ]
+
+abbrev pub sign_es384 : List ℕ → List ℕ → Option (List ℕ)
+sign_es384 secret msg =
+    cond (p384_valid_scalar secret)
+      (let h1 = sha384 msg in
+       let bh = u384_to_be_bytes (u384_limbs_of_nat (of_big_endian h1 % p384_n)) in
+       let v0 = replicate 48 0x01 in
+       let k0 = replicate 48 0x00 in
+       let k1 = hmac_sha384 k0 (((v0 ++ [ 0x00 ]) ++ secret) ++ bh) in
+       let v1 = hmac_sha384 k1 v0 in
+       let k2 = hmac_sha384 k1 (((v1 ++ [ 0x01 ]) ++ secret) ++ bh) in
+       let v2 = hmac_sha384 k2 v1 in
+       rfc6979_p384_loop secret msg k2 v2 32)
+      None
+
+abbrev pub p384_key_eqb : P384VerifyingKey → P384VerifyingKey → Bool
+p384_key_eqb a b =
+    list_eq (λ x y. is_eq (nat_cmp x y)) a.x b.x
+    && list_eq (λ x y. is_eq (nat_cmp x y)) a.y b.y
+
+pub list_eq_nat_true : (a b : List ℕ) → list_eq (λ x y. is_eq (nat_cmp x y)) a b ≡ true → a ≡ b
+list_eq_nat_true [] [] _ = refl
+list_eq_nat_true [] (_ ∷ _) h = absurd (grind only h)
+list_eq_nat_true (_ ∷ _) [] h = absurd (grind only h)
+list_eq_nat_true (x ∷ xs) (y ∷ ys) h =
+    let hx : x ≡ y = grind only h in
+    let hxs : xs ≡ ys = list_eq_nat_true xs ys (grind only h) in
+    rw (hx, hxs) refl
+
+pub p384_key_eqb_true : (a b : P384VerifyingKey) → p384_key_eqb a b ≡ true → (a.x ≡ b.x) × (a.y ≡ b.y)
+p384_key_eqb_true a b h =
+    (list_eq_nat_true a.x b.x (grind only h), list_eq_nat_true a.y b.y (grind only h))

@@ -1,0 +1,744 @@
+#![targets("x86_64-linux")]
+#![never_panics]
+
+use endgate_formats::{
+    JsonErrorKind, JsonValue, MAX_JSON_DEPTH, MAX_TOML_DEPTH, MAX_UNIX_SECS, TomlErrorKind,
+    TomlValue, UtcDateTime, days_in_month, from_unix_secs, is_leap_year, next_utc_midnight_secs,
+    parse_json, parse_rfc2822, parse_toml, to_json_string, weekday_from_days,
+};
+use std::os::linux;
+
+#[total]
+fn check_dt_roundtrip(
+    year: u16,
+    month: u8,
+    day: u8,
+    hour: u8,
+    minute: u8,
+    second: u8,
+    expected_ymd: &str,
+    expected_hms: &str,
+    expected_rfc2822: &str,
+) -> bool {
+    let Some(dt) = UtcDateTime::new(year, month, day, hour, minute, second) else {
+        return false;
+    };
+    if !dt.is_valid() {
+        return false;
+    }
+    let secs = dt.to_unix_secs();
+    let Some(from_s) = from_unix_secs(secs) else {
+        return false;
+    };
+    if from_s != dt {
+        return false;
+    }
+    let ymd = dt.format_ymd();
+    let hms = dt.format_hms();
+    let rfc = dt.format_rfc2822();
+    if ymd.as_str() != expected_ymd || hms.as_str() != expected_hms || rfc.as_str() != expected_rfc2822 {
+        return false;
+    }
+    match parse_rfc2822(rfc.as_str()) {
+        Some(parsed) => parsed == dt,
+        None => false,
+    }
+}
+
+#[total]
+fn test_time_calendar_and_epoch() -> bool {
+    let leap_ok = !is_leap_year(1970)
+        && is_leap_year(2000)
+        && is_leap_year(2024)
+        && !is_leap_year(2026)
+        && !is_leap_year(2100)
+        && is_leap_year(2400);
+
+    let dim_ok = days_in_month(2000, 2) == 29
+        && days_in_month(2024, 2) == 29
+        && days_in_month(2100, 2) == 28
+        && days_in_month(2026, 2) == 28
+        && days_in_month(2026, 1) == 31
+        && days_in_month(2026, 4) == 30
+        && days_in_month(2026, 12) == 31
+        && days_in_month(2026, 0) == 0
+        && days_in_month(2026, 13) == 0;
+
+    let wd_ok = weekday_from_days(0) == 4
+        && weekday_from_days(1) == 5
+        && weekday_from_days(3) == 0
+        && weekday_from_days(7) == 4;
+
+    let epoch_ok = check_dt_roundtrip(
+        1970,
+        1,
+        1,
+        0,
+        0,
+        0,
+        "1970-01-01",
+        "00:00:00",
+        "Thu, 01 Jan 1970 00:00:00 +0000",
+    ) && match from_unix_secs(0) {
+        Some(dt) => dt.to_unix_secs() == 0 && dt.weekday() == 4,
+        None => false,
+    };
+
+    let y2000_ok = check_dt_roundtrip(
+        2000,
+        2,
+        29,
+        12,
+        30,
+        45,
+        "2000-02-29",
+        "12:30:45",
+        "Tue, 29 Feb 2000 12:30:45 +0000",
+    );
+
+    let y2024_ok = check_dt_roundtrip(
+        2024,
+        2,
+        29,
+        23,
+        59,
+        59,
+        "2024-02-29",
+        "23:59:59",
+        "Thu, 29 Feb 2024 23:59:59 +0000",
+    );
+
+    let y2100_ok = check_dt_roundtrip(
+        2100,
+        2,
+        28,
+        8,
+        15,
+        0,
+        "2100-02-28",
+        "08:15:00",
+        "Sun, 28 Feb 2100 08:15:00 +0000",
+    ) && UtcDateTime::new(2100, 2, 29, 0, 0, 0).is_none();
+
+    let y2026_ok = check_dt_roundtrip(
+        2026,
+        12,
+        22,
+        17,
+        50,
+        0,
+        "2026-12-22",
+        "17:50:00",
+        "Tue, 22 Dec 2026 17:50:00 +0000",
+    );
+
+    let max_ok = check_dt_roundtrip(
+        9999,
+        12,
+        31,
+        23,
+        59,
+        59,
+        "9999-12-31",
+        "23:59:59",
+        "Fri, 31 Dec 9999 23:59:59 +0000",
+    ) && match from_unix_secs(MAX_UNIX_SECS) {
+        Some(dt) => dt.year == 9999 && dt.month == 12 && dt.day == 31 && dt.to_unix_secs() == MAX_UNIX_SECS,
+        None => false,
+    } && from_unix_secs(MAX_UNIX_SECS + 1).is_none();
+
+    let bounds_reject_ok = UtcDateTime::new(1969, 12, 31, 23, 59, 59).is_none()
+        && UtcDateTime::new(10000, 1, 1, 0, 0, 0).is_none()
+        && UtcDateTime::new(2026, 12, 22, 24, 0, 0).is_none()
+        && UtcDateTime::new(2026, 12, 22, 0, 60, 0).is_none()
+        && UtcDateTime::new(2026, 12, 22, 0, 0, 60).is_none();
+
+    let midnight_ok = next_utc_midnight_secs(0) == 86_400
+        && next_utc_midnight_secs(86_399) == 86_400
+        && next_utc_midnight_secs(86_400) == 172_800;
+
+    leap_ok
+        && dim_ok
+        && wd_ok
+        && epoch_ok
+        && y2000_ok
+        && y2024_ok
+        && y2100_ok
+        && y2026_ok
+        && max_ok
+        && bounds_reject_ok
+        && midnight_ok
+}
+
+#[total]
+fn test_time_rfc2822_offsets() -> bool {
+    let Some(target) = UtcDateTime::new(2026, 12, 22, 17, 50, 0) else {
+        return false;
+    };
+    let plus8_ok = parse_rfc2822("Wed, 23 Dec 2026 01:50:00 +0800") == Some(target);
+    let minus5_ok = parse_rfc2822("Tue, 22 Dec 2026 12:50:00 -0500") == Some(target);
+    let gmt_ok = parse_rfc2822("Tue, 22 Dec 2026 17:50:00 GMT") == Some(target);
+    let utc_no_wd_ok = parse_rfc2822("22 Dec 2026 17:50:00 UTC") == Some(target);
+    let neg_zero_ok = parse_rfc2822("  Tue, 22 Dec 2026 17:50:00 -0000  ") == Some(target);
+
+    let Some(leap_target) = UtcDateTime::new(2000, 2, 29, 19, 0, 0) else {
+        return false;
+    };
+    let cross_leap_ok = parse_rfc2822("Wed, 01 Mar 2000 03:00:00 +0800") == Some(leap_target);
+
+    let bad_wd_ok = parse_rfc2822("Mon, 01 Jan 1970 00:00:00 +0000").is_none();
+    let bad_feb_ok = parse_rfc2822("29 Feb 2100 00:00:00 +0000").is_none();
+    let before_epoch_ok = parse_rfc2822("Thu, 01 Jan 1970 01:00:00 +0200").is_none();
+    let trailing_ok = parse_rfc2822("Thu, 01 Jan 1970 00:00:00 +0000 extra").is_none();
+
+    plus8_ok
+        && minus5_ok
+        && gmt_ok
+        && utc_no_wd_ok
+        && neg_zero_ok
+        && cross_leap_ok
+        && bad_wd_ok
+        && bad_feb_ok
+        && before_epoch_ok
+        && trailing_ok
+}
+
+#[total]
+fn check_json_roundtrip(src: &str) -> bool {
+    let Ok(val) = parse_json(src) else {
+        return false;
+    };
+    let encoded = to_json_string(&val);
+    match parse_json(encoded.as_str()) {
+        Ok(val2) => val2 == val,
+        Err(_) => false,
+    }
+}
+
+#[total]
+fn test_json_scalars_escapes_and_surrogates() -> bool {
+    let null_ok = match parse_json("  null \n") {
+        Ok(v) => v.is_null() && to_json_string(&v).as_str() == "null",
+        Err(_) => false,
+    };
+    let bool_ok = match (parse_json("true"), parse_json("false")) {
+        (Ok(t), Ok(f)) => t.as_bool() == Some(true) && f.as_bool() == Some(false),
+        _ => false,
+    };
+    let ints_ok = match (
+        parse_json("0"),
+        parse_json("-1"),
+        parse_json("9223372036854775807"),
+        parse_json("-9223372036854775808"),
+        parse_json("18446744073709551615"),
+    ) {
+        (Ok(z), Ok(m1), Ok(imax), Ok(imin), Ok(umax)) => {
+            z.as_i64() == Some(0)
+                && z.as_u64() == Some(0)
+                && m1.as_i64() == Some(-1)
+                && m1.as_u64().is_none()
+                && imax.as_i64() == Some(i64::MAX)
+                && imin.as_i64() == Some(i64::MIN)
+                && umax.as_u64() == Some(u64::MAX)
+                && umax.as_i64().is_none()
+        }
+        _ => false,
+    };
+    let floats_ok = check_json_roundtrip("0.0")
+        && check_json_roundtrip("-0.0")
+        && check_json_roundtrip("3.5")
+        && check_json_roundtrip("-12.75")
+        && check_json_roundtrip("1.25e20")
+        && match parse_json("3.5") {
+            Ok(v) => v.as_float_bits() == Some((3.5f64).to_bits()),
+            Err(_) => false,
+        };
+
+    let rt_scalars_ok = check_json_roundtrip("0")
+        && check_json_roundtrip("-1")
+        && check_json_roundtrip("9223372036854775807")
+        && check_json_roundtrip("-9223372036854775808")
+        && check_json_roundtrip("18446744073709551615");
+
+    let esc_src = "\"a\\nb\\rc\\td\\\"e\\\\f\\/g\\bh\\fi\\u001fj\\u0041\"";
+    let esc_ok = check_json_roundtrip(esc_src)
+        && match parse_json(esc_src) {
+            Ok(v) => match v.as_str() {
+                Some(s) => s == "a\nb\rc\td\"e\\f/g\x08h\x0ci\x1fjA",
+                None => false,
+            },
+            Err(_) => false,
+        };
+
+    let emoji_src = "\"\\u0041\\uD83D\\uDE80\\u20AC\"";
+    let emoji_ok = check_json_roundtrip(emoji_src)
+        && match parse_json(emoji_src) {
+            Ok(v) => match v.as_str() {
+                Some(s) => s == "A🚀€",
+                None => false,
+            },
+            Err(_) => false,
+        };
+
+    let bad_hi = match parse_json("\"\\uD83D\"") {
+        Err(e) => e.kind() == JsonErrorKind::InvalidSurrogate && e.position() == 1,
+        Ok(_) => false,
+    };
+    let bad_lo = match parse_json("\"\\uDE80\"") {
+        Err(e) => e.kind() == JsonErrorKind::InvalidSurrogate && e.position() == 1,
+        Ok(_) => false,
+    };
+    let bad_pair = match parse_json("\"\\uD83D\\u0041\"") {
+        Err(e) => e.kind() == JsonErrorKind::InvalidSurrogate && e.position() == 1,
+        Ok(_) => false,
+    };
+    let bad_ctrl = match parse_json("\"\n\"") {
+        Err(e) => e.kind() == JsonErrorKind::InvalidString && e.position() == 1,
+        Ok(_) => false,
+    };
+    let bad_num = match parse_json("01") {
+        Err(e) => e.kind() == JsonErrorKind::InvalidNumber && e.position() == 1,
+        Ok(_) => false,
+    };
+    let bad_trail = match parse_json("true false") {
+        Err(e) => e.kind() == JsonErrorKind::TrailingBytes && e.position() == 5,
+        Ok(_) => false,
+    };
+
+    null_ok
+        && bool_ok
+        && ints_ok
+        && floats_ok
+        && rt_scalars_ok
+        && esc_ok
+        && emoji_ok
+        && bad_hi
+        && bad_lo
+        && bad_pair
+        && bad_ctrl
+        && bad_num
+        && bad_trail
+}
+
+#[total]
+fn make_nested_brackets(depth: usize) -> String {
+    let mut s = String::new();
+    let mut i: usize = 0;
+    'open_b: while i < depth {
+        s.push_str("[");
+        i += 1;
+    }
+    s.push_str("0");
+    let mut j: usize = 0;
+    'close_b: while j < depth {
+        s.push_str("]");
+        j += 1;
+    }
+    s
+}
+
+#[total]
+fn test_json_jwks_xbox_and_depth() -> bool {
+    let payload = r#"{
+        "keys": [
+            {
+                "kty": "EC",
+                "use": "sig",
+                "crv": "P-384",
+                "x": "base64_x_coord",
+                "y": "base64_y_coord"
+            }
+        ],
+        "IssueInstant": "2026-12-22T17:50:00Z",
+        "NotAfter": "2026-12-23T17:50:00Z",
+        "Token": "eyJhbGciOiJFUzM4NCJ9.payload.sig",
+        "DisplayClaims": {
+            "xui": [
+                {
+                    "uhs": "892347928347",
+                    "xid": "2535419876543210",
+                    "gtg": "EndgatePlayer"
+                }
+            ]
+        },
+        "ChainVersion": 2,
+        "Verified": true
+    }"#;
+
+    let Ok(doc) = parse_json(payload) else {
+        return false;
+    };
+    let keys_ok = match doc.get("keys") {
+        Some(k) => match k.as_array() {
+            Some(arr) => {
+                arr.len() == 1
+                    && match arr[0].get("crv") {
+                        Some(v) => v.as_str() == Some("P-384"),
+                        None => false,
+                    }
+            }
+            None => false,
+        },
+        None => false,
+    };
+    let claims_ok = match doc.get("DisplayClaims") {
+        Some(dc) => match dc.get("xui") {
+            Some(xui) => match xui.as_array() {
+                Some(arr) => {
+                    arr.len() == 1
+                        && match arr[0].get("gtg") {
+                            Some(v) => v.as_str() == Some("EndgatePlayer"),
+                            None => false,
+                        }
+                }
+                None => false,
+            },
+            None => false,
+        },
+        None => false,
+    };
+    let meta_ok = match (doc.get("ChainVersion"), doc.get("Verified"), doc.get("Missing")) {
+        (Some(cv), Some(ver), None) => cv.as_i64() == Some(2) && ver.as_bool() == Some(true),
+        _ => false,
+    };
+    let serialized = to_json_string(&doc);
+    let rt_ok = match parse_json(serialized.as_str()) {
+        Ok(reparsed) => reparsed == doc,
+        Err(_) => false,
+    };
+
+    let ok_128_src = make_nested_brackets(MAX_JSON_DEPTH);
+    let depth_128_ok = check_json_roundtrip(ok_128_src.as_str());
+
+    let err_129_src = make_nested_brackets(MAX_JSON_DEPTH + 1);
+    let depth_129_ok = match parse_json(err_129_src.as_str()) {
+        Err(e) => e.kind() == JsonErrorKind::DepthExceeded && e.position() == MAX_JSON_DEPTH,
+        Ok(_) => false,
+    };
+
+    let empty_containers_ok = match (parse_json("[]"), parse_json("{}")) {
+        (Ok(JsonValue::Array(a)), Ok(JsonValue::Object(o))) => a.len() == 0 && o.len() == 0,
+        _ => false,
+    };
+
+    keys_ok && claims_ok && meta_ok && rt_ok && depth_128_ok && depth_129_ok && empty_containers_ok
+}
+
+#[total]
+fn toml_str_eq(root: &TomlValue, key: &str, expected: &str) -> bool {
+    match root.get(key) {
+        Some(v) => v.as_str() == Some(expected),
+        None => false,
+    }
+}
+
+#[total]
+fn toml_int_eq(root: &TomlValue, key: &str, expected: i64) -> bool {
+    match root.get(key) {
+        Some(v) => v.as_i64() == Some(expected),
+        None => false,
+    }
+}
+
+#[total]
+fn toml_bool_eq(root: &TomlValue, key: &str, expected: bool) -> bool {
+    match root.get(key) {
+        Some(v) => v.as_bool() == Some(expected),
+        None => false,
+    }
+}
+
+#[total]
+fn test_toml_endgate_resource() -> bool {
+    let src = include_str!("endgate.toml");
+    let Ok(cfg) = parse_toml(src) else {
+        return false;
+    };
+
+    let top_ok = toml_str_eq(&cfg, "config-version", "0.0.1")
+        && toml_str_eq(&cfg, "bind", "[::]:19132")
+        && toml_str_eq(&cfg, "tls-certificate", "")
+        && toml_str_eq(&cfg, "tls-certificate-key", "")
+        && toml_str_eq(&cfg, "motd", "Endgate Server")
+        && toml_int_eq(&cfg, "show-max-players", 500)
+        && toml_bool_eq(&cfg, "online-mode", true)
+        && toml_bool_eq(&cfg, "kick-existing-players", false)
+        && toml_str_eq(&cfg, "player-info-forwarding-mode", "modern")
+        && toml_str_eq(&cfg, "forwarding-key-file", "keys/forwarding_key.pem")
+        && toml_str_eq(&cfg, "ping-passthrough", "disabled")
+        && toml_bool_eq(&cfg, "enable-player-address-logging", true);
+
+    let query_ok = match cfg.get("query") {
+        Some(t) => {
+            toml_bool_eq(t, "enabled", false)
+                && toml_int_eq(t, "port", 19132)
+                && toml_str_eq(t, "map", "Endgate")
+                && toml_bool_eq(t, "show-plugins", false)
+        }
+        None => false,
+    };
+
+    let limiter_ok = match cfg.get("packet-limiter") {
+        Some(t) => {
+            toml_int_eq(t, "interval", 7)
+                && toml_int_eq(t, "packets-per-second", -1)
+                && toml_int_eq(t, "bytes-per-second", -1)
+                && toml_int_eq(t, "decompressed-bytes-per-second", 5_242_880)
+        }
+        None => false,
+    };
+
+    let servers_ok = match cfg.get("servers") {
+        Some(t) => {
+            toml_str_eq(t, "lobby", "127.0.0.1:19133")
+                && match t.get("try") {
+                    Some(v) => match v.as_array() {
+                        Some(arr) => arr.len() == 1 && arr[0].as_str() == Some("lobby"),
+                        None => false,
+                    },
+                    None => false,
+                }
+        }
+        None => false,
+    };
+
+    let forced_ok = match cfg.get("forced-hosts") {
+        Some(t) => match t.get("lobby.example.com") {
+            Some(v) => match v.as_array() {
+                Some(arr) => arr.len() == 1 && arr[0].as_str() == Some("lobby"),
+                None => false,
+            },
+            None => false,
+        },
+        None => false,
+    };
+
+    let adv_ok = match cfg.get("advanced") {
+        Some(t) => {
+            toml_int_eq(t, "compression-threshold", 256)
+                && toml_int_eq(t, "compression-level", -1)
+                && toml_int_eq(t, "login-ratelimit", 3000)
+                && toml_int_eq(t, "connection-timeout", 5000)
+                && toml_int_eq(t, "read-timeout", 30000)
+                && toml_bool_eq(t, "log-command-executions", false)
+                && toml_bool_eq(t, "log-player-connections", true)
+                && toml_bool_eq(t, "failover-on-unexpected-server-disconnect", true)
+                && toml_bool_eq(t, "announce-proxy-commands", true)
+                && toml_int_eq(t, "command-rate-limit", 50)
+                && toml_bool_eq(t, "forward-commands-if-rate-limited", true)
+                && toml_int_eq(t, "kick-after-rate-limited-commands", 0)
+        }
+        None => false,
+    };
+
+    top_ok && query_ok && limiter_ok && servers_ok && forced_ok && adv_ok
+}
+
+#[total]
+fn test_toml_query_metrics_and_constructs() -> bool {
+    let ext = r#"
+# Extended config with query, metrics, inline tables, dotted keys, literals
+title = 'C:\endgate\Literal'
+escaped = "line1\nline2\t\"ok\"\\\u0041\U0001F680"
+big-num = 1_000_000
+neg-num = -42_500
+pos-num = +99
+hex-mask = 0xff_00
+oct-perm = 0o755
+bin-flags = 0b1010_0101
+ports = [
+    19132, # primary
+    19133, # fallback
+]
+
+[query]
+enabled = true
+port = 19132
+show-plugins = false
+
+[metrics]
+enabled = true
+prometheus = { host = "127.0.0.1", port = 9100 }
+
+[servers]
+lobby.address = "127.0.0.1:19133"
+lobby.weight = 10
+
+["quoted.header"]
+'literal.key' = "works"
+"#;
+
+    let Ok(doc) = parse_toml(ext) else {
+        return false;
+    };
+    let clone_eq_ok = doc.clone() == doc && doc.as_table().is_some();
+
+    let scalars_ok = toml_str_eq(&doc, "title", "C:\\endgate\\Literal")
+        && toml_str_eq(&doc, "escaped", "line1\nline2\t\"ok\"\\A🚀")
+        && toml_int_eq(&doc, "big-num", 1_000_000)
+        && toml_int_eq(&doc, "neg-num", -42_500)
+        && toml_int_eq(&doc, "pos-num", 99)
+        && toml_int_eq(&doc, "hex-mask", 0xff00)
+        && toml_int_eq(&doc, "oct-perm", 0o755)
+        && toml_int_eq(&doc, "bin-flags", 0b1010_0101);
+
+    let arr_ok = match doc.get("ports") {
+        Some(v) => match v.as_array() {
+            Some(a) => a.len() == 2 && a[0].as_i64() == Some(19132) && a[1].as_i64() == Some(19133),
+            None => false,
+        },
+        None => false,
+    };
+
+    let query_ok = match doc.get("query") {
+        Some(q) => {
+            toml_bool_eq(q, "enabled", true)
+                && toml_int_eq(q, "port", 19132)
+                && toml_bool_eq(q, "show-plugins", false)
+        }
+        None => false,
+    };
+
+    let metrics_ok = match doc.get("metrics") {
+        Some(m) => {
+            toml_bool_eq(m, "enabled", true)
+                && match m.get("prometheus") {
+                    Some(p) => toml_str_eq(p, "host", "127.0.0.1") && toml_int_eq(p, "port", 9100),
+                    None => false,
+                }
+        }
+        None => false,
+    };
+
+    let dotted_ok = match doc.get("servers") {
+        Some(s) => match s.get("lobby") {
+            Some(l) => toml_str_eq(l, "address", "127.0.0.1:19133") && toml_int_eq(l, "weight", 10),
+            None => false,
+        },
+        None => false,
+    };
+
+    let quoted_hdr_ok = match doc.get("quoted.header") {
+        Some(qh) => toml_str_eq(qh, "literal.key", "works"),
+        None => false,
+    };
+
+    clone_eq_ok && scalars_ok && arr_ok && query_ok && metrics_ok && dotted_ok && quoted_hdr_ok
+}
+
+#[total]
+fn make_deep_toml_array(depth: usize) -> String {
+    let mut s = String::from("x = ");
+    let mut i: usize = 0;
+    'open_t: while i < depth {
+        s.push_str("[");
+        i += 1;
+    }
+    s.push_str("1");
+    let mut j: usize = 0;
+    'close_t: while j < depth {
+        s.push_str("]");
+        j += 1;
+    }
+    s
+}
+
+#[total]
+fn test_toml_errors_and_duplicates() -> bool {
+    let dup_key = match parse_toml("a = 1\na = 2\n") {
+        Err(e) => e.kind() == TomlErrorKind::DuplicateKey && e.line() == 2,
+        Ok(_) => false,
+    };
+    let dup_hdr = match parse_toml("[servers]\nlobby = \"a\"\n[servers]\nhub = \"b\"\n") {
+        Err(e) => e.kind() == TomlErrorKind::DuplicateKey && e.line() == 3,
+        Ok(_) => false,
+    };
+    let conflict = match parse_toml("a = 1\na.b = 2\n") {
+        Err(e) => e.kind() == TomlErrorKind::KeyConflict && e.line() == 2,
+        Ok(_) => false,
+    };
+    let inline_closed = match parse_toml("srv = { port = 1 }\n[srv]\nhost = \"x\"\n") {
+        Err(e) => {
+            (e.kind() == TomlErrorKind::DuplicateKey || e.kind() == TomlErrorKind::KeyConflict)
+                && e.line() == 2
+        }
+        Ok(_) => false,
+    };
+    let missing_eq = match parse_toml("ok = 1\nbad 2\n") {
+        Err(e) => e.kind() == TomlErrorKind::ExpectedEquals && e.line() == 2,
+        Ok(_) => false,
+    };
+    let unclosed_arr = match parse_toml("arr = [1, 2\n") {
+        Err(e) => e.kind() == TomlErrorKind::UnclosedBracket && e.line() == 2,
+        Ok(_) => false,
+    };
+    let unclosed_inline = match parse_toml("tbl = { a = 1") {
+        Err(e) => e.kind() == TomlErrorKind::UnclosedInlineTable && e.line() == 1,
+        Ok(_) => false,
+    };
+    let unexpected_end = match parse_toml("arr = ") {
+        Err(e) => e.kind() == TomlErrorKind::UnexpectedEnd && e.line() == 1,
+        Ok(_) => false,
+    };
+    let leading_zero = match parse_toml("n = 01\n") {
+        Err(e) => e.kind() == TomlErrorKind::InvalidNumber && e.line() == 1,
+        Ok(_) => false,
+    };
+    let deep_bad = make_deep_toml_array(MAX_TOML_DEPTH + 1);
+    let depth_err = match parse_toml(deep_bad.as_str()) {
+        Err(e) => e.kind() == TomlErrorKind::DepthExceeded && e.line() == 1,
+        Ok(_) => false,
+    };
+
+    dup_key
+        && dup_hdr
+        && conflict
+        && inline_closed
+        && missing_eq
+        && unclosed_arr
+        && unclosed_inline
+        && unexpected_end
+        && leading_zero
+        && depth_err
+}
+
+#[unconfined]
+fn report(ok: bool, name: &[u8]) -> bool {
+    if ok {
+        let _ = linux::write(1, b"PASS ");
+    } else {
+        let _ = linux::write(1, b"FAIL ");
+    }
+    let _ = linux::write(1, name);
+    let _ = linux::write(1, b"\n");
+    ok
+}
+
+#[unconfined]
+#[never_panics]
+fn main() -> u8 {
+    if !report(test_time_calendar_and_epoch(), b"time_calendar_and_epoch") {
+        1
+    } else if !report(test_time_rfc2822_offsets(), b"time_rfc2822_offsets") {
+        2
+    } else if !report(
+        test_json_scalars_escapes_and_surrogates(),
+        b"json_scalars_escapes_and_surrogates",
+    ) {
+        3
+    } else if !report(test_json_jwks_xbox_and_depth(), b"json_jwks_xbox_and_depth") {
+        4
+    } else if !report(test_toml_endgate_resource(), b"toml_endgate_resource") {
+        5
+    } else if !report(
+        test_toml_query_metrics_and_constructs(),
+        b"toml_query_metrics_and_constructs",
+    ) {
+        6
+    } else if !report(test_toml_errors_and_duplicates(), b"toml_errors_and_duplicates") {
+        7
+    } else {
+        let _ = linux::write(1, b"ALL_PASSED 7/7\n");
+        0
+    }
+}

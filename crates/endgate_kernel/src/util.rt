@@ -1,0 +1,118 @@
+use endgate_formats::from_unix_secs;
+use endgate_protocol::ascii_lower_byte;
+
+pub fn eq_ci(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    'ec_i: while i < a.len() {
+        if ascii_lower_byte(a[i]) != ascii_lower_byte(b[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+pub fn parse_u64_ascii(s: &str) -> Option<u64> {
+    let b = s.as_bytes();
+    if b.is_empty() || b.len() > 20 {
+        return None;
+    }
+    let mut acc: u64 = 0;
+    let mut i: usize = 0;
+    'pu_d: while i < b.len() {
+        let ch = b[i];
+        if ch < 48 || ch > 57 {
+            return None;
+        }
+        let d = (ch - 48) as u64;
+        if acc > (u64::MAX - d) / 10 {
+            return None;
+        }
+        acc = acc * 10 + d;
+        i += 1;
+    }
+    Some(acc)
+}
+
+pub fn is_join_offer_path(path: &str) -> bool {
+    let pb = path.as_bytes();
+    if pb.len() <= 9 {
+        return false;
+    }
+    if pb[0] != b'/'
+        || pb[1] != b'v'
+        || pb[2] != b'1'
+        || pb[3] != b'/'
+        || pb[4] != b'j'
+        || pb[5] != b'o'
+        || pb[6] != b'i'
+        || pb[7] != b'n'
+        || pb[8] != b'/'
+    {
+        return false;
+    }
+    if path.is_char_boundary(9) {
+        let (_, tail) = path.split_at(9);
+        parse_u64_ascii(tail).is_some()
+    } else {
+        false
+    }
+}
+
+pub fn current_year_from_unix(secs: i64) -> i32 {
+    if secs < 0 {
+        return 2026;
+    }
+    match from_unix_secs(secs as u64) {
+        Some(dt) => dt.year as i32,
+        None => 2026,
+    }
+}
+
+pub fn str_lt(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let min_len = if ab.len() < bb.len() {
+        ab.len()
+    } else {
+        bb.len()
+    };
+    let mut i: usize = 0;
+    'sl_b: while i < min_len {
+        if ab[i] != bb[i] {
+            return ab[i] < bb[i];
+        }
+        i += 1;
+    }
+    ab.len() < bb.len()
+}
+
+pub fn sorted_names(names: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(names.len());
+    let mut i: usize = 0;
+    'sn_cp: while i < names.len() {
+        out.push(names[i].clone());
+        i += 1;
+    }
+    let mut a: usize = 0;
+    'sn_o: while a < out.len() {
+        let mut best = a;
+        let mut b = a + 1;
+        'sn_i: while b < out.len() {
+            if str_lt(out[b].as_str(), out[best].as_str()) {
+                best = b;
+            }
+            b += 1;
+        }
+        if best != a {
+            let tmp = out[a].clone();
+            out[a] = out[best].clone();
+            out[best] = tmp;
+        }
+        a += 1;
+    }
+    out
+}

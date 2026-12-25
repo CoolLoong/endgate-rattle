@@ -1,0 +1,132 @@
+use crate::addr::std_to_sockaddr;
+use crate::os::{EpollPoller, TcpStreamOs, UdpSocketOs};
+use endgate_net::{Connection, SignalingClient};
+use endgate_session::{LegId, PlayerId, ServerTarget};
+use rattle_ds::timer_queue::TimerId;
+use std::collections::VecDeque;
+use std::net::SocketAddr;
+
+const MAX_GRACEFUL_CLOSE_TX: usize = 32;
+
+pub enum LegStage {
+    Resolving {
+        offer_sdp: String,
+        conn: Connection,
+        net_id: u64,
+        connect_timeout_ms: u64,
+        started_ms: u64,
+    },
+    Signaling {
+        client: SignalingClient,
+        stream: TcpStreamOs,
+        write_interest: bool,
+        conn: Connection,
+        connect_timeout_ms: u64,
+        started_ms: u64,
+    },
+    VerifyingAnswer {
+        connect_timeout_ms: u64,
+        started_ms: u64,
+    },
+    Connecting {
+        conn: Option<Connection>,
+        pending_dgrams: VecDeque<(SocketAddr, Vec<u8>)>,
+        close_when_returned: bool,
+    },
+    Open {
+        conn: Connection,
+    },
+}
+
+pub struct LegHandle {
+    pub id: LegId,
+    pub player: PlayerId,
+    pub target: ServerTarget,
+    pub udp: UdpSocketOs,
+    pub udp_registered: bool,
+    pub dirty: bool,
+    pub timer_id: Option<TimerId>,
+    pub timer_due: Option<u64>,
+    pub stage: LegStage,
+    pub slot: u32,
+}
+
+#[partial]
+#[unconfined]
+pub fn destroy_leg(h: LegHandle, poller: &EpollPoller, graceful: bool) {
+    let LegHandle {
+        id: _,
+        player: _,
+        target: _,
+        mut udp,
+        udp_registered,
+        dirty: _,
+        timer_id: _,
+        timer_due: _,
+        stage,
+        slot: _,
+    } = h;
+    match stage {
+        LegStage::Resolving {
+            offer_sdp: _,
+            conn: _,
+            net_id: _,
+            connect_timeout_ms: _,
+            started_ms: _,
+        } => {}
+        LegStage::Signaling {
+            client: _,
+            mut stream,
+            write_interest: _,
+            conn: _,
+            connect_timeout_ms: _,
+            started_ms: _,
+        } => {
+            let _ = poller.delete(stream.raw_fd());
+            stream.close();
+        }
+        LegStage::VerifyingAnswer {
+            connect_timeout_ms: _,
+            started_ms: _,
+        } => {}
+        LegStage::Connecting {
+            conn: Some(mut conn),
+            pending_dgrams: _,
+            close_when_returned: _,
+        } => {
+            if graceful {
+                conn.close();
+                let mut g: usize = 0;
+                while g < MAX_GRACEFUL_CLOSE_TX {
+                    let Some(tx) = conn.poll_transmit() else {
+                        break;
+                    };
+                    let _ = udp.sendto(tx.contents.as_slice(), std_to_sockaddr(tx.destination));
+                    g += 1;
+                }
+            }
+        }
+        LegStage::Connecting {
+            conn: None,
+            pending_dgrams: _,
+            close_when_returned: _,
+        } => {}
+        LegStage::Open { mut conn } => {
+            if graceful {
+                conn.close();
+                let mut g: usize = 0;
+                while g < MAX_GRACEFUL_CLOSE_TX {
+                    let Some(tx) = conn.poll_transmit() else {
+                        break;
+                    };
+                    let _ = udp.sendto(tx.contents.as_slice(), std_to_sockaddr(tx.destination));
+                    g += 1;
+                }
+            }
+        }
+    }
+    if udp_registered {
+        let _ = poller.delete(udp.raw_fd());
+    }
+    udp.close();
+}

@@ -1,0 +1,173 @@
+use crate::os::{EventFd, SockAddr};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use endgate_auth::{JwksSnapshot, OfferCheck};
+use endgate_net::{ConnError, Connection, PeerId, TlsError, TlsServerSession};
+use endgate_session::{
+    ComputeResult, LegId, PackPlanEntry, PlayerId, PluginAdminCommand, PluginDecision,
+    PluginHookId,
+};
+use std::sync::{Arc, Mutex};
+
+#[derive(Drop)]
+pub enum ShardMsg {
+    Console {
+        ticket: u64,
+        line: String,
+    },
+    Keys(JwksSnapshot),
+    KeysFailed,
+    ConfigText(Option<String>),
+    PackCatalog(Vec<PackPlanEntry>),
+    LegResolved {
+        leg: LegId,
+        addr: Option<SockAddr>,
+    },
+    PingResolved {
+        slot: u32,
+        addr: Option<SockAddr>,
+    },
+    Computed(ComputeResult),
+    AnswerPrepared {
+        ticket: u64,
+        peer_id: PeerId,
+        result: Result<(Connection, String), ConnError>,
+        check: OfferCheck,
+        open_by_ms: u64,
+    },
+    TlsHandshakeReady {
+        ticket: u64,
+        result: Result<(Vec<u8>, TlsServerSession), TlsError>,
+    },
+    HostDtlsDone {
+        peer: PeerId,
+        conn: Connection,
+    },
+    BackendAnswerReady {
+        slot: u32,
+        leg: LegId,
+        conn: Connection,
+        ok: bool,
+    },
+    LegDtlsDone {
+        slot: u32,
+        leg: LegId,
+        conn: Connection,
+    },
+    KickDuplicate {
+        player: PlayerId,
+        already_connected: bool,
+    },
+    SwitchPlayer {
+        player: PlayerId,
+        server: String,
+    },
+    PluginDecision {
+        hook_id: PluginHookId,
+        decision: PluginDecision,
+    },
+    PluginCommand(PluginAdminCommand),
+    PingDecision {
+        ticket: u64,
+        json_body: String,
+    },
+    ConsoleHookResolved {
+        ticket: u64,
+        action: u8,
+        command_line: String,
+    },
+    ExecutePlayerCommand {
+        player: PlayerId,
+        command_line: String,
+    },
+    PackChunkReady {
+        player: PlayerId,
+        batch: Option<Vec<u8>>,
+    },
+    Shutdown,
+}
+
+pub struct ShardInbox {
+    wake: Arc<EventFd>,
+    has_timers: AtomicBool,
+    tick_pending: AtomicBool,
+    depth: AtomicUsize,
+    peak_depth: AtomicUsize,
+    queue: Mutex<Vec<ShardMsg>>,
+}
+
+impl Drop for ShardInbox {
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn drop(&mut self) {}
+}
+
+impl ShardInbox {
+    #[total]
+    pub fn new(wake: Arc<EventFd>) -> ShardInbox {
+        ShardInbox {
+            wake,
+            has_timers: AtomicBool::new(false),
+            tick_pending: AtomicBool::new(false),
+            depth: AtomicUsize::new(0),
+            peak_depth: AtomicUsize::new(0),
+            queue: Mutex::new(Vec::new()),
+        }
+    }
+
+    #[total]
+    pub fn depth(&self) -> usize {
+        self.depth.load(Ordering::Relaxed)
+    }
+
+    #[total]
+    pub fn peak_depth(&self) -> usize {
+        self.peak_depth.load(Ordering::Relaxed)
+    }
+
+    #[total]
+    pub fn set_has_timers(&self, active: bool) {
+        self.has_timers.store(active, Ordering::Relaxed);
+    }
+
+    #[total]
+    pub fn take_tick_pending(&self) -> bool {
+        self.tick_pending.swap(false, Ordering::AcqRel)
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn ring_tick(&self) {
+        if self.has_timers.load(Ordering::Relaxed) {
+            self.tick_pending.store(true, Ordering::Release);
+            let _ = self.wake.notify();
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn post(&self, msg: ShardMsg) {
+        let was_empty = {
+            let mut guard = self.queue.lock();
+            guard.push(msg);
+            let len = guard.len();
+            self.depth.store(len, Ordering::Relaxed);
+            if len > self.peak_depth.load(Ordering::Relaxed) {
+                self.peak_depth.store(len, Ordering::Relaxed);
+            }
+            len == 1
+        };
+        if was_empty {
+            let _ = self.wake.notify();
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn take_all(&self) -> Vec<ShardMsg> {
+        let mut guard = self.queue.lock();
+        let out = core::mem::replace(&mut *guard, Vec::new());
+        self.depth.store(0, Ordering::Relaxed);
+        out
+    }
+}

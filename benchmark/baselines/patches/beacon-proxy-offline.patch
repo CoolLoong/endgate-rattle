@@ -1,0 +1,170 @@
+diff --git a/cmd/beacon/main.go b/cmd/beacon/main.go
+index 3d7fdf1..9b169ee 100644
+--- a/cmd/beacon/main.go
++++ b/cmd/beacon/main.go
+@@ -25,6 +25,7 @@ import (
+ 	"syscall"
+ 	"time"
+ 
++	"github.com/df-mc/go-nethernet"
+ 	"github.com/ezchr/beacon-proxy/internal/anticheat"
+ 	"github.com/ezchr/beacon-proxy/internal/bridge"
+ 	"github.com/ezchr/beacon-proxy/internal/invitequeue"
+@@ -176,10 +177,12 @@ func main() {
+ 	// Its identity/RTA/friend-request/session setup now lives in runBroadcast (broadcasts.go),
+ 	// which also runs each of cfg.ExtraBroadcasts under its own account.
+ 	// Players' logins are always checked with Minecraft's public keys, never through an account.
+-	loginVerifier, err = session.VerifierSession(ctx)
+-	if err != nil {
+-		log.Error("failed to reach Minecraft's services", "err", err)
+-		exit(1)
++	if os.Getenv("BEACON_BENCH_OFFLINE") != "1" {
++		loginVerifier, err = session.VerifierSession(ctx)
++		if err != nil {
++			log.Error("failed to reach Minecraft's services", "err", err)
++			exit(1)
++		}
+ 	}
+ 	var authSession *session.Session
+ 	// BEACON_LOCAL_ONLY=1: no Xbox account and no Friends-tab world, only the address in bind (a
+@@ -772,7 +775,7 @@ func runSession(ctx context.Context, authSession *session.Session, rta *xbl.RTA,
+ // which is the exact problem this build exists to eliminate.
+ func relayConfig(cfg FileConfig, authSession *session.Session, allowXUID func(string) bool, friendActivity *friendactivity.Store, log *slog.Logger) bridge.Config {
+ 	return bridge.Config{
+-		NetherNetIdentity:       identityCacheFor(authSession, log).Identity,
++		NetherNetIdentity:       identityFuncFor(authSession, log),
+ 		BackendTransport:        cfg.BackendTransport,
+ 		ServerAddress:           cfg.ServerAddress,
+ 		NetherNetBackendAddress: cfg.NetherNetBackendAddress,
+@@ -901,6 +904,13 @@ func (c *cachingTokenSource) Token() (*oauth2.Token, error) {
+ // backendIdentities holds the one bridge.IdentityCache of each account session, shared by every front door.
+ var backendIdentities sync.Map // *session.Session -> *bridge.IdentityCache
+ 
++func identityFuncFor(s *session.Session, log *slog.Logger) func(context.Context) (*nethernet.Identity, error) {
++	if s == nil {
++		return nil
++	}
++	return identityCacheFor(s, log).Identity
++}
++
+ // identityCacheFor returns the identity cache of s, the account the relay connects to backends as.
+ func identityCacheFor(s *session.Session, log *slog.Logger) *bridge.IdentityCache {
+ 	c, _ := backendIdentities.LoadOrStore(s, bridge.NewIdentityCache(s, log))
+diff --git a/cmd/beacon/network_main.go b/cmd/beacon/network_main.go
+index 88f850f..8eea42c 100644
+--- a/cmd/beacon/network_main.go
++++ b/cmd/beacon/network_main.go
+@@ -48,7 +48,7 @@ func setupNetwork(cfg FileConfig, authSession *session.Session, log *slog.Logger
+ 		Try:              cfg.Try,
+ 		ForcedHosts:      cfg.ForcedHosts,
+ 		Dir:              dir,
+-		Identity:         identityCacheFor(authSession, log).Identity,
++		Identity:         identityFuncFor(authSession, log),
+ 		Admins:           adminSet(cfg.Admins),
+ 		Log:              log,
+ 		RejoinAddress:    cfg.RejoinAddress,
+diff --git a/internal/bridge/iceconfig.go b/internal/bridge/iceconfig.go
+index 0e8a7e8..1d93462 100644
+--- a/internal/bridge/iceconfig.go
++++ b/internal/bridge/iceconfig.go
+@@ -2,6 +2,7 @@ package bridge
+ 
+ import (
+ 	"fmt"
++	"os"
+ 	"sync"
+ 
+ 	"github.com/pion/ice/v4"
+@@ -20,7 +21,7 @@ var (
+ // IPv4 candidates only unless cfg.NetherNetIPv6, and, when cfg.NetherNetUDPPort is set, every
+ // connection on that one UDP port (a mux tells them apart by ICE username).
+ func netherNetSettings(settings *webrtc.SettingEngine, cfg Config) error {
+-	return netherNetSettingsWith(settings, cfg, false)
++	return netherNetSettingsWith(settings, cfg, os.Getenv("BEACON_BENCH_OFFLINE") == "1")
+ }
+ 
+ // netherNetSettingsWith is netherNetSettings, with loopback candidates for tests on one machine.
+@@ -34,6 +35,7 @@ func netherNetSettingsWith(settings *webrtc.SettingEngine, cfg Config, loopback
+ 	settings.SetNetworkTypes(networks)
+ 	if loopback {
+ 		settings.SetIncludeLoopbackCandidate(true)
++		settings.SetInterfaceFilter(func(name string) bool { return name == "lo" })
+ 	}
+ 
+ 	if cfg.NetherNetUDPPort <= 0 {
+diff --git a/internal/bridge/nnendpoint.go b/internal/bridge/nnendpoint.go
+index ff5464a..e70b5ea 100644
+--- a/internal/bridge/nnendpoint.go
++++ b/internal/bridge/nnendpoint.go
+@@ -12,6 +12,7 @@ import (
+ 	mrand "math/rand/v2"
+ 	"net/http"
+ 	"net/url"
++	"os"
+ 	"strconv"
+ 	"strings"
+ 	"sync"
+@@ -258,6 +259,12 @@ func DialNetherNetBackend(ctx context.Context, address string, identity *nethern
+ 		log = slog.Default()
+ 	}
+ 
++	dialSE := &webrtc.SettingEngine{}
++	if os.Getenv("BEACON_BENCH_OFFLINE") == "1" {
++		dialSE.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4})
++		dialSE.SetIncludeLoopbackCandidate(true)
++		dialSE.SetInterfaceFilter(func(name string) bool { return name == "lo" })
++	}
+ 	dialer := nethernet.Dialer{
+ 		// A nil Identity dials anonymously, which a Bedrock Dedicated Server rejects during
+ 		// negotiation with NetherNet error code 37 (identity verification failed) - confirmed
+@@ -269,7 +276,7 @@ func DialNetherNetBackend(ctx context.Context, address string, identity *nethern
+ 		// httpSignaling doc comment.
+ 		DisableTrickleICE: true,
+ 		// local ICE credentials: fresh per connection in libwebrtc format instead of pion's 16 / 32 letters
+-		SettingEngine: &webrtc.SettingEngine{},
++		SettingEngine: dialSE,
+ 	}
+ 
+ 	// normalized is passed as the dialer's networkID because for this transport the remote
+diff --git a/internal/bridge/relay.go b/internal/bridge/relay.go
+index 560aebe..886632d 100644
+--- a/internal/bridge/relay.go
++++ b/internal/bridge/relay.go
+@@ -25,6 +25,7 @@ import (
+ 	"log/slog"
+ 	"net"
+ 	"net/url"
++	"os"
+ 	"strings"
+ 	"sync/atomic"
+ 	"time"
+@@ -184,7 +185,7 @@ func HandleConn(ctx context.Context, conn *nethernet.Conn, cfg Config) {
+ 	defer releasePending()
+ 
+ 	clientConn := proxy.NewProxyConn(conn, true)
+-	clientConn.SetAuthEnabled(true) // reject anyone not genuinely Xbox Live authenticated
++	clientConn.SetAuthEnabled(os.Getenv("BEACON_BENCH_OFFLINE") != "1") // reject anyone not genuinely Xbox Live authenticated
+ 	clientConn.SetClientEncryption(!cfg.DisableClientEncryption)
+ 	clientConn.SetSkipEncryptionOnSecureTransport(!cfg.NetherNetEncryption)
+ 
+diff --git a/internal/bridge/switchsession.go b/internal/bridge/switchsession.go
+index 3780c41..c20fe05 100644
+--- a/internal/bridge/switchsession.go
++++ b/internal/bridge/switchsession.go
+@@ -7,6 +7,7 @@ import (
+ 	"log/slog"
+ 	"math"
+ 	"net"
++	"os"
+ 	"strconv"
+ 	"strings"
+ 	"sync"
+@@ -219,7 +220,7 @@ func handleNetwork(ctx context.Context, conn backendConn, isNetherNet bool, cfg
+ 	}
+ 	defer releasePending()
+ 	client := proxy.NewProxyConn(conn, isNetherNet)
+-	client.SetAuthEnabled(true)
++	client.SetAuthEnabled(os.Getenv("BEACON_BENCH_OFFLINE") != "1")
+ 	client.SetClientEncryption(!cfg.DisableClientEncryption)
+ 	client.SetSkipEncryptionOnSecureTransport(!cfg.NetherNetEncryption)
+ 	loginErr := client.ReadLoop()

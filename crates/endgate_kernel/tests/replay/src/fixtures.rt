@@ -1,0 +1,458 @@
+use endgate_auth::{
+    AUTH_FULL, AUTH_SELF_SIGNED, ES384, JsonWebToken, JwksSnapshot, MULTIPLAYER_AUDIENCE,
+    OfferCheck, build_server_handshake_jwt, encode_long_string, encode_subject_public_key_info,
+};
+use endgate_crypto::{P384SigningKey, P384VerifyingKey, PublicKey};
+use endgate_formats::{Compression, CompressionAlgorithm, JsonValue, batch, to_json_string};
+use endgate_kernel::ProxyConfig;
+use endgate_protocol::{
+    Bytes, CompressionAlgo, NetworkSettings, ProtocolVersion, encode, ids,
+};
+use endgate_wire::Writer;
+
+pub const SERVER_P384_D: [u8; 48] = [
+    0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe,
+    0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00, 0x11,
+    0x31, 0x41, 0x59, 0x26, 0x53, 0x58, 0x97, 0x93, 0x23, 0x84, 0x62, 0x64, 0x33, 0x83, 0x27, 0x95,
+];
+
+pub const CLIENT_P384_D: [u8; 48] = [
+    0x6b, 0x9d, 0x3d, 0xad, 0x2e, 0x1b, 0x8c, 0x1c, 0x05, 0xb1, 0x98, 0x75, 0xb6, 0x65, 0x9f, 0x4d,
+    0xe2, 0x3c, 0x3b, 0x66, 0x7b, 0xf2, 0x97, 0xba, 0x9a, 0xa4, 0x77, 0x40, 0x78, 0x71, 0x37, 0xd8,
+    0x96, 0xd5, 0x72, 0x4e, 0x4c, 0x70, 0xa8, 0x25, 0xf8, 0x72, 0xc9, 0xea, 0x60, 0xd2, 0xed, 0xf5,
+];
+
+pub const CLIENT2_P384_D: [u8; 48] = [
+    0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x10,
+    0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0x90, 0xa0, 0xb0, 0xc0, 0xd0, 0xe0, 0xf0, 0x01, 0x02,
+    0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x11, 0x22, 0x33,
+];
+
+pub const ISSUER_P384_D: [u8; 48] = [
+    0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x01, 0x02, 0x03, 0x04,
+    0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x11, 0x21, 0x31, 0x41, 0x51, 0x61, 0x71, 0x81,
+    0x91, 0xa1, 0xb1, 0xc1, 0xd1, 0xe1, 0xf1, 0x12, 0x23, 0x34, 0x45, 0x56, 0x67, 0x78, 0x89, 0x9a,
+];
+
+pub const BACKEND_P384_D: [u8; 48] = [
+    0x99, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, 0x00, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54,
+    0x32, 0x10, 0x13, 0x24, 0x35, 0x46, 0x57, 0x68, 0x79, 0x8a, 0x9b, 0xac, 0xbd, 0xce, 0xdf, 0xe0,
+    0x02, 0x14, 0x26, 0x38, 0x4a, 0x5c, 0x6e, 0x80, 0x92, 0xa4, 0xb6, 0xc8, 0xda, 0xec, 0xfe, 0x05,
+];
+
+pub const SEED: [u8; 48] = [0x42u8; 48];
+
+pub const TWO_SERVER_CONFIG: &str = "bind = \"127.0.0.1:19132\"\n\
+online-mode = false\n\
+player-info-forwarding-mode = \"none\"\n\
+[servers]\n\
+lobby = \"127.0.0.1:19133\"\n\
+game = \"127.0.0.1:19134\"\n\
+try = [\"lobby\", \"game\"]\n\
+[advanced]\n\
+compression-threshold = 256\n\
+compression-level = 6\n\
+login-ratelimit = 0\n\
+connection-timeout = 5000\n\
+read-timeout = 15000\n\
+command-rate-limit = 0\n\
+kick-after-rate-limited-commands = 0\n\
+";
+
+pub const ONE_SERVER_CONFIG: &str = "bind = \"127.0.0.1:19132\"\n\
+online-mode = false\n\
+player-info-forwarding-mode = \"none\"\n\
+[servers]\n\
+lobby = \"127.0.0.1:19133\"\n\
+try = [\"lobby\"]\n\
+[advanced]\n\
+compression-threshold = 256\n\
+compression-level = 6\n\
+login-ratelimit = 0\n\
+connection-timeout = 5000\n\
+read-timeout = 15000\n\
+";
+
+pub const START_GAME_V2259_TAIL: [u8; 1026] = [
+    2, 0, 0, 128, 63, 0, 0, 0, 64, 0, 0, 64, 64, 0, 0, 128, 64, 0, 0, 160, 64, 7, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 6, 112, 108, 97, 105, 110, 115, 2, 2, 4, 1, 4, 2, 128, 1, 4, 1, 0, 1, 1, 1, 208, 15,
+    1, 1, 3, 101, 100, 117, 0, 0, 0, 63, 0, 0, 128, 62, 1, 1, 1, 4, 4, 1, 1, 40, 18, 99, 111, 109,
+    109, 97, 110, 100, 66, 108, 111, 99, 107, 79, 117, 116, 112, 117, 116, 1, 1, 1, 15, 100, 111,
+    68, 97, 121, 76, 105, 103, 104, 116, 67, 121, 99, 108, 101, 1, 1, 1, 13, 100, 111, 69, 110,
+    116, 105, 116, 121, 68, 114, 111, 112, 115, 1, 1, 1, 10, 100, 111, 70, 105, 114, 101, 84, 105,
+    99, 107, 1, 1, 1, 13, 114, 101, 99, 105, 112, 101, 115, 85, 110, 108, 111, 99, 107, 1, 1, 1,
+    17, 100, 111, 76, 105, 109, 105, 116, 101, 100, 67, 114, 97, 102, 116, 105, 110, 103, 1, 1, 0,
+    9, 100, 111, 77, 111, 98, 76, 111, 111, 116, 1, 1, 1, 13, 100, 111, 77, 111, 98, 83, 112, 97,
+    119, 110, 105, 110, 103, 1, 1, 1, 11, 100, 111, 84, 105, 108, 101, 68, 114, 111, 112, 115, 1,
+    1, 1, 14, 100, 111, 87, 101, 97, 116, 104, 101, 114, 67, 121, 99, 108, 101, 1, 1, 1, 14, 100,
+    114, 111, 119, 110, 105, 110, 103, 68, 97, 109, 97, 103, 101, 1, 1, 1, 10, 102, 97, 108, 108,
+    68, 97, 109, 97, 103, 101, 1, 1, 1, 10, 102, 105, 114, 101, 68, 97, 109, 97, 103, 101, 1, 1, 1,
+    13, 107, 101, 101, 112, 73, 110, 118, 101, 110, 116, 111, 114, 121, 1, 1, 0, 11, 109, 111, 98,
+    71, 114, 105, 101, 102, 105, 110, 103, 1, 1, 1, 3, 112, 118, 112, 1, 1, 1, 15, 115, 104, 111,
+    119, 67, 111, 111, 114, 100, 105, 110, 97, 116, 101, 115, 1, 1, 0, 15, 112, 108, 97, 121, 101,
+    114, 87, 97, 121, 112, 111, 105, 110, 116, 115, 1, 2, 1, 0, 0, 0, 10, 108, 111, 99, 97, 116,
+    111, 114, 98, 97, 114, 1, 1, 1, 14, 115, 104, 111, 119, 68, 97, 121, 115, 80, 108, 97, 121,
+    101, 100, 1, 1, 0, 19, 110, 97, 116, 117, 114, 97, 108, 82, 101, 103, 101, 110, 101, 114, 97,
+    116, 105, 111, 110, 1, 1, 1, 11, 116, 110, 116, 69, 120, 112, 108, 111, 100, 101, 115, 1, 1, 1,
+    19, 115, 101, 110, 100, 67, 111, 109, 109, 97, 110, 100, 70, 101, 101, 100, 98, 97, 99, 107, 1,
+    1, 1, 21, 109, 97, 120, 67, 111, 109, 109, 97, 110, 100, 67, 104, 97, 105, 110, 76, 101, 110,
+    103, 116, 104, 1, 2, 254, 255, 1, 0, 10, 100, 111, 73, 110, 115, 111, 109, 110, 105, 97, 1, 1,
+    1, 20, 99, 111, 109, 109, 97, 110, 100, 66, 108, 111, 99, 107, 115, 69, 110, 97, 98, 108, 101,
+    100, 1, 1, 1, 15, 114, 97, 110, 100, 111, 109, 84, 105, 99, 107, 83, 112, 101, 101, 100, 1, 2,
+    1, 0, 0, 0, 18, 100, 111, 73, 109, 109, 101, 100, 105, 97, 116, 101, 82, 101, 115, 112, 97,
+    119, 110, 1, 1, 0, 17, 115, 104, 111, 119, 68, 101, 97, 116, 104, 77, 101, 115, 115, 97, 103,
+    101, 115, 1, 1, 1, 20, 102, 117, 110, 99, 116, 105, 111, 110, 67, 111, 109, 109, 97, 110, 100,
+    76, 105, 109, 105, 116, 1, 2, 16, 39, 0, 0, 11, 115, 112, 97, 119, 110, 82, 97, 100, 105, 117,
+    115, 1, 2, 10, 0, 0, 0, 8, 115, 104, 111, 119, 84, 97, 103, 115, 1, 1, 1, 12, 102, 114, 101,
+    101, 122, 101, 68, 97, 109, 97, 103, 101, 1, 1, 1, 20, 114, 101, 115, 112, 97, 119, 110, 66,
+    108, 111, 99, 107, 115, 69, 120, 112, 108, 111, 100, 101, 1, 1, 1, 16, 115, 104, 111, 119, 66,
+    111, 114, 100, 101, 114, 69, 102, 102, 101, 99, 116, 1, 1, 1, 18, 115, 104, 111, 119, 82, 101,
+    99, 105, 112, 101, 77, 101, 115, 115, 97, 103, 101, 115, 1, 1, 1, 25, 112, 108, 97, 121, 101,
+    114, 115, 83, 108, 101, 101, 112, 105, 110, 103, 80, 101, 114, 99, 101, 110, 116, 97, 103, 101,
+    1, 2, 100, 0, 0, 0, 25, 112, 114, 111, 106, 101, 99, 116, 105, 108, 101, 115, 67, 97, 110, 66,
+    114, 101, 97, 107, 66, 108, 111, 99, 107, 115, 1, 1, 1, 21, 116, 110, 116, 69, 120, 112, 108,
+    111, 115, 105, 111, 110, 68, 114, 111, 112, 68, 101, 99, 97, 121, 1, 1, 0, 14, 105, 110, 118,
+    105, 115, 105, 98, 108, 101, 65, 114, 109, 111, 114, 1, 1, 0, 0, 0, 0, 0, 1, 1, 1, 1, 4, 0, 0,
+    0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 7, 49, 46, 50, 54, 46, 52, 48, 16, 0, 0, 0, 16, 0, 0, 0, 1, 3,
+    98, 116, 110, 10, 104, 116, 116, 112, 58, 47, 47, 101, 100, 117, 0, 1, 1, 4, 1, 3, 108, 118,
+    108, 5, 119, 111, 114, 108, 100, 36, 49, 49, 49, 49, 49, 49, 49, 49, 45, 50, 50, 50, 50, 45,
+    51, 51, 51, 51, 45, 52, 52, 52, 52, 45, 53, 53, 53, 53, 53, 53, 53, 53, 53, 53, 53, 53, 1, 80,
+    1, 100, 0, 0, 0, 0, 0, 0, 0, 242, 192, 1, 0, 6, 99, 111, 114, 114, 45, 49, 1, 7, 49, 46, 50,
+    54, 46, 52, 48, 10, 0, 0, 20, 26, 153, 190, 28, 0, 0, 0, 136, 136, 119, 119, 102, 102, 102,
+    102, 0, 0, 0, 0, 0, 0, 153, 153, 1, 1, 1, 0, 3, 115, 114, 118, 3, 115, 99, 110, 3, 119, 108,
+    100, 3, 111, 119, 110,
+];
+
+pub const ADD_ACTOR_V2259_TAIL: [u8; 160] = [
+    13, 109, 105, 110, 101, 99, 114, 97, 102, 116, 58, 112, 105, 103, 0, 0, 128, 63, 0, 0, 0, 64,
+    0, 0, 64, 64, 0, 0, 128, 64, 0, 0, 160, 64, 0, 0, 192, 64, 0, 0, 224, 64, 0, 0, 0, 65, 0, 0,
+    16, 65, 0, 0, 32, 65, 1, 16, 109, 105, 110, 101, 99, 114, 97, 102, 116, 58, 104, 101, 97, 108,
+    116, 104, 0, 0, 128, 63, 0, 0, 160, 65, 0, 0, 160, 65, 1, 38, 3, 3, 0, 0, 0, 63, 1, 1, 3, 1, 2,
+    0, 0, 0, 63, 1, 2, 4, 1, 1, 0, 0, 0, 192, 63, 1, 2, 4, 6, 0, 0, 0, 63, 0, 0, 192, 63, 0, 0, 32,
+    64, 0, 0, 180, 66, 0, 0, 52, 66, 1, 57, 48, 0, 0, 0, 0, 0, 0, 56, 55, 54, 53, 52, 51, 50, 49,
+    64, 63, 62, 61, 60, 59, 58, 57,
+];
+
+pub const MOVE_ACTOR_ABS_V2259_TAIL: [u8; 16] = [
+    141, 0, 0, 128, 63, 0, 0, 0, 64, 0, 0, 64, 64, 192, 45, 145,
+];
+
+pub const MOB_EFFECT_V2259_TAIL: [u8; 9] = [1, 38, 4, 1, 176, 9, 128, 1, 1];
+
+pub const LEVEL_SOUND_V2259_BODY: [u8; 53] = [
+    14, 98, 108, 111, 99, 107, 46, 98, 101, 108, 108, 46, 104, 105, 116, 0, 0, 128, 63, 0, 0, 0,
+    64, 0, 0, 64, 64, 1, 13, 109, 105, 110, 101, 99, 114, 97, 102, 116, 58, 112, 105, 103, 1, 0, 7,
+    0, 0, 0, 0, 0, 0, 0, 0,
+];
+
+pub const CMD_REQ_V2259_TAIL: [u8; 92] = [
+    16, 97, 117, 116, 111, 109, 97, 116, 105, 111, 110, 112, 108, 97, 121, 101, 114, 239, 205, 171,
+    137, 103, 69, 35, 1, 16, 50, 84, 118, 152, 186, 220, 254, 5, 114, 101, 113, 45, 49, 254, 255,
+    255, 255, 255, 255, 255, 255, 1, 42, 116, 101, 115, 116, 102, 111, 114, 98, 108, 111, 99, 107,
+    99, 111, 109, 109, 97, 110, 100, 100, 111, 101, 115, 110, 111, 116, 105, 103, 110, 111, 114,
+    101, 98, 108, 111, 99, 107, 115, 116, 97, 116, 101, 0,
+];
+
+pub const RP_INFO_V2259_BODY: [u8; 110] = [
+    1, 1, 1, 1, 119, 102, 85, 68, 51, 34, 17, 0, 255, 238, 221, 204, 187, 170, 153, 136, 5, 49, 46,
+    50, 46, 51, 1, 17, 16, 15, 14, 13, 12, 11, 10, 25, 24, 23, 22, 21, 20, 19, 18, 5, 50, 46, 48,
+    46, 48, 0, 16, 0, 0, 0, 0, 0, 0, 3, 107, 101, 121, 3, 115, 117, 98, 36, 54, 102, 48, 98, 53,
+    101, 50, 97, 45, 49, 99, 51, 100, 45, 52, 101, 56, 102, 45, 57, 97, 55, 98, 45, 50, 100, 52,
+    99, 54, 101, 56, 102, 48, 97, 49, 98, 1, 1, 1, 10, 104, 116, 116, 112,
+];
+
+pub const ITEM_REG_V2259_BODY: [u8; 71] = [
+    2, 15, 109, 105, 110, 101, 99, 114, 97, 102, 116, 58, 115, 116, 105, 99, 107, 67, 1, 0, 0, 10,
+    0, 0, 15, 109, 105, 110, 101, 99, 114, 97, 102, 116, 58, 97, 112, 112, 108, 101, 112, 3, 1, 2,
+    10, 0, 3, 24, 109, 105, 110, 101, 99, 114, 97, 102, 116, 58, 109, 97, 120, 95, 115, 116, 97,
+    99, 107, 95, 115, 105, 122,
+];
+
+pub fn obj1(k1: &str, v1: JsonValue) -> JsonValue {
+    let mut e = Vec::with_capacity(1);
+    e.push((String::from(k1), v1));
+    JsonValue::Object(e)
+}
+
+pub fn obj2(k1: &str, v1: JsonValue, k2: &str, v2: JsonValue) -> JsonValue {
+    let mut e = Vec::with_capacity(2);
+    e.push((String::from(k1), v1));
+    e.push((String::from(k2), v2));
+    JsonValue::Object(e)
+}
+
+pub fn server_key() -> Option<P384SigningKey> {
+    P384SigningKey::from_bytes(SERVER_P384_D)
+}
+
+pub fn key_from(raw: [u8; 48]) -> Option<(P384SigningKey, P384VerifyingKey)> {
+    let sk = P384SigningKey::from_bytes(raw)?;
+    let vk = sk.verifying_key()?;
+    Some((sk, vk))
+}
+
+pub fn parse_cfg(toml: &str) -> ProxyConfig {
+    match ProxyConfig::from_toml_str(toml) {
+        Ok(c) => c,
+        Err(_) => ProxyConfig::default_base(),
+    }
+}
+
+pub fn default_comp() -> Compression {
+    Compression::new(CompressionAlgorithm::Zlib, 256, 6)
+}
+
+pub fn wrap_one(frame: Vec<u8>, comp: Option<Compression>) -> Vec<u8> {
+    let mut v = Vec::with_capacity(1);
+    v.push(frame);
+    match batch::encode(v.as_slice(), comp) {
+        Ok(b) => b,
+        Err(_) => Vec::new(),
+    }
+}
+
+pub fn wrap_many(frames: Vec<Vec<u8>>, comp: Option<Compression>) -> Vec<u8> {
+    match batch::encode(frames.as_slice(), comp) {
+        Ok(b) => b,
+        Err(_) => Vec::new(),
+    }
+}
+
+pub fn make_offline_login_frame(
+    v: ProtocolVersion,
+    sk: &P384SigningKey,
+    vk: &P384VerifyingKey,
+    name: &str,
+) -> Vec<u8> {
+    let cpk = encode_subject_public_key_info(vk);
+    let tok_hdr = obj1("alg", JsonValue::Str(String::from(ES384)));
+    let tok_clm = obj1("cpk", JsonValue::Str(cpk.clone()));
+    let tok_str = match JsonWebToken::sign(sk, &tok_hdr, &tok_clm) {
+        Some(s) => s,
+        None => return Vec::new(),
+    };
+    let cd_hdr = obj2(
+        "alg",
+        JsonValue::Str(String::from(ES384)),
+        "x5u",
+        JsonValue::Str(cpk),
+    );
+    let cd_clm = obj1("ThirdPartyName", JsonValue::Str(String::from(name)));
+    let cd_str = match JsonWebToken::sign(sk, &cd_hdr, &cd_clm) {
+        Some(s) => s,
+        None => return Vec::new(),
+    };
+    let info_json = to_json_string(&obj2(
+        "AuthenticationType",
+        JsonValue::Int(AUTH_SELF_SIGNED),
+        "Token",
+        JsonValue::Str(tok_str),
+    ));
+    let mut req_vec = Vec::new();
+    if info_json.as_bytes().len() > 2147483647 || cd_str.as_bytes().len() > 2147483647 {
+        return Vec::new();
+    }
+    encode_long_string(&mut req_vec, info_json.as_bytes());
+    encode_long_string(&mut req_vec, cd_str.as_bytes());
+    encode::encode_login(v, v.get_protocol(), &Bytes::from_vec(req_vec)).into_vec()
+}
+
+pub fn make_online_login_frame(
+    v: ProtocolVersion,
+    client_sk: &P384SigningKey,
+    client_vk: &P384VerifyingKey,
+    issuer_sk: &P384SigningKey,
+    kid: &str,
+    xuid: &str,
+    name: &str,
+) -> (Vec<u8>, OfferCheck) {
+    let cpk = encode_subject_public_key_info(client_vk);
+    let hdr = obj2(
+        "alg",
+        JsonValue::Str(String::from(ES384)),
+        "kid",
+        JsonValue::Str(String::from(kid)),
+    );
+    let mut clm_entries: Vec<(String, JsonValue)> = Vec::with_capacity(6);
+    clm_entries.push((String::from("xid"), JsonValue::Str(String::from(xuid))));
+    clm_entries.push((String::from("xname"), JsonValue::Str(String::from(name))));
+    clm_entries.push((String::from("cpk"), JsonValue::Str(cpk.clone())));
+    clm_entries.push((String::from("exp"), JsonValue::Int(1_800_000_000)));
+    clm_entries.push((String::from("nbf"), JsonValue::Int(1_600_000_000)));
+    clm_entries.push((
+        String::from("aud"),
+        JsonValue::Str(String::from(MULTIPLAYER_AUDIENCE)),
+    ));
+    let clm = JsonValue::Object(clm_entries);
+    let tok_str = match JsonWebToken::sign(issuer_sk, &hdr, &clm) {
+        Some(s) => s,
+        None => {
+            return (
+                Vec::new(),
+                OfferCheck {
+                    key: *client_vk,
+                    expected_xuid: None,
+                    expected_cpk: None,
+                },
+            );
+        }
+    };
+    let cd_hdr = obj2(
+        "alg",
+        JsonValue::Str(String::from(ES384)),
+        "x5u",
+        JsonValue::Str(cpk.clone()),
+    );
+    let cd_clm = obj1("ThirdPartyName", JsonValue::Str(String::from(name)));
+    let cd_str = match JsonWebToken::sign(client_sk, &cd_hdr, &cd_clm) {
+        Some(s) => s,
+        None => {
+            return (
+                Vec::new(),
+                OfferCheck {
+                    key: *client_vk,
+                    expected_xuid: None,
+                    expected_cpk: None,
+                },
+            );
+        }
+    };
+    let info_json = to_json_string(&obj2(
+        "AuthenticationType",
+        JsonValue::Int(AUTH_FULL),
+        "Token",
+        JsonValue::Str(tok_str),
+    ));
+    let mut req_vec = Vec::new();
+    if info_json.as_bytes().len() <= 2147483647 && cd_str.as_bytes().len() <= 2147483647 {
+        encode_long_string(&mut req_vec, info_json.as_bytes());
+        encode_long_string(&mut req_vec, cd_str.as_bytes());
+    }
+    let frame = encode::encode_login(v, v.get_protocol(), &Bytes::from_vec(req_vec)).into_vec();
+    let offer = OfferCheck {
+        key: *client_vk,
+        expected_xuid: Some(String::from(xuid)),
+        expected_cpk: Some(cpk),
+    };
+    (frame, offer)
+}
+
+pub fn make_jwks(kid: &str, vk: P384VerifyingKey) -> JwksSnapshot {
+    let mut keys = Vec::with_capacity(1);
+    keys.push((String::from(kid), PublicKey::EcP384(vk)));
+    JwksSnapshot {
+        keys,
+        issuer: String::from("https://issuer.test"),
+        clock_offset_s: 0,
+        fetched_at_unix: 1_700_000_000,
+    }
+}
+
+pub fn make_start_game(unique_id: i64, runtime_id: u64) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.uvarint32(ids::START_GAME_PACKET);
+    w.varint64(unique_id);
+    w.uvarint64(runtime_id);
+    w.put_slice(&START_GAME_V2259_TAIL);
+    w.into_bytes().into_vec()
+}
+
+pub fn make_add_actor(unique_id: i64, runtime_id: u64) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.uvarint32(ids::ADD_ACTOR_PACKET);
+    w.varint64(unique_id);
+    w.uvarint64(runtime_id);
+    w.put_slice(&ADD_ACTOR_V2259_TAIL);
+    w.into_bytes().into_vec()
+}
+
+pub fn make_move_actor_abs(runtime_id: u64) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.uvarint32(ids::MOVE_ACTOR_ABSOLUTE_PACKET);
+    w.uvarint64(runtime_id);
+    w.put_slice(&MOVE_ACTOR_ABS_V2259_TAIL);
+    w.into_bytes().into_vec()
+}
+
+pub fn make_mob_effect(runtime_id: u64) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.uvarint32(ids::MOB_EFFECT_PACKET);
+    w.uvarint64(runtime_id);
+    w.put_slice(&MOB_EFFECT_V2259_TAIL);
+    w.into_bytes().into_vec()
+}
+
+pub fn make_level_sound() -> Vec<u8> {
+    let mut w = Writer::new();
+    w.uvarint32(ids::LEVEL_SOUND_EVENT_PACKET);
+    w.put_slice(&LEVEL_SOUND_V2259_BODY);
+    w.into_bytes().into_vec()
+}
+
+pub fn make_command_request(cmd: &str) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.uvarint32(ids::COMMAND_REQUEST_PACKET);
+    w.str_raw(cmd.as_bytes());
+    w.put_slice(&CMD_REQ_V2259_TAIL[..91]);
+    w.into_bytes().into_vec()
+}
+
+pub fn make_rp_info(variant: u8) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.uvarint32(ids::RESOURCE_PACKS_INFO_PACKET);
+    w.put_slice(&RP_INFO_V2259_BODY);
+    w.put_slice(b"://cdn");
+    let mut bytes = w.into_bytes().into_vec();
+    if bytes.len() > 30 {
+        bytes[28] = variant;
+    }
+    bytes
+}
+
+pub fn make_transfer(host: &str, port: u16) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.uvarint32(ids::TRANSFER_PACKET);
+    w.str_raw(host.as_bytes());
+    w.u8((port & 0xff) as u8);
+    w.u8((port >> 8) as u8);
+    w.bool(true);
+    w.bool(false);
+    w.bool(false);
+    w.into_bytes().into_vec()
+}
+
+pub fn make_item_registry(variant: u8) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.uvarint32(ids::ITEM_REGISTRY_PACKET);
+    w.put_slice(&ITEM_REG_V2259_BODY);
+    w.u8(101);
+    w.u8(32);
+    w.u8(0);
+    let mut bytes = w.into_bytes().into_vec();
+    if bytes.len() > 20 {
+        bytes[19] = variant;
+    }
+    bytes
+}
+
+pub fn make_backend_ns(v: ProtocolVersion) -> Vec<u8> {
+    encode::encode_network_settings(
+        v,
+        NetworkSettings {
+            threshold: 256,
+            algorithm: CompressionAlgo::Zlib,
+        },
+    )
+    .into_vec()
+}
+
+pub fn make_backend_handshake(v: ProtocolVersion) -> Vec<u8> {
+    let Some((bsk, _)) = key_from(BACKEND_P384_D) else {
+        return Vec::new();
+    };
+    let jwt = match build_server_handshake_jwt(&bsk, &[0x77u8; 16]) {
+        Some(j) => j,
+        None => String::new(),
+    };
+    encode::encode_server_to_client_handshake(v, jwt.as_str()).into_vec()
+}

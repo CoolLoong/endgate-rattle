@@ -1,0 +1,75 @@
+from Prim.Native.Nat use ℕ, ◌+◌
+from Rattle.endgate_kernel.specs.Config use pp_enabled
+from Rattle.endgate_kernel.types use
+    arena-Entry as Entry,
+    jwks-JwksCache as JwksCache,
+    kernel-Kernel as Kernel,
+    kernel-ParkedOffer as ParkedOffer,
+    kernel-PendingConsoleHook as PendingConsoleHook,
+    kernel-PlayerEntry as PlayerEntry,
+    ping-PingState as PingState
+from Rattle.endgate_session.specs use min_opt, player_deadline
+from RattleIntegers.Integer use ltb_ℤ, pos, positive_part, ℤ
+from native.Bool use ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+abbrev pub pos_i32_to_u64 : ℤ → ℕ
+pos_i32_to_u64 x = cond (ltb_ℤ (pos 0) x) (positive_part x) 0
+
+abbrev pub sat_add_u64_dl : ℕ → ℕ → ℕ
+sat_add_u64_dl a b = cond (ltb 18446744073709551615 (a + b)) 18446744073709551615 (a + b)
+
+abbrev pub jwks_refresh_deadline : JwksCache → Bool → Option ℕ
+jwks_refresh_deadline jc online =
+    cond (not online || jc.fetching)
+      none
+      (elim jc.last_fetch_start_ms [
+        | none ↦ some 0
+        | some s ↦
+            elim jc.snapshot [
+              | none ↦ some (sat_add_u64_dl s 60000)
+              | some _ ↦ some (sat_add_u64_dl s 604800000)
+            ]
+      ])
+
+abbrev pub ping_deadline : PingState → Bool → Option ℕ
+ping_deadline ps enabled =
+    cond (enabled && not ps.in_flight) (some ps.next_refresh_ms) none
+
+abbrev pub min_opt_acc : Option ℕ → List (Option ℕ) → Option ℕ
+min_opt_acc acc [] = acc
+min_opt_acc acc (x ∷ xs) = min_opt_acc (min_opt acc x) xs
+
+abbrev pub min_opt_list : List (Option ℕ) → Option ℕ
+min_opt_list xs = min_opt_acc none xs
+
+abbrev pub entry_deadlines : {PL : Type 0} → List (Entry (PlayerEntry PL)) → ℕ → List (Option ℕ)
+entry_deadlines [] _ = []
+entry_deadlines (e ∷ es) rt_ms =
+    elim e [
+      | Entry.Live _ v ↦ player_deadline v.player v.last_read_ms rt_ms ∷ entry_deadlines es rt_ms
+      | Entry.Free _ _ ↦ entry_deadlines es rt_ms
+      | Entry.Taken _ ↦ entry_deadlines es rt_ms
+    ]
+
+abbrev pub parked_deadlines : List ParkedOffer → List (Option ℕ)
+parked_deadlines [] = []
+parked_deadlines (o ∷ os) = some o.deadline_ms ∷ parked_deadlines os
+
+abbrev pub pending_console_deadline_acc : Option ℕ → List PendingConsoleHook → Option ℕ
+pending_console_deadline_acc acc [] = acc
+pending_console_deadline_acc acc (h ∷ hs) = pending_console_deadline_acc (min_opt acc (some h.deadline_ms)) hs
+
+abbrev pub pending_console_deadline : List PendingConsoleHook → Option ℕ
+pending_console_deadline hs = pending_console_deadline_acc none hs
+
+abbrev pub kernel_deadlines : {PL : Type 0} {RL : Type 0 → Type 0} → Kernel PL RL → List (Option ℕ)
+kernel_deadlines k =
+    let rt_ms = pos_i32_to_u64 k.config.read_timeout in
+    let pp_on = pp_enabled k.config.ping_passthrough in
+    entry_deadlines k.players.entries rt_ms
+    ++ parked_deadlines k.parked_offers
+    ++ [ jwks_refresh_deadline k.jwks k.online, ping_deadline k.pings pp_on, pending_console_deadline k.pending_console_hooks ]
+    ++ cond k.motd_dirty [ some 0 ] []

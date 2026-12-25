@@ -1,0 +1,2846 @@
+use crate::command::{CommandManager, CommandSourceRole};
+use crate::config::{PackMismatchAction, ResourcePacksConfig, ServerInfo, Transport};
+use crate::handlers::leg::resolve_linkless_failure_with_dyn;
+use crate::kernel::{Kernel, PendingConsoleHook};
+use crate::messages::{
+    MSG_ALREADY_CONNECTED, MSG_IN_PROGRESS, MSG_NO_AVAILABLE_SERVERS, MSG_RAKNET_UNSUPPORTED,
+    MSG_UNKNOWN_COMMAND, already_connected_msg, cant_connect_msg,
+};
+use crate::routing::{find_transfer_server, lookup_server_target};
+use crate::util::{eq_ci, str_lt};
+use endgate_auth::{GameProfile, clean_vhost};
+use endgate_control::{
+    HOOK_COMMAND_EXECUTE, HOOK_DISCONNECT, HOOK_PLAYER_RESOURCE_PACKS, HOOK_POST_LOGIN,
+    HOOK_SERVER_PRE_CONNECT, HOOK_SERVER_SWITCH_INCOMPATIBLE,
+};
+use endgate_crypto::parse_uuid;
+use endgate_formats::{Level, MAX_DECOMPRESSED};
+use endgate_protocol::{consts, encode, encode_plugin_message_frame};
+use endgate_session::{
+    Active, Attempt, BackendFail, ClientHandshake, Clock, CloseMode, Closing, ConnectStage, Effect,
+    INCOMPAT_RESOURCE_PACKS, Link, LoggerName, LoginCfg, LoginStep, Online, OnlineData,
+    OrphanStage, PackPlanEntry, Pending, PendingActionHook, PendingActionKind, Player,
+    PlayerHookMeta, PlayerId, PluginAdminCommand, PluginDecision, PluginHookEvent, PluginHookId,
+    PluginNotifyEvent, ProxyPackPhase, RemoteAddr, Route, RouteHookKind, ServerTarget,
+    close_player_links, close_with_disconnect, deliver_client_frames, encode_plan_packs_info,
+    link_current_server, login_deadline, open_leg, pack_plans_equal, send_client_frames,
+    send_client_one, send_leg_one, start_login_compute,
+};
+
+pub(crate) fn emit_disconnect_now(
+    config: &crate::config::ProxyConfig,
+    last_hook_mask: u64,
+    player: PlayerId,
+    remote: endgate_session::RemoteAddr,
+    was_online: Option<(endgate_auth::GameProfile, Option<String>)>,
+    fx: &mut Vec<Effect>,
+) {
+    let Some((profile, cur_srv)) = was_online else {
+        return;
+    };
+    let name = String::from(profile.get_name());
+    let uuid = *profile.get_id().as_bytes();
+    if config.is_log_player_connections() {
+        if let Some(srv) = cur_srv {
+            let mut m = Kernel::server_conn_label(name.as_str(), srv.as_str());
+            m.push_str(" has disconnected");
+            Kernel::log_msg(fx, Level::Info, LoggerName::ServerConnection, m);
+        }
+        let mut m = Kernel::player_label(
+            name.as_str(),
+            &remote,
+            config.is_enable_player_address_logging(),
+        );
+        m.push_str(" has disconnected");
+        Kernel::log_msg(fx, Level::Info, LoggerName::ConnectedPlayer, m);
+    }
+    if (last_hook_mask & HOOK_DISCONNECT) != 0 {
+        fx.push(Effect::EmitPluginNotify {
+            event: PluginNotifyEvent::Disconnect {
+                player,
+                uuid,
+                username: name,
+                status: 0,
+            },
+        });
+    }
+}
+
+pub fn extract_client_meta(profile: &GameProfile) -> (String, i32, String, String, String) {
+    let mut vhost = String::new();
+    let mut device_os: i32 = 0;
+    let mut device_model = String::new();
+    let mut client_version = String::new();
+    let mut locale = String::new();
+    let cd = profile.get_client_data();
+    let mut i: usize = 0;
+    'ecm_l: while i < cd.len() {
+        match cd[i].0.as_str() {
+            "ServerAddress" => {
+                if let Some(s) = cd[i].1.as_str() {
+                    vhost = clean_vhost(s);
+                }
+            }
+            "DeviceOS" => {
+                if let Some(n) = cd[i].1.as_i64() {
+                    if n >= -2147483648 && n <= 2147483647 {
+                        device_os = n as i32;
+                    }
+                }
+            }
+            "DeviceModel" => {
+                if let Some(s) = cd[i].1.as_str() {
+                    device_model = String::from(s);
+                }
+            }
+            "GameVersion" => {
+                if let Some(s) = cd[i].1.as_str() {
+                    client_version = String::from(s);
+                }
+            }
+            "LanguageCode" => {
+                if let Some(s) = cd[i].1.as_str() {
+                    locale = String::from(s);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    (vhost, device_os, device_model, client_version, locale)
+}
+
+pub fn build_player_hook_meta_parts(
+    data: &OnlineData,
+    remote: RemoteAddr,
+    current_server: Option<String>,
+    online_mode: bool,
+) -> PlayerHookMeta {
+    let (vhost, device_os, device_model, client_version, locale) = extract_client_meta(&data.profile);
+    let experiments = match &data.joined {
+        Some(j) => j.experiments.clone(),
+        None => Vec::new(),
+    };
+    PlayerHookMeta {
+        uuid: *data.profile.get_id().as_bytes(),
+        username: String::from(data.profile.get_name()),
+        xuid: String::from(data.profile.get_xuid()),
+        remote,
+        virtual_host: vhost,
+        protocol: data.version,
+        current_server,
+        device_os,
+        device_model,
+        client_version,
+        is_admin: false,
+        online_mode,
+        locale,
+        applied_packs: data.applied_packs.clone(),
+        experiments,
+    }
+}
+
+fn parse_port_u16(s: &str) -> Option<u16> {
+    let b = s.as_bytes();
+    if b.is_empty() || b.len() > 5 {
+        return None;
+    }
+    let mut acc: u32 = 0;
+    let mut i: usize = 0;
+    'pp16_l: while i < b.len() {
+        let ch = b[i];
+        if ch < 48 || ch > 57 {
+            return None;
+        }
+        acc = acc * 10 + ((ch - 48) as u32);
+        if acc > 65535 {
+            return None;
+        }
+        i += 1;
+    }
+    if acc == 0 {
+        None
+    } else {
+        Some(acc as u16)
+    }
+}
+
+fn parse_host_port_raw(raw: &str, default_port: u16) -> Option<(String, u16)> {
+    let b = raw.as_bytes();
+    let mut start: usize = 0;
+    'phpr_l: while start < b.len() && (b[start] == 32 || b[start] == 9) {
+        start += 1;
+    }
+    let mut end = start;
+    'phpr_r: while end < b.len() && b[end] != 0 {
+        end += 1;
+    }
+    'phpr_t: while end > start && (b[end - 1] == 32 || b[end - 1] == 9) {
+        end -= 1;
+    }
+    if start >= end || !raw.is_char_boundary(start) || !raw.is_char_boundary(end) {
+        return None;
+    }
+    let (prefix, _) = raw.split_at(end);
+    let (_, trimmed) = prefix.split_at(start);
+    let tb = trimmed.as_bytes();
+    if tb.is_empty() {
+        return None;
+    }
+    if tb[0] == 91 {
+        let mut close_idx: Option<usize> = None;
+        let mut i: usize = 1;
+        'phpr_br: while i < tb.len() {
+            if tb[i] == 93 {
+                close_idx = Some(i);
+                break;
+            }
+            i += 1;
+        }
+        let close = close_idx?;
+        if close <= 1 || !trimmed.is_char_boundary(1) || !trimmed.is_char_boundary(close) {
+            return None;
+        }
+        let (h_part, after) = trimmed.split_at(close);
+        let (_, host) = h_part.split_at(1);
+        let ab = after.as_bytes();
+        let port = if ab.len() >= 2 && ab[1] == 58 && after.is_char_boundary(2) {
+            let (_, ps) = after.split_at(2);
+            parse_port_u16(ps)?
+        } else if ab.len() == 1 {
+            default_port
+        } else {
+            return None;
+        };
+        return Some((String::from(host), port));
+    }
+    let mut last_colon: Option<usize> = None;
+    let mut colons: usize = 0;
+    let mut j: usize = 0;
+    'phpr_co: while j < tb.len() {
+        if tb[j] == 58 {
+            last_colon = Some(j);
+            colons = colons.saturating_add(1);
+        }
+        j += 1;
+    }
+    if colons == 1 {
+        if let Some(cpos) = last_colon {
+            if cpos == 0 || !trimmed.is_char_boundary(cpos) {
+                return None;
+            }
+            let (host, rest) = trimmed.split_at(cpos);
+            if !rest.is_char_boundary(1) {
+                return None;
+            }
+            let (_, ps) = rest.split_at(1);
+            let port = parse_port_u16(ps)?;
+            return Some((String::from(host), port));
+        }
+    }
+    if colons > 1 {
+        return Some((String::from(trimmed), default_port));
+    }
+    Some((String::from(trimmed), default_port))
+}
+
+fn parse_raw_server_address(profile: &GameProfile, default_port: u16) -> Option<(String, u16)> {
+    let cd = profile.get_client_data();
+    let mut i: usize = 0;
+    'prsa_l: while i < cd.len() {
+        if cd[i].0.as_str() == "ServerAddress" {
+            if let Some(s) = cd[i].1.as_str() {
+                return parse_host_port_raw(s, default_port);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_bind_port(bind: &str) -> u16 {
+    let b = bind.as_bytes();
+    let mut last_colon: Option<usize> = None;
+    let mut i: usize = 0;
+    'pbp_l: while i < b.len() {
+        if b[i] == 58 {
+            last_colon = Some(i);
+        }
+        i += 1;
+    }
+    if let Some(pos) = last_colon {
+        let next = pos.saturating_add(1);
+        if next <= bind.len() && bind.is_char_boundary(next) {
+            let (_, ps) = bind.split_at(next);
+            if let Some(port) = parse_port_u16(ps) {
+                return port;
+            }
+        }
+    }
+    19132
+}
+
+fn parse_semver3(ver: &str) -> (u64, u64, u64) {
+    let b = ver.as_bytes();
+    let mut parts: [u64; 3] = [0, 0, 0];
+    let mut pidx: usize = 0;
+    let mut i: usize = 0;
+    'ps3_l: while i < b.len() && pidx < 3 {
+        let ch = b[i];
+        if ch >= 48 && ch <= 57 {
+            parts[pidx] = parts[pidx].saturating_mul(10).saturating_add((ch - 48) as u64);
+        } else if ch == 46 {
+            pidx += 1;
+        } else {
+            break;
+        }
+        i += 1;
+    }
+    (parts[0], parts[1], parts[2])
+}
+
+fn semver_gt_str(a: &str, b: &str) -> bool {
+    let pa = parse_semver3(a);
+    let pb = parse_semver3(b);
+    if pa.0 != pb.0 {
+        return pa.0 > pb.0;
+    }
+    if pa.1 != pb.1 {
+        return pa.1 > pb.1;
+    }
+    if pa.2 != pb.2 {
+        return pa.2 > pb.2;
+    }
+    str_lt(b, a)
+}
+
+fn resolve_spec_in_catalog<'a>(
+    catalog: &'a [PackPlanEntry],
+    spec: &str,
+) -> Option<&'a PackPlanEntry> {
+    let b = spec.as_bytes();
+    let mut at_pos: Option<usize> = None;
+    let mut i: usize = 0;
+    'rsic_at: while i < b.len() {
+        if b[i] == 64 {
+            at_pos = Some(i);
+            break;
+        }
+        i += 1;
+    }
+    if let Some(pos) = at_pos {
+        if spec.is_char_boundary(pos) {
+            let (uid_s, rest) = spec.split_at(pos);
+            if rest.is_char_boundary(1) {
+                let (_, ver_s) = rest.split_at(1);
+                if let Some(u) = parse_uuid(uid_s) {
+                    let target = *u.as_bytes();
+                    let mut j: usize = 0;
+                    'rsic_uv: while j < catalog.len() {
+                        if catalog[j].uuid == target && catalog[j].version.as_str() == ver_s {
+                            return Some(&catalog[j]);
+                        }
+                        j += 1;
+                    }
+                }
+            }
+        }
+    }
+    if let Some(u) = parse_uuid(spec) {
+        let target = *u.as_bytes();
+        let mut best: Option<usize> = None;
+        let mut j: usize = 0;
+        'rsic_u: while j < catalog.len() {
+            if catalog[j].uuid == target {
+                match best {
+                    None => best = Some(j),
+                    Some(bi) => {
+                        if bi < catalog.len()
+                            && semver_gt_str(
+                                catalog[j].version.as_str(),
+                                catalog[bi].version.as_str(),
+                            )
+                        {
+                            best = Some(j);
+                        }
+                    }
+                }
+            }
+            j += 1;
+        }
+        if let Some(bi) = best {
+            if bi < catalog.len() {
+                return Some(&catalog[bi]);
+            }
+        }
+    }
+    let mut k: usize = 0;
+    'rsic_nm: while k < catalog.len() {
+        if eq_ci(catalog[k].name.as_bytes(), spec.as_bytes()) {
+            return Some(&catalog[k]);
+        }
+        k += 1;
+    }
+    None
+}
+
+fn plan_has_uuid(list: &[PackPlanEntry], uuid: &[u8; 16]) -> bool {
+    let mut i: usize = 0;
+    'phu_l: while i < list.len() {
+        if list[i].uuid == *uuid {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn find_catalog_exact<'a>(
+    catalog: &'a [PackPlanEntry],
+    uuid: &[u8; 16],
+    version: &str,
+) -> Option<&'a PackPlanEntry> {
+    let mut i: usize = 0;
+    'fce_l: while i < catalog.len() {
+        if catalog[i].uuid == *uuid && catalog[i].version.as_str() == version {
+            return Some(&catalog[i]);
+        }
+        i += 1;
+    }
+    None
+}
+
+pub(crate) fn resolve_pack_plan_cfg(
+    rp: &ResourcePacksConfig,
+    catalog: &[PackPlanEntry],
+    server_name: &str,
+) -> Vec<PackPlanEntry> {
+    if !rp.enabled {
+        return Vec::new();
+    }
+    let mut out: Vec<PackPlanEntry> = Vec::new();
+    let mut i: usize = 0;
+    'rpp_def: while i < rp.default.len() {
+        if out.len() >= 64 {
+            break;
+        }
+        if let Some(entry) = resolve_spec_in_catalog(catalog, rp.default[i].as_str()) {
+            if !plan_has_uuid(out.as_slice(), &entry.uuid) {
+                out.push(entry.clone());
+            }
+        }
+        i += 1;
+    }
+    let mut si: usize = 0;
+    'rpp_srv: while si < rp.servers.len() {
+        if eq_ci(rp.servers[si].0.as_bytes(), server_name.as_bytes()) {
+            let specs = rp.servers[si].1.as_slice();
+            let mut j: usize = 0;
+            'rpp_ss: while j < specs.len() {
+                if out.len() >= 64 {
+                    break;
+                }
+                if let Some(entry) = resolve_spec_in_catalog(catalog, specs[j].as_str()) {
+                    if !plan_has_uuid(out.as_slice(), &entry.uuid) {
+                        out.push(entry.clone());
+                    }
+                }
+                j += 1;
+            }
+            break;
+        }
+        si += 1;
+    }
+    out
+}
+
+pub(crate) fn sanitize_pack_plan_list(
+    catalog: &[PackPlanEntry],
+    raw: Vec<PackPlanEntry>,
+) -> Vec<PackPlanEntry> {
+    let mut out: Vec<PackPlanEntry> = Vec::new();
+    let mut i: usize = 0;
+    'spp_l: while i < raw.len() {
+        if out.len() >= 64 {
+            break;
+        }
+        let item = &raw[i];
+        if plan_has_uuid(out.as_slice(), &item.uuid) {
+            i += 1;
+            continue;
+        }
+        if let Some(local) = find_catalog_exact(catalog, &item.uuid, item.version.as_str()) {
+            let cdn_url = match &item.cdn_url {
+                Some(u) if !u.is_empty() => Some(u.clone()),
+                _ => None,
+            };
+            out.push(PackPlanEntry {
+                uuid: local.uuid,
+                version: local.version.clone(),
+                size: local.size,
+                cdn_url,
+                subpack: item.subpack.clone(),
+                content_key: local.content_key.clone(),
+                content_identity: local.content_identity.clone(),
+                raytracing: local.raytracing,
+                name: local.name.clone(),
+                sha256: local.sha256,
+                subpacks: local.subpacks.clone(),
+            });
+        } else {
+            let has_cdn = match &item.cdn_url {
+                Some(u) => !u.is_empty(),
+                None => false,
+            };
+            if has_cdn {
+                let mut remote = item.clone();
+                remote.sha256 = None;
+                out.push(remote);
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn split_cmd_alias_args(line: &str) -> Option<(String, String)> {
+    let b = line.as_bytes();
+    let mut pos: usize = 0;
+    'sca_ws: while pos < b.len() && (b[pos] == 32 || b[pos] == 9) {
+        pos += 1;
+    }
+    if pos >= b.len() {
+        return None;
+    }
+    let start = pos;
+    'sca_wd: while pos < b.len() && b[pos] != 32 && b[pos] != 9 {
+        pos += 1;
+    }
+    if !line.is_char_boundary(start) || !line.is_char_boundary(pos) {
+        return None;
+    }
+    let (pref, tail) = line.split_at(pos);
+    if !pref.is_char_boundary(start) {
+        return None;
+    }
+    let (_, alias) = pref.split_at(start);
+    let tb = tail.as_bytes();
+    let mut tpos: usize = 0;
+    'sca_tws: while tpos < tb.len() && (tb[tpos] == 32 || tb[tpos] == 9) {
+        tpos += 1;
+    }
+    let args = if tail.is_char_boundary(tpos) {
+        let (_, a) = tail.split_at(tpos);
+        String::from(a)
+    } else {
+        String::new()
+    };
+    Some((String::from(alias), args))
+}
+
+impl Kernel {
+    pub(crate) fn matches_plugin_command(&self, line: &str) -> Option<(String, String)> {
+        let Some((alias, args)) = split_cmd_alias_args(line) else {
+            return None;
+        };
+        let ab = alias.as_bytes();
+        let mut i: usize = 0;
+        'mpc_c: while i < self.plugin_commands.len() {
+            let cmd = &self.plugin_commands[i];
+            if eq_ci(cmd.name.as_bytes(), ab) {
+                return Some((alias, args));
+            }
+            let mut j: usize = 0;
+            'mpc_a: while j < cmd.aliases.len() {
+                if eq_ci(cmd.aliases[j].as_bytes(), ab) {
+                    return Some((alias, args));
+                }
+                j += 1;
+            }
+            i += 1;
+        }
+        None
+    }
+
+    pub(crate) fn is_proxy_command_line(&self, player: Option<PlayerId>, line: &str) -> bool {
+        if self.matches_plugin_command(line).is_some() {
+            return true;
+        }
+        let Some((alias, _)) = split_cmd_alias_args(line) else {
+            return false;
+        };
+        let role = match player {
+            Some(pid) => match self.player_role_for(pid) {
+                Some(r) => r,
+                None => return false,
+            },
+            None => CommandSourceRole::Console,
+        };
+        CommandManager::has_command(alias.as_str(), &role)
+    }
+
+    pub(crate) fn lookup_server_any(&self, name: &str) -> Option<(ServerTarget, Option<Transport>)> {
+        let mut i: usize = 0;
+        'lsa_d: while i < self.dynamic_servers.len() {
+            if eq_ci(self.dynamic_servers[i].0.as_bytes(), name.as_bytes()) {
+                let Some(info) = ServerInfo::parse(
+                    self.dynamic_servers[i].0.as_str(),
+                    self.dynamic_servers[i].1.as_str(),
+                ) else {
+                    return None;
+                };
+                return Some((
+                    ServerTarget {
+                        name: String::from(info.get_name()),
+                        host: String::from(info.get_host()),
+                        port: info.get_port(),
+                    },
+                    info.get_transport(),
+                ));
+            }
+            i += 1;
+        }
+        lookup_server_target(&self.config, name)
+    }
+
+    pub(crate) fn find_transfer_server_any(&self, host: &str, port: u16) -> Option<String> {
+        let mut i: usize = 0;
+        'fts_dn: while i < self.dynamic_servers.len() {
+            if eq_ci(self.dynamic_servers[i].0.as_bytes(), host.as_bytes()) {
+                return Some(self.dynamic_servers[i].0.clone());
+            }
+            i += 1;
+        }
+        let mut j: usize = 0;
+        'fts_da: while j < self.dynamic_servers.len() {
+            if let Some(info) = ServerInfo::parse(
+                self.dynamic_servers[j].0.as_str(),
+                self.dynamic_servers[j].1.as_str(),
+            ) {
+                if eq_ci(info.get_host().as_bytes(), host.as_bytes()) && info.get_port() == port {
+                    return Some(self.dynamic_servers[j].0.clone());
+                }
+            }
+            j += 1;
+        }
+        find_transfer_server(&self.config, host, port)
+    }
+
+    pub(crate) fn resolve_pack_plan_for_server(&self, server_name: &str) -> Vec<PackPlanEntry> {
+        resolve_pack_plan_cfg(
+            self.config.get_resource_packs(),
+            self.pack_catalog.as_slice(),
+            server_name,
+        )
+    }
+
+    pub(crate) fn sanitize_pack_plan(&self, raw: Vec<PackPlanEntry>) -> Vec<PackPlanEntry> {
+        sanitize_pack_plan_list(self.pack_catalog.as_slice(), raw)
+    }
+
+    pub(crate) fn finish_login_connect(
+        &mut self,
+        player: PlayerId,
+        ch: ClientHandshake,
+        route: Route,
+        target_opt: Option<ServerTarget>,
+        custom_permissions: Vec<(String, i8)>,
+        custom_packs: Option<Vec<PackPlanEntry>>,
+        clock: Clock,
+        fx: &mut Vec<Effect>,
+    ) {
+        let Some(target) = target_opt else {
+            if let Some(mut entry) = self.players.take(player) {
+                let next_p = close_with_disconnect(
+                    player,
+                    ch.version,
+                    Some(ch.compression),
+                    consts::disconnect_reason_disconnected(ch.version),
+                    MSG_NO_AVAILABLE_SERVERS,
+                    clock.mono_ms,
+                    None,
+                    fx,
+                );
+                let old_p = core::mem::replace(&mut entry.player, next_p);
+                let _ = close_player_links(old_p, CloseMode::Abort, fx);
+                self.players.put(player, entry);
+            }
+            self.sync_stats_and_motd(fx);
+            return;
+        };
+
+        let want_pre_connect = (self.last_hook_mask & HOOK_SERVER_PRE_CONNECT) != 0;
+        let rp_enabled = self.config.get_resource_packs().enabled;
+
+        if rp_enabled && !want_pre_connect {
+            let raw_plan = match custom_packs {
+                Some(p) => p,
+                None => self.resolve_pack_plan_for_server(target.name.as_str()),
+            };
+            let plan = self.sanitize_pack_plan(raw_plan);
+            let rp_cfg = self.config.get_resource_packs();
+            let required = rp_cfg.required;
+            let force_disable_vv = rp_cfg.force_disable_vibrant_visuals;
+            let chunk_size = if rp_cfg.chunk_size > 0 {
+                rp_cfg.chunk_size as u32
+            } else {
+                262144u32
+            };
+            let info_frame =
+                encode_plan_packs_info(ch.version, required, force_disable_vv, plan.as_slice());
+            send_client_one(player, Some(ch.compression), info_frame, fx);
+            let rt_ms = self.read_timeout_ms();
+            let mut online_data = ch.into_online_data(route);
+            online_data.custom_permissions = custom_permissions;
+            if let Some(mut entry) = self.players.take(player) {
+                let phase = ProxyPackPhase::new(
+                    online_data,
+                    target,
+                    plan,
+                    required,
+                    chunk_size,
+                    false,
+                    rt_ms,
+                    clock.mono_ms,
+                );
+                fx.push(Effect::PinPackStore { player });
+                entry.replace_player(Player::ResourcePacks(phase), fx);
+                self.players.put(player, entry);
+            }
+            return;
+        }
+
+        let uuid = ch.profile.get_id();
+        let name = String::from(ch.profile.get_name());
+        let xuid = String::from(ch.profile.get_xuid());
+        let version = ch.version;
+        let want_post_login = (self.last_hook_mask & HOOK_POST_LOGIN) != 0;
+        let meta_tuple = extract_client_meta(&ch.profile);
+
+        if self.registry.find(uuid, name.as_str()).is_some() || self.registry.contains_id(player) {
+            if let Some(mut entry) = self.players.take(player) {
+                let next_p = close_with_disconnect(
+                    player,
+                    ch.version,
+                    Some(ch.compression),
+                    consts::disconnect_reason_logged_in_other(ch.version),
+                    crate::messages::MSG_ALREADY_CONNECTED_PROXY,
+                    clock.mono_ms,
+                    None,
+                    fx,
+                );
+                let old_p = core::mem::replace(&mut entry.player, next_p);
+                let _ = close_player_links(old_p, CloseMode::Abort, fx);
+                self.players.put(player, entry);
+            }
+            return;
+        }
+        self.registry.insert(player, uuid, name.as_str());
+
+        let remote_opt = match self.players.take(player) {
+            Some(entry) => {
+                let r = entry.remote;
+                self.players.put(player, entry);
+                Some(r)
+            }
+            None => None,
+        };
+        let Some(remote_addr) = remote_opt else {
+            self.registry.remove(player);
+            return;
+        };
+
+        let link = if want_pre_connect {
+            let hook_id = self.alloc_hook_id();
+            let dl = clock.mono_ms.saturating_add(self.route_timeout_ms());
+            let (vhost, device_os, device_model, client_version, locale) = meta_tuple.clone();
+            let hook_meta = PlayerHookMeta {
+                uuid: *uuid.as_bytes(),
+                username: name.clone(),
+                xuid: xuid.clone(),
+                remote: remote_addr,
+                virtual_host: vhost,
+                protocol: version,
+                current_server: None,
+                device_os,
+                device_model,
+                client_version,
+                is_admin: false,
+                online_mode: self.online,
+                locale,
+                applied_packs: Vec::new(),
+                experiments: Vec::new(),
+            };
+            let want_packs = rp_enabled && (self.last_hook_mask & HOOK_PLAYER_RESOURCE_PACKS) != 0;
+            let base_packs = if rp_enabled {
+                match custom_packs {
+                    Some(p) => p,
+                    None => self.resolve_pack_plan_for_server(target.name.as_str()),
+                }
+            } else {
+                Vec::new()
+            };
+            fx.push(Effect::EmitPluginHook {
+                hook_id,
+                deadline_ms: dl,
+                event: PluginHookEvent::ServerPreConnect {
+                    player,
+                    meta: hook_meta,
+                    target_server: target.name.clone(),
+                    is_initial: true,
+                    want_packs,
+                    base_packs,
+                },
+            });
+            Link::AwaitingPluginRoute {
+                cur: None,
+                hook_id,
+                deadline_ms: dl,
+                kind: RouteHookKind::ServerPreConnect {
+                    target_server: target.name,
+                    is_initial: true,
+                },
+            }
+        } else {
+            let leg_id = self.alloc_leg();
+            let ct_ms = self.connect_timeout_ms();
+            let rt_ms = self.read_timeout_ms();
+            let srv_name = target.name.clone();
+            let leg_ref = open_leg(player, leg_id, target, version, ct_ms, fx);
+            Link::Connecting {
+                stage: ConnectStage::Pending(Pending {
+                    leg: leg_ref,
+                    opened: false,
+                    compression: None,
+                    login_sent: false,
+                    computing_job: None,
+                    deadline_ms: clock.mono_ms.saturating_add(ct_ms).saturating_add(rt_ms),
+                }),
+                attempt: Attempt {
+                    server: srv_name,
+                    switching: false,
+                },
+            }
+        };
+
+        let mut online_state = ch.into_online(route, link);
+        online_state.data.custom_permissions = custom_permissions;
+
+        if let Some(mut entry) = self.players.take(player) {
+            let remote = entry.remote;
+            let old_p = core::mem::replace(&mut entry.player, Player::Online(online_state));
+            let _ = close_player_links(old_p, CloseMode::Abort, fx);
+            self.players.put(player, entry);
+            if self.config.is_log_player_connections() {
+                let mut m = Kernel::player_label(
+                    name.as_str(),
+                    &remote,
+                    self.config.is_enable_player_address_logging(),
+                );
+                m.push_str(" has connected");
+                Kernel::log_msg(fx, Level::Info, LoggerName::ConnectedPlayer, m);
+            }
+            if want_post_login {
+                let (vhost, device_os, device_model, client_version, locale) = meta_tuple;
+                fx.push(Effect::EmitPluginNotify {
+                    event: PluginNotifyEvent::PostLogin {
+                        player,
+                        uuid: *uuid.as_bytes(),
+                        username: name,
+                        xuid,
+                        remote,
+                        virtual_host: vhost,
+                        protocol: version,
+                        device_os,
+                        device_model,
+                        client_version,
+                        locale,
+                        applied_packs: Vec::new(),
+                        is_admin: false,
+                        online_mode: self.online,
+                    },
+                });
+            }
+        } else {
+            let _ = close_player_links(Player::Online(online_state), CloseMode::Abort, fx);
+            self.registry.remove(player);
+        }
+        self.sync_stats_and_motd(fx);
+    }
+
+    pub(crate) fn complete_proxy_pack_phase(
+        &mut self,
+        player: PlayerId,
+        phase: ProxyPackPhase,
+        applied: Vec<PackPlanEntry>,
+        declined: bool,
+        clock: Clock,
+        fx: &mut Vec<Effect>,
+    ) {
+        let already_reg = phase.already_registered;
+        let uuid = phase.data.profile.get_id();
+        let name = String::from(phase.data.profile.get_name());
+        let xuid = String::from(phase.data.profile.get_xuid());
+        let version = phase.data.version;
+        let comp = phase.data.compression;
+        let want_post_login = !already_reg && (self.last_hook_mask & HOOK_POST_LOGIN) != 0;
+        let meta_tuple = extract_client_meta(&phase.data.profile);
+
+        if !already_reg {
+            if self.registry.find(uuid, name.as_str()).is_some()
+                || self.registry.contains_id(player)
+            {
+                if let Some(mut entry) = self.players.take(player) {
+                    let next_p = close_with_disconnect(
+                        player,
+                        version,
+                        Some(comp),
+                        consts::disconnect_reason_logged_in_other(version),
+                        crate::messages::MSG_ALREADY_CONNECTED_PROXY,
+                        clock.mono_ms,
+                        None,
+                        fx,
+                    );
+                    let old_p = core::mem::replace(&mut entry.player, next_p);
+                    let _ = close_player_links(old_p, CloseMode::Abort, fx);
+                    self.players.put(player, entry);
+                }
+                return;
+            }
+            self.registry.insert(player, uuid, name.as_str());
+        }
+
+        let leg_id = self.alloc_leg();
+        let ct_ms = self.connect_timeout_ms();
+        let rt_ms = self.read_timeout_ms();
+        let target = phase.target.clone();
+        let srv_name = target.name.clone();
+        let leg_ref = open_leg(player, leg_id, target, version, ct_ms, fx);
+        let link = Link::Connecting {
+            stage: ConnectStage::Pending(Pending {
+                leg: leg_ref,
+                opened: false,
+                compression: None,
+                login_sent: false,
+                computing_job: None,
+                deadline_ms: clock.mono_ms.saturating_add(ct_ms).saturating_add(rt_ms),
+            }),
+            attempt: Attempt {
+                server: srv_name,
+                switching: false,
+            },
+        };
+        let applied_for_notify = if want_post_login {
+            applied.clone()
+        } else {
+            Vec::new()
+        };
+        let online_state = phase.into_online(link, applied, declined);
+        if let Some(mut entry) = self.players.take(player) {
+            let remote = entry.remote;
+            let old_p = core::mem::replace(&mut entry.player, Player::Online(online_state));
+            let _ = close_player_links(old_p, CloseMode::Abort, fx);
+            self.players.put(player, entry);
+            if !already_reg && self.config.is_log_player_connections() {
+                let mut m = Kernel::player_label(
+                    name.as_str(),
+                    &remote,
+                    self.config.is_enable_player_address_logging(),
+                );
+                m.push_str(" has connected");
+                Kernel::log_msg(fx, Level::Info, LoggerName::ConnectedPlayer, m);
+            }
+            if want_post_login {
+                let (vhost, device_os, device_model, client_version, locale) = meta_tuple;
+                fx.push(Effect::EmitPluginNotify {
+                    event: PluginNotifyEvent::PostLogin {
+                        player,
+                        uuid: *uuid.as_bytes(),
+                        username: name,
+                        xuid,
+                        remote,
+                        virtual_host: vhost,
+                        protocol: version,
+                        device_os,
+                        device_model,
+                        client_version,
+                        locale,
+                        applied_packs: applied_for_notify,
+                        is_admin: false,
+                        online_mode: self.online,
+                    },
+                });
+            }
+        } else {
+            let _ = close_player_links(Player::Online(online_state), CloseMode::Abort, fx);
+            self.registry.remove(player);
+        }
+        self.sync_stats_and_motd(fx);
+    }
+
+    pub(crate) fn trigger_player_reconnect(
+        &mut self,
+        player: PlayerId,
+        target_server: String,
+        clock: Clock,
+        fx: &mut Vec<Effect>,
+    ) -> bool {
+        if !target_server.is_empty() {
+            match self.lookup_server_any(target_server.as_str()) {
+                Some((_, tr)) if tr != Some(Transport::RakNet) => {}
+                _ => return false,
+            }
+        }
+        let default_port = parse_bind_port(self.config.get_bind());
+        let Some(mut entry) = self.players.take(player) else {
+            return false;
+        };
+        let addr_info = match &entry.player {
+            Player::Online(on) => {
+                parse_raw_server_address(&on.data.profile, default_port).map(|(h, p)| {
+                    (
+                        h,
+                        p,
+                        on.data.version,
+                        on.data.compression,
+                        *on.data.profile.get_id().as_bytes(),
+                    )
+                })
+            }
+            _ => None,
+        };
+        let Some((host, port, version, compression, uuid)) = addr_info else {
+            self.players.put(player, entry);
+            Kernel::log_msg(
+                fx,
+                Level::Warn,
+                LoggerName::ConnectedPlayer,
+                String::from("cannot reconnect player: missing or invalid client ServerAddress"),
+            );
+            return false;
+        };
+        let remote_copy = entry.remote;
+        let ip = entry.remote.ip;
+        let old_p = core::mem::replace(
+            &mut entry.player,
+            Player::Closing(Closing {
+                deadline_ms: u64::MAX,
+                was_online: None,
+            }),
+        );
+        let was_online = close_player_links(old_p, CloseMode::Graceful, fx);
+        self.registry.remove(player);
+        emit_disconnect_now(&self.config, self.last_hook_mask, player, remote_copy, was_online, fx);
+        fx.push(Effect::PrepareReconnect {
+            uuid,
+            ip,
+            target_server,
+        });
+        let frame = encode::encode_transfer(version, host.as_str(), port, true);
+        send_client_one(player, Some(compression), frame, fx);
+        entry.replace_player(
+            Player::Closing(Closing {
+                deadline_ms: clock.mono_ms.saturating_add(1000),
+                was_online: None,
+            }),
+            fx,
+        );
+        self.players.put(player, entry);
+        self.sync_stats_and_motd(fx);
+        true
+    }
+
+    pub(crate) fn handle_switch_incompatibility(
+        &mut self,
+        player: PlayerId,
+        target_server: String,
+        previous_server: Option<String>,
+        reasons: u8,
+        can_stay: bool,
+        default_reason: String,
+        clock: Clock,
+        fx: &mut Vec<Effect>,
+    ) {
+        let default_reconnect =
+            self.config.get_resource_packs().on_mismatch == PackMismatchAction::Reconnect;
+        if (self.last_hook_mask & HOOK_SERVER_SWITCH_INCOMPATIBLE) != 0 {
+            let route_to = self.route_timeout_ms();
+            let hook_id = self.alloc_hook_id();
+            let dl = clock.mono_ms.saturating_add(route_to);
+            if let Some(mut entry) = self.players.take(player) {
+                let old_p = core::mem::replace(
+                    &mut entry.player,
+                    Player::Closing(Closing {
+                        deadline_ms: u64::MAX,
+                        was_online: None,
+                    }),
+                );
+                match old_p {
+                    Player::Online(on) => {
+                        let Online { data, link } = on;
+                        let cur_opt = match link {
+                            Link::Linked { cur } => Some(cur),
+                            other => {
+                                endgate_session::close_link(other, CloseMode::Abort, fx);
+                                None
+                            }
+                        };
+                        let cur_name = match &cur_opt {
+                            Some(a) => Some(String::from(a.leg.server())),
+                            None => previous_server.clone(),
+                        };
+                        let meta = build_player_hook_meta_parts(
+                            &data,
+                            entry.remote,
+                            cur_name,
+                            self.online,
+                        );
+                        entry.replace_player(
+                            Player::Online(Online {
+                                data,
+                                link: Link::AwaitingPluginRoute {
+                                    cur: cur_opt,
+                                    hook_id,
+                                    deadline_ms: dl,
+                                    kind: RouteHookKind::SwitchIncompatible {
+                                        target_server: target_server.clone(),
+                                        reasons,
+                                        can_stay,
+                                        default_reason,
+                                        default_reconnect,
+                                    },
+                                },
+                            }),
+                            fx,
+                        );
+                        self.players.put(player, entry);
+                        fx.push(Effect::EmitPluginHook {
+                            hook_id,
+                            deadline_ms: dl,
+                            event: PluginHookEvent::SwitchIncompatible {
+                                player,
+                                meta,
+                                target_server,
+                                previous_server,
+                                reasons,
+                                can_stay,
+                                default_reconnect,
+                            },
+                        });
+                        return;
+                    }
+                    other => {
+                        let _ = close_player_links(other, CloseMode::Abort, fx);
+                        self.players.put(player, entry);
+                        return;
+                    }
+                }
+            }
+            return;
+        }
+
+        let cur_opt = if let Some(mut entry) = self.players.take(player) {
+            let old_p = core::mem::replace(
+                &mut entry.player,
+                Player::Closing(Closing {
+                    deadline_ms: u64::MAX,
+                    was_online: None,
+                }),
+            );
+            match old_p {
+                Player::Online(on) => {
+                    let Online { data, link } = on;
+                    let c = match link {
+                        Link::Linked { cur } => Some(cur),
+                        other => {
+                            endgate_session::close_link(other, CloseMode::Abort, fx);
+                            None
+                        }
+                    };
+                    let dummy = Link::AwaitingPluginRoute {
+                        cur: None,
+                        hook_id: PluginHookId(0),
+                        deadline_ms: u64::MAX,
+                        kind: RouteHookKind::ServerPreConnect {
+                            target_server: String::new(),
+                            is_initial: false,
+                        },
+                    };
+                    entry.replace_player(Player::Online(Online { data, link: dummy }), fx);
+                    self.players.put(player, entry);
+                    c
+                }
+                other => {
+                    let _ = close_player_links(other, CloseMode::Abort, fx);
+                    self.players.put(player, entry);
+                    return;
+                }
+            }
+        } else {
+            return;
+        };
+        self.complete_switch_incompatibility(
+            player,
+            cur_opt,
+            target_server,
+            can_stay,
+            default_reconnect,
+            None,
+            default_reason,
+            clock,
+            fx,
+        );
+    }
+
+    pub(crate) fn complete_switch_incompatibility(
+        &mut self,
+        player: PlayerId,
+        cur: Option<Active>,
+        target_server: String,
+        can_stay: bool,
+        reconnect: bool,
+        custom_msg: Option<String>,
+        default_reason: String,
+        clock: Clock,
+        fx: &mut Vec<Effect>,
+    ) {
+        let mut restored_stay = false;
+        if let Some(a) = cur {
+            if let Some(mut entry) = self.players.take(player) {
+                if let Player::Online(ref mut on) = entry.player {
+                    let old = core::mem::replace(&mut on.link, Link::Linked { cur: a });
+                    endgate_session::close_link(old, CloseMode::Abort, fx);
+                    restored_stay = true;
+                } else {
+                    endgate_session::close_leg(a.leg, CloseMode::Abort, fx);
+                }
+                self.players.put(player, entry);
+            } else {
+                endgate_session::close_leg(a.leg, CloseMode::Abort, fx);
+                return;
+            }
+        }
+        if reconnect && !target_server.is_empty() {
+            if self.trigger_player_reconnect(player, target_server.clone(), clock, fx) {
+                return;
+            }
+        }
+        let msg = match custom_msg {
+            Some(m) if !m.is_empty() => m,
+            _ => {
+                if can_stay {
+                    cant_connect_msg(target_server.as_str(), default_reason.as_str())
+                } else {
+                    default_reason
+                }
+            }
+        };
+        if can_stay && restored_stay {
+            if let Some(entry) = self.players.take(player) {
+                if let Player::Online(ref on) = entry.player {
+                    let frame = encode::encode_text(on.data.version, msg.as_str());
+                    send_client_one(player, Some(on.data.compression), frame, fx);
+                }
+                self.players.put(player, entry);
+            }
+        } else {
+            self.disconnect_online_player(player, msg.as_str(), clock, fx);
+        }
+    }
+
+    pub(crate) fn complete_server_pre_connect(
+        &mut self,
+        player: PlayerId,
+        cur: Option<Active>,
+        allowed: bool,
+        target_name: String,
+        custom_packs: Option<Vec<PackPlanEntry>>,
+        clock: Clock,
+        fx: &mut Vec<Effect>,
+    ) {
+        let target_opt = if allowed {
+            self.lookup_server_any(target_name.as_str())
+        } else {
+            None
+        };
+        let ct_ms = self.connect_timeout_ms();
+        let rt_ms = self.read_timeout_ms();
+        let Some(mut entry) = self.players.take(player) else {
+            if let Some(a) = cur {
+                endgate_session::close_leg(a.leg, CloseMode::Abort, fx);
+            }
+            return;
+        };
+        if !allowed {
+            match cur {
+                Some(a) => {
+                    if let Player::Online(ref mut on) = entry.player {
+                        let old = core::mem::replace(&mut on.link, Link::Linked { cur: a });
+                        endgate_session::close_link(old, CloseMode::Abort, fx);
+                    } else {
+                        endgate_session::close_leg(a.leg, CloseMode::Abort, fx);
+                    }
+                    self.players.put(player, entry);
+                }
+                None => {
+                    let old_p = core::mem::replace(
+                        &mut entry.player,
+                        Player::Closing(Closing {
+                            deadline_ms: u64::MAX,
+                            was_online: None,
+                        }),
+                    );
+                    let vc = match &old_p {
+                        Player::Online(on) => Some((on.data.version, on.data.compression)),
+                        _ => None,
+                    };
+                    let was_online = close_player_links(old_p, CloseMode::Graceful, fx);
+                    self.registry.remove(player);
+                    if let Some((v, comp)) = vc {
+                        let next_p = close_with_disconnect(
+                            player,
+                            v,
+                            Some(comp),
+                            consts::disconnect_reason_disconnected(v),
+                            MSG_NO_AVAILABLE_SERVERS,
+                            clock.mono_ms,
+                            was_online,
+                            fx,
+                        );
+                        entry.replace_player(next_p, fx);
+                    }
+                    self.players.put(player, entry);
+                    self.sync_stats_and_motd(fx);
+                }
+            }
+            return;
+        }
+
+        let Some((target, transport)) = target_opt else {
+            match cur {
+                Some(a) => {
+                    if let Player::Online(ref mut on) = entry.player {
+                        let old = core::mem::replace(&mut on.link, Link::Linked { cur: a });
+                        endgate_session::close_link(old, CloseMode::Abort, fx);
+                    } else {
+                        endgate_session::close_leg(a.leg, CloseMode::Abort, fx);
+                    }
+                    self.players.put(player, entry);
+                }
+                None => {
+                    let old_p = core::mem::replace(
+                        &mut entry.player,
+                        Player::Closing(Closing {
+                            deadline_ms: u64::MAX,
+                            was_online: None,
+                        }),
+                    );
+                    let vc = match &old_p {
+                        Player::Online(on) => Some((on.data.version, on.data.compression)),
+                        _ => None,
+                    };
+                    let was_online = close_player_links(old_p, CloseMode::Graceful, fx);
+                    self.registry.remove(player);
+                    if let Some((v, comp)) = vc {
+                        let next_p = close_with_disconnect(
+                            player,
+                            v,
+                            Some(comp),
+                            consts::disconnect_reason_disconnected(v),
+                            MSG_NO_AVAILABLE_SERVERS,
+                            clock.mono_ms,
+                            was_online,
+                            fx,
+                        );
+                        entry.replace_player(next_p, fx);
+                    }
+                    self.players.put(player, entry);
+                    self.sync_stats_and_motd(fx);
+                }
+            }
+            return;
+        };
+
+        if transport == Some(Transport::RakNet) {
+            if let Player::Online(ref mut on) = entry.player {
+                let msg = cant_connect_msg(target.name.as_str(), MSG_RAKNET_UNSUPPORTED);
+                let frame = encode::encode_text(on.data.version, msg.as_str());
+                send_client_one(player, Some(on.data.compression), frame, fx);
+                if let Some(a) = cur {
+                    let old = core::mem::replace(&mut on.link, Link::Linked { cur: a });
+                    endgate_session::close_link(old, CloseMode::Abort, fx);
+                    self.players.put(player, entry);
+                    return;
+                }
+            } else if let Some(a) = cur {
+                endgate_session::close_leg(a.leg, CloseMode::Abort, fx);
+                self.players.put(player, entry);
+                return;
+            }
+            let old_p = core::mem::replace(
+                &mut entry.player,
+                Player::Closing(Closing {
+                    deadline_ms: u64::MAX,
+                    was_online: None,
+                }),
+            );
+            let vc = match &old_p {
+                Player::Online(on) => Some((on.data.version, on.data.compression)),
+                _ => None,
+            };
+            let was_online = close_player_links(old_p, CloseMode::Graceful, fx);
+            self.registry.remove(player);
+            if let Some((v, comp)) = vc {
+                let next_p = close_with_disconnect(
+                    player,
+                    v,
+                    Some(comp),
+                    consts::disconnect_reason_disconnected(v),
+                    MSG_NO_AVAILABLE_SERVERS,
+                    clock.mono_ms,
+                    was_online,
+                    fx,
+                );
+                entry.replace_player(next_p, fx);
+            }
+            self.players.put(player, entry);
+            self.sync_stats_and_motd(fx);
+            return;
+        }
+
+        let cur = match cur {
+            None => {
+                let needs_initial_packs = self.config.get_resource_packs().enabled
+                    && match &entry.player {
+                        Player::Online(on) => {
+                            on.data.joined.is_none() && !on.data.proxy_packs_active
+                        }
+                        _ => false,
+                    };
+                if needs_initial_packs {
+                    let old_p = core::mem::replace(
+                        &mut entry.player,
+                        Player::Closing(Closing {
+                            deadline_ms: u64::MAX,
+                            was_online: None,
+                        }),
+                    );
+                    match old_p {
+                        Player::Online(on) => {
+                            let Online { data, link } = on;
+                            endgate_session::close_link(link, CloseMode::Abort, fx);
+                            let raw_plan = match custom_packs {
+                                Some(p) => p,
+                                None => resolve_pack_plan_cfg(
+                                    self.config.get_resource_packs(),
+                                    self.pack_catalog.as_slice(),
+                                    target.name.as_str(),
+                                ),
+                            };
+                            let plan =
+                                sanitize_pack_plan_list(self.pack_catalog.as_slice(), raw_plan);
+                            let rp_cfg = self.config.get_resource_packs();
+                            let required = rp_cfg.required;
+                            let force_disable_vv = rp_cfg.force_disable_vibrant_visuals;
+                            let chunk_size = if rp_cfg.chunk_size > 0 {
+                                rp_cfg.chunk_size as u32
+                            } else {
+                                262144u32
+                            };
+                            let info_frame = encode_plan_packs_info(
+                                data.version,
+                                required,
+                                force_disable_vv,
+                                plan.as_slice(),
+                            );
+                            send_client_one(player, Some(data.compression), info_frame, fx);
+                            let phase = ProxyPackPhase::new(
+                                data,
+                                target,
+                                plan,
+                                required,
+                                chunk_size,
+                                true,
+                                rt_ms,
+                                clock.mono_ms,
+                            );
+                            fx.push(Effect::PinPackStore { player });
+                            entry.replace_player(Player::ResourcePacks(phase), fx);
+                            self.players.put(player, entry);
+                            return;
+                        }
+                        other => {
+                            let _ = close_player_links(other, CloseMode::Abort, fx);
+                            self.players.put(player, entry);
+                            return;
+                        }
+                    }
+                }
+                None
+            }
+            Some(a) => Some(a),
+        };
+
+        let has_applied_packs = cur.is_some()
+            || matches!(&entry.player, Player::Online(on) if on.data.proxy_packs_active);
+        if has_applied_packs && self.config.get_resource_packs().enabled {
+            let need_incompat = match &entry.player {
+                Player::Online(on) if !on.data.packs_declined => {
+                    let raw_plan = match custom_packs {
+                        Some(p) => p,
+                        None => resolve_pack_plan_cfg(
+                            self.config.get_resource_packs(),
+                            self.pack_catalog.as_slice(),
+                            target.name.as_str(),
+                        ),
+                    };
+                    let desired = sanitize_pack_plan_list(self.pack_catalog.as_slice(), raw_plan);
+                    !pack_plans_equal(desired.as_slice(), on.data.applied_packs.as_slice())
+                }
+                _ => false,
+            };
+            if need_incompat {
+                match cur {
+                    Some(a) => {
+                        let prev_name = String::from(a.leg.server());
+                        if let Player::Online(ref mut on) = entry.player {
+                            let old = core::mem::replace(&mut on.link, Link::Linked { cur: a });
+                            endgate_session::close_link(old, CloseMode::Abort, fx);
+                        } else {
+                            endgate_session::close_leg(a.leg, CloseMode::Abort, fx);
+                        }
+                        self.players.put(player, entry);
+                        self.handle_switch_incompatibility(
+                            player,
+                            target.name,
+                            Some(prev_name),
+                            INCOMPAT_RESOURCE_PACKS,
+                            true,
+                            String::from(
+                                "it needs other resource packs than the ones you joined with",
+                            ),
+                            clock,
+                            fx,
+                        );
+                    }
+                    None => {
+                        self.players.put(player, entry);
+                        self.handle_switch_incompatibility(
+                            player,
+                            target.name,
+                            None,
+                            INCOMPAT_RESOURCE_PACKS,
+                            false,
+                            String::from(
+                                "it needs other resource packs than the ones you joined with",
+                            ),
+                            clock,
+                            fx,
+                        );
+                    }
+                }
+                return;
+            }
+        }
+
+        let leg_id = endgate_session::LegId(self.next_leg);
+        self.next_leg = self.next_leg.saturating_add(1);
+        if let Player::Online(ref mut on) = entry.player {
+            let v = on.data.version;
+            let srv_name = target.name.clone();
+            let leg_ref = open_leg(player, leg_id, target, v, ct_ms, fx);
+            let pend = Pending {
+                leg: leg_ref,
+                opened: false,
+                compression: None,
+                login_sent: false,
+                computing_job: None,
+                deadline_ms: clock.mono_ms.saturating_add(ct_ms).saturating_add(rt_ms),
+            };
+            let next_link = match cur {
+                Some(a) => Link::Switching {
+                    cur: a,
+                    next: pend,
+                    attempt: Attempt {
+                        server: srv_name,
+                        switching: true,
+                    },
+                },
+                None => {
+                    if on.data.joined.is_some() {
+                        Link::Orphaned {
+                            stage: OrphanStage::Pending(pend),
+                            attempt: Attempt {
+                                server: srv_name,
+                                switching: true,
+                            },
+                        }
+                    } else {
+                        Link::Connecting {
+                            stage: ConnectStage::Pending(pend),
+                            attempt: Attempt {
+                                server: srv_name,
+                                switching: false,
+                            },
+                        }
+                    }
+                }
+            };
+            let old = core::mem::replace(&mut on.link, next_link);
+            endgate_session::close_link(old, CloseMode::Abort, fx);
+        } else if let Some(a) = cur {
+            endgate_session::close_leg(a.leg, CloseMode::Abort, fx);
+        }
+        self.players.put(player, entry);
+    }
+
+    pub(crate) fn complete_kicked_decision(
+        &mut self,
+        player: PlayerId,
+        cur: Option<Active>,
+        decision: PluginDecision,
+        fallback_fail: BackendFail,
+        clock: Clock,
+        fx: &mut Vec<Effect>,
+    ) {
+        match decision {
+            PluginDecision::KickedDisconnect { message } => {
+                if let Some(a) = cur {
+                    endgate_session::close_leg(a.leg, CloseMode::Graceful, fx);
+                }
+                self.disconnect_online_player(player, message.as_str(), clock, fx);
+            }
+            PluginDecision::KickedNotify { message } => match cur {
+                Some(a) => {
+                    if let Some(mut entry) = self.players.take(player) {
+                        if let Player::Online(ref mut on) = entry.player {
+                            if !message.is_empty() {
+                                let frame = encode::encode_text(on.data.version, message.as_str());
+                                send_client_one(player, Some(on.data.compression), frame, fx);
+                            }
+                            let old = core::mem::replace(&mut on.link, Link::Linked { cur: a });
+                            endgate_session::close_link(old, CloseMode::Abort, fx);
+                        } else {
+                            endgate_session::close_leg(a.leg, CloseMode::Abort, fx);
+                        }
+                        self.players.put(player, entry);
+                    } else {
+                        endgate_session::close_leg(a.leg, CloseMode::Abort, fx);
+                    }
+                }
+                None => {
+                    self.disconnect_online_player(player, message.as_str(), clock, fx);
+                }
+            },
+            PluginDecision::KickedRedirect { server, message } => {
+                if !message.is_empty() {
+                    if let Some(entry) = self.players.take(player) {
+                        if let Player::Online(ref on) = entry.player {
+                            let frame = encode::encode_text(on.data.version, message.as_str());
+                            send_client_one(player, Some(on.data.compression), frame, fx);
+                        }
+                        self.players.put(player, entry);
+                    }
+                }
+                self.complete_server_pre_connect(player, cur, true, server, None, clock, fx);
+            }
+            _ => {
+                self.complete_kicked_default(player, cur, fallback_fail, clock, fx);
+            }
+        }
+    }
+
+    pub(crate) fn complete_kicked_default(
+        &mut self,
+        player: PlayerId,
+        cur: Option<Active>,
+        fail: BackendFail,
+        clock: Clock,
+        fx: &mut Vec<Effect>,
+    ) {
+        match cur {
+            Some(a) => {
+                if let Some(mut entry) = self.players.take(player) {
+                    if let Player::Online(ref mut on) = entry.player {
+                        let old = core::mem::replace(&mut on.link, Link::Linked { cur: a });
+                        endgate_session::close_link(old, CloseMode::Abort, fx);
+                    } else {
+                        endgate_session::close_leg(a.leg, CloseMode::Abort, fx);
+                    }
+                    self.players.put(player, entry);
+                } else {
+                    endgate_session::close_leg(a.leg, CloseMode::Abort, fx);
+                    return;
+                }
+                self.handle_failure_with_live_link_raw(player, fail, clock, fx);
+            }
+            None => {
+                let Some(mut entry) = self.players.take(player) else {
+                    return;
+                };
+                let old_p = core::mem::replace(
+                    &mut entry.player,
+                    Player::Closing(Closing {
+                        deadline_ms: u64::MAX,
+                        was_online: None,
+                    }),
+                );
+                match old_p {
+                    Player::Online(on) => {
+                        let Online { data, link } = on;
+                        endgate_session::close_link(link, CloseMode::Abort, fx);
+                        let next_p = resolve_linkless_failure_with_dyn(
+                            &self.config,
+                            self.dynamic_servers.as_slice(),
+                            self.pack_catalog.as_slice(),
+                            &mut self.next_leg,
+                            player,
+                            data,
+                            fail,
+                            clock,
+                            fx,
+                        );
+                        if !matches!(next_p, Player::Online(_)) {
+                            self.registry.remove(player);
+                        }
+                        entry.replace_player(next_p, fx);
+                        self.players.put(player, entry);
+                        self.sync_stats_and_motd(fx);
+                    }
+                    other => {
+                        let _ = close_player_links(other, CloseMode::Abort, fx);
+                        self.players.put(player, entry);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn complete_player_transfer(
+        &mut self,
+        player: PlayerId,
+        cur: Option<Active>,
+        decision: Option<PluginDecision>,
+        host: String,
+        port: u16,
+        raw_frame: Vec<u8>,
+        clock: Clock,
+        fx: &mut Vec<Effect>,
+    ) {
+        let had_cur = cur.is_some();
+        if let Some(a) = cur {
+            if let Some(mut entry) = self.players.take(player) {
+                if let Player::Online(ref mut on) = entry.player {
+                    let old = core::mem::replace(&mut on.link, Link::Linked { cur: a });
+                    endgate_session::close_link(old, CloseMode::Abort, fx);
+                } else {
+                    endgate_session::close_leg(a.leg, CloseMode::Abort, fx);
+                }
+                self.players.put(player, entry);
+            } else {
+                endgate_session::close_leg(a.leg, CloseMode::Abort, fx);
+                return;
+            }
+        }
+        match decision {
+            Some(PluginDecision::TransferDeny) => {
+                if !had_cur {
+                    self.complete_kicked_default(
+                        player,
+                        None,
+                        BackendFail {
+                            server: String::new(),
+                            reason: String::from("disconnected"),
+                            kicked: false,
+                            was_current: true,
+                        },
+                        clock,
+                        fx,
+                    );
+                }
+            }
+            Some(PluginDecision::TransferRedirectInternal { server }) => {
+                if had_cur {
+                    self.start_switch_by_name(player, server.as_str(), clock, fx);
+                } else {
+                    self.complete_server_pre_connect(player, None, true, server, None, clock, fx);
+                }
+            }
+            Some(PluginDecision::TransferAllowExternal) => {
+                if let Some(mut e2) = self.players.take(player) {
+                    if let Player::Online(ref on2) = e2.player {
+                        let mut one = Vec::with_capacity(1);
+                        one.push(raw_frame);
+                        send_client_frames(player, Some(on2.data.compression), one.as_slice(), fx);
+                    }
+                    if !had_cur {
+                        let old_p = core::mem::replace(
+                            &mut e2.player,
+                            Player::Closing(Closing {
+                                deadline_ms: u64::MAX,
+                                was_online: None,
+                            }),
+                        );
+                        let was_online = close_player_links(old_p, CloseMode::Graceful, fx);
+                        self.registry.remove(player);
+                        e2.replace_player(
+                            Player::Closing(Closing {
+                                deadline_ms: clock.mono_ms.saturating_add(1000),
+                                was_online,
+                            }),
+                            fx,
+                        );
+                    }
+                    self.players.put(player, e2);
+                    if !had_cur {
+                        self.sync_stats_and_motd(fx);
+                    }
+                }
+            }
+            _ => match self.find_transfer_server_any(host.as_str(), port) {
+                Some(srv) => {
+                    if had_cur {
+                        self.start_switch_by_name(player, srv.as_str(), clock, fx);
+                    } else {
+                        self.complete_server_pre_connect(player, None, true, srv, None, clock, fx);
+                    }
+                }
+                None => {
+                    if let Some(mut e2) = self.players.take(player) {
+                        if let Player::Online(ref on2) = e2.player {
+                            let mut one = Vec::with_capacity(1);
+                            one.push(raw_frame);
+                            send_client_frames(
+                                player,
+                                Some(on2.data.compression),
+                                one.as_slice(),
+                                fx,
+                            );
+                        }
+                        if !had_cur {
+                            let old_p = core::mem::replace(
+                                &mut e2.player,
+                                Player::Closing(Closing {
+                                    deadline_ms: u64::MAX,
+                                    was_online: None,
+                                }),
+                            );
+                            let was_online = close_player_links(old_p, CloseMode::Graceful, fx);
+                            self.registry.remove(player);
+                            e2.replace_player(
+                                Player::Closing(Closing {
+                                    deadline_ms: clock.mono_ms.saturating_add(1000),
+                                    was_online,
+                                }),
+                                fx,
+                            );
+                        }
+                        self.players.put(player, e2);
+                        if !had_cur {
+                            self.sync_stats_and_motd(fx);
+                        }
+                    }
+                }
+            },
+        }
+    }
+
+    pub(crate) fn execute_command_line(
+        &mut self,
+        source_player: Option<PlayerId>,
+        console_ticket: Option<u64>,
+        cmd_line: &str,
+        raw_frame: Option<Vec<u8>>,
+        clock: Clock,
+        fx: &mut Vec<Effect>,
+    ) {
+        let mut handled = false;
+        let role_opt = match source_player {
+            Some(pid) => self.player_role_for(pid),
+            None => Some(CommandSourceRole::Console),
+        };
+        if let Some(ref role) = role_opt {
+            let ctx = self.build_command_context(clock);
+            if let Some(actions) = CommandManager::execute(&ctx, role, cmd_line) {
+                handled = true;
+                self.apply_command_actions(source_player, console_ticket, actions, clock, fx);
+            }
+        }
+        if !handled {
+            if let Some((alias, arguments)) = self.matches_plugin_command(cmd_line) {
+                handled = true;
+                let (uuid, username, is_admin) = match source_player {
+                    Some(pid) => self.player_identity_snapshot(pid),
+                    None => (None, String::from("CONSOLE"), true),
+                };
+                fx.push(Effect::ExecutePluginCommand {
+                    player: source_player,
+                    console_ticket,
+                    uuid,
+                    username,
+                    is_admin,
+                    alias,
+                    arguments,
+                });
+            }
+        }
+        if !handled {
+            if let Some(pid) = source_player {
+                if let Some(rf) = raw_frame {
+                    if let Some(mut e2) = self.players.take(pid) {
+                        if let Player::Online(ref mut on) = e2.player {
+                            let mut one = Vec::with_capacity(1);
+                            one.push(rf);
+                            deliver_client_frames(on, &[], one, false, fx);
+                        }
+                        self.players.put(pid, e2);
+                    }
+                }
+            } else if let Some(ticket) = console_ticket {
+                let mut lines = Vec::with_capacity(1);
+                lines.push(String::from(MSG_UNKNOWN_COMMAND));
+                fx.push(Effect::Reply { ticket, lines });
+            }
+        }
+    }
+
+    pub(crate) fn player_identity_snapshot(&self, pid: PlayerId) -> (Option<[u8; 16]>, String, bool) {
+        let entries = self.players.entries();
+        let idx = pid.index as usize;
+        if idx >= entries.len() {
+            return (None, String::new(), false);
+        }
+        match &entries[idx] {
+            crate::arena::Entry::Live { generation, value } if *generation == pid.generation => {
+                match &value.player {
+                    Player::Online(on) => {
+                        let name = String::from(on.data.profile.get_name());
+                        (Some(*on.data.profile.get_id().as_bytes()), name, false)
+                    }
+                    _ => (None, String::new(), false),
+                }
+            }
+            _ => (None, String::new(), false),
+        }
+    }
+
+    pub(crate) fn disconnect_online_player(
+        &mut self,
+        player: PlayerId,
+        reason: &str,
+        clock: Clock,
+        fx: &mut Vec<Effect>,
+    ) {
+        let Some(mut entry) = self.players.take(player) else {
+            return;
+        };
+        let vc = match &entry.player {
+            Player::Online(on) => Some((on.data.version, on.data.compression)),
+            _ => None,
+        };
+        let old_p = core::mem::replace(
+            &mut entry.player,
+            Player::Closing(Closing {
+                deadline_ms: u64::MAX,
+                was_online: None,
+            }),
+        );
+        let was_online = close_player_links(old_p, CloseMode::Graceful, fx);
+        self.registry.remove(player);
+        if let Some((v, comp)) = vc {
+            let next_p = close_with_disconnect(
+                player,
+                v,
+                Some(comp),
+                consts::disconnect_reason_kicked(v),
+                reason,
+                clock.mono_ms,
+                was_online,
+                fx,
+            );
+            entry.replace_player(next_p, fx);
+        } else {
+            fx.push(Effect::CloseClient { player });
+        }
+        self.players.put(player, entry);
+        self.sync_stats_and_motd(fx);
+    }
+
+    pub(crate) fn on_plugin_command(
+        &mut self,
+        clock: Clock,
+        cmd: PluginAdminCommand,
+        fx: &mut Vec<Effect>,
+    ) {
+        match cmd {
+            PluginAdminCommand::SendMessage { player, message } => {
+                if let Some(entry) = self.players.take(player) {
+                    if let Player::Online(ref on) = entry.player {
+                        let frame = encode::encode_text(on.data.version, message.as_str());
+                        send_client_one(player, Some(on.data.compression), frame, fx);
+                    }
+                    self.players.put(player, entry);
+                }
+            }
+            PluginAdminCommand::SendTitle {
+                player,
+                title,
+                subtitle,
+                fade_in,
+                stay,
+                fade_out,
+            } => {
+                if let Some(entry) = self.players.take(player) {
+                    if let Player::Online(ref on) = entry.player {
+                        let v = on.data.version;
+                        let comp = Some(on.data.compression);
+                        let mut frames: Vec<Vec<u8>> = Vec::with_capacity(3);
+                        frames.push(encode::encode_title_times(v, fade_in, stay, fade_out).into_vec());
+                        if !subtitle.is_empty() {
+                            frames.push(encode::encode_subtitle_text(v, subtitle.as_str()).into_vec());
+                        }
+                        frames.push(encode::encode_title_text(v, title.as_str()).into_vec());
+                        send_client_frames(player, comp, frames.as_slice(), fx);
+                    }
+                    self.players.put(player, entry);
+                }
+            }
+            PluginAdminCommand::SendActionBar { player, message } => {
+                if let Some(entry) = self.players.take(player) {
+                    if let Player::Online(ref on) = entry.player {
+                        let frame = encode::encode_action_bar(on.data.version, message.as_str());
+                        send_client_one(player, Some(on.data.compression), frame, fx);
+                    }
+                    self.players.put(player, entry);
+                }
+            }
+            PluginAdminCommand::DisconnectPlayer { player, reason } => {
+                self.disconnect_online_player(player, reason.as_str(), clock, fx);
+            }
+            PluginAdminCommand::SwitchPlayer { player, server } => {
+                self.start_switch_by_name(player, server.as_str(), clock, fx);
+            }
+            PluginAdminCommand::TransferToHost {
+                player,
+                host,
+                port,
+                reload_world,
+            } => {
+                if let Some(entry) = self.players.take(player) {
+                    if let Player::Online(ref on) = entry.player {
+                        let frame = encode::encode_transfer(
+                            on.data.version,
+                            host.as_str(),
+                            port,
+                            reload_world,
+                        );
+                        send_client_one(player, Some(on.data.compression), frame, fx);
+                    }
+                    self.players.put(player, entry);
+                }
+            }
+            PluginAdminCommand::ReconnectPlayer {
+                player,
+                target_server,
+            } => {
+                let resolved_target = match target_server {
+                    Some(s) if !s.is_empty() => Some(s),
+                    _ => {
+                        if let Some(entry) = self.players.take(player) {
+                            let cur = match &entry.player {
+                                Player::Online(on) => link_current_server(&on.link).map(String::from),
+                                _ => None,
+                            };
+                            self.players.put(player, entry);
+                            cur
+                        } else {
+                            None
+                        }
+                    }
+                };
+                if let Some(srv) = resolved_target {
+                    let _ = self.trigger_player_reconnect(player, srv, clock, fx);
+                }
+            }
+            PluginAdminCommand::RegisterServer { name, address } => {
+                let mut found = false;
+                let mut i: usize = 0;
+                'rs_u: while i < self.dynamic_servers.len() {
+                    if eq_ci(self.dynamic_servers[i].0.as_bytes(), name.as_bytes()) {
+                        self.dynamic_servers[i].1 = address.clone();
+                        found = true;
+                        break;
+                    }
+                    i += 1;
+                }
+                if !found {
+                    self.dynamic_servers.push((name, address));
+                }
+                self.refresh_command_inject_cache();
+            }
+            PluginAdminCommand::UnregisterServer { name } => {
+                let mut kept: Vec<(String, String)> = Vec::with_capacity(self.dynamic_servers.len());
+                let mut i: usize = 0;
+                'us_f: while i < self.dynamic_servers.len() {
+                    if !eq_ci(self.dynamic_servers[i].0.as_bytes(), name.as_bytes()) {
+                        kept.push(self.dynamic_servers[i].clone());
+                    }
+                    i += 1;
+                }
+                self.dynamic_servers = kept;
+                self.refresh_command_inject_cache();
+            }
+            PluginAdminCommand::SyncPluginCommands { commands } => {
+                self.plugin_commands = commands;
+                self.refresh_command_inject_cache();
+            }
+            PluginAdminCommand::SyncPlugins { plugins } => {
+                self.plugins = plugins;
+            }
+            PluginAdminCommand::PluginCommandReply {
+                player,
+                console_ticket,
+                handled: _,
+                lines,
+            } => {
+                if let Some(pid) = player {
+                    if let Some(entry) = self.players.take(pid) {
+                        if let Player::Online(ref on) = entry.player {
+                            let mut frames: Vec<Vec<u8>> = Vec::with_capacity(lines.len());
+                            let mut i: usize = 0;
+                            'pcr_l: while i < lines.len() {
+                                frames.push(
+                                    encode::encode_text(on.data.version, lines[i].as_str())
+                                        .into_vec(),
+                                );
+                                i += 1;
+                            }
+                            if !frames.is_empty() {
+                                send_client_frames(
+                                    pid,
+                                    Some(on.data.compression),
+                                    frames.as_slice(),
+                                    fx,
+                                );
+                            }
+                        }
+                        self.players.put(pid, entry);
+                    }
+                } else if let Some(ticket) = console_ticket {
+                    fx.push(Effect::Reply { ticket, lines });
+                }
+            }
+            PluginAdminCommand::SendPluginMessage {
+                player,
+                channel,
+                data,
+            } => {
+                if let Some(entry) = self.players.take(player) {
+                    if let Player::Online(ref on) = entry.player {
+                        let target = match on.link {
+                            Link::Linked { ref cur }
+                            | Link::Switching { ref cur, .. }
+                            | Link::Dark { ref cur, .. }
+                            | Link::AwaitingSpawn { ref cur, .. } => {
+                                if cur.plugin_msg_ready {
+                                    Some((cur.leg.id(), cur.compression))
+                                } else {
+                                    None
+                                }
+                            }
+                            Link::AwaitingPluginRoute { cur: Some(ref cur), .. } => {
+                                if cur.plugin_msg_ready {
+                                    Some((cur.leg.id(), cur.compression))
+                                } else {
+                                    None
+                                }
+                            }
+                            _ => None,
+                        };
+                        if let Some((leg_id, leg_comp)) = target {
+                            let frame =
+                                encode_plugin_message_frame(channel.as_str(), data.as_slice());
+                            send_leg_one(leg_id, leg_comp, frame, fx);
+                        }
+                    }
+                    self.players.put(player, entry);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn on_plugin_decision(
+        &mut self,
+        clock: Clock,
+        hook_id: PluginHookId,
+        decision: PluginDecision,
+        fx: &mut Vec<Effect>,
+    ) {
+        let mut cidx: Option<usize> = None;
+        let mut ci: usize = 0;
+        'pd_c: while ci < self.pending_console_hooks.len() {
+            if self.pending_console_hooks[ci].hook_id == hook_id {
+                cidx = Some(ci);
+                break;
+            }
+            ci += 1;
+        }
+        if let Some(idx) = cidx {
+            let item = self.pending_console_hooks.remove(idx);
+            match decision {
+                PluginDecision::CommandDenied => {
+                    fx.push(Effect::Reply {
+                        ticket: item.ticket,
+                        lines: Vec::new(),
+                    });
+                }
+                PluginDecision::CommandRewrite { command_line } => {
+                    self.execute_command_line(
+                        None,
+                        Some(item.ticket),
+                        command_line.as_str(),
+                        None,
+                        clock,
+                        fx,
+                    );
+                }
+                _ => {
+                    self.execute_command_line(
+                        None,
+                        Some(item.ticket),
+                        item.command_line.as_str(),
+                        None,
+                        clock,
+                        fx,
+                    );
+                }
+            }
+            return;
+        }
+
+        let rt_ms = self.read_timeout_ms();
+        let ids = self.players.ids();
+        let mut i: usize = 0;
+        'pd_p: while i < ids.len() {
+            let pid = ids[i];
+            if let Some(mut entry) = self.players.take(pid) {
+                let match_kind: u8 = match &entry.player {
+                    Player::AwaitingPluginPreLogin(ap) if ap.hook_id == hook_id => 1,
+                    Player::AwaitingPluginLogin(al) if al.hook_id == hook_id => 2,
+                    Player::Online(on) => match &on.link {
+                        Link::AwaitingPluginRoute { hook_id: rh, .. } if *rh == hook_id => 3,
+                        _ => {
+                            let mut has_act = false;
+                            let mut hi: usize = 0;
+                            'pd_ah: while hi < on.data.pending_hooks.len() {
+                                if on.data.pending_hooks[hi].hook_id == hook_id {
+                                    has_act = true;
+                                    break;
+                                }
+                                hi += 1;
+                            }
+                            if has_act { 4 } else { 0 }
+                        }
+                    },
+                    _ => 0,
+                };
+                if match_kind == 0 {
+                    self.players.put(pid, entry);
+                    i += 1;
+                    continue;
+                }
+                if match_kind == 1 {
+                    let old_p = core::mem::replace(
+                        &mut entry.player,
+                        Player::Closing(Closing {
+                            deadline_ms: u64::MAX,
+                            was_online: None,
+                        }),
+                    );
+                    match old_p {
+                        Player::AwaitingPluginPreLogin(ap) => {
+                            let job_id = self.next_compute_job;
+                            self.next_compute_job = self.next_compute_job.saturating_add(1);
+                            let cfg = LoginCfg {
+                                compression_threshold: self.config.get_compression_threshold(),
+                                compression_level: self.config.get_compression_level(),
+                                read_timeout_ms: rt_ms,
+                                max_decompressed: MAX_DECOMPRESSED,
+                                online_mode: self.online,
+                                server_key: &self.server_key,
+                            };
+                            let next_p = match decision {
+                                PluginDecision::PreLoginDenied { reason } => close_with_disconnect(
+                                    pid,
+                                    ap.version,
+                                    Some(ap.compression),
+                                    consts::disconnect_reason_not_authenticated(ap.version),
+                                    reason.as_str(),
+                                    clock.mono_ms,
+                                    None,
+                                    fx,
+                                ),
+                                PluginDecision::PreLoginForceOnline => match start_login_compute(
+                                    ap,
+                                    pid,
+                                    job_id,
+                                    true,
+                                    &cfg,
+                                    self.jwks.snapshot(),
+                                    &mut self.drbg,
+                                    clock.mono_ms,
+                                    clock.unix_s,
+                                    fx,
+                                ) {
+                                    LoginStep::Next(p) => p,
+                                    _ => Player::Closing(Closing {
+                                        deadline_ms: u64::MAX,
+                                        was_online: None,
+                                    }),
+                                },
+                                PluginDecision::PreLoginForceOffline => match start_login_compute(
+                                    ap,
+                                    pid,
+                                    job_id,
+                                    false,
+                                    &cfg,
+                                    self.jwks.snapshot(),
+                                    &mut self.drbg,
+                                    clock.mono_ms,
+                                    clock.unix_s,
+                                    fx,
+                                ) {
+                                    LoginStep::Next(p) => p,
+                                    _ => Player::Closing(Closing {
+                                        deadline_ms: u64::MAX,
+                                        was_online: None,
+                                    }),
+                                },
+                                _ => match start_login_compute(
+                                    ap,
+                                    pid,
+                                    job_id,
+                                    self.online,
+                                    &cfg,
+                                    self.jwks.snapshot(),
+                                    &mut self.drbg,
+                                    clock.mono_ms,
+                                    clock.unix_s,
+                                    fx,
+                                ) {
+                                    LoginStep::Next(p) => p,
+                                    _ => Player::Closing(Closing {
+                                        deadline_ms: u64::MAX,
+                                        was_online: None,
+                                    }),
+                                },
+                            };
+                            entry.replace_player(next_p, fx);
+                        }
+                        other => {
+                            let _ = close_player_links(other, CloseMode::Abort, fx);
+                        }
+                    }
+                    self.players.put(pid, entry);
+                    return;
+                }
+                if match_kind == 2 {
+                    let old_p = core::mem::replace(
+                        &mut entry.player,
+                        Player::Closing(Closing {
+                            deadline_ms: u64::MAX,
+                            was_online: None,
+                        }),
+                    );
+                    self.players.put(pid, entry);
+                    match old_p {
+                        Player::AwaitingPluginLogin(al) => {
+                            let mut ch = al.handshake;
+                            let route = al.route;
+                            match decision {
+                                PluginDecision::PostAuthChain {
+                                    allowed,
+                                    deny_reason,
+                                    modified_name,
+                                    permissions,
+                                    initial_server,
+                                    packs,
+                                } => {
+                                    if !allowed {
+                                        if let Some(mut e2) = self.players.take(pid) {
+                                            let next_p = close_with_disconnect(
+                                                pid,
+                                                ch.version,
+                                                Some(ch.compression),
+                                                consts::disconnect_reason_disconnected(ch.version),
+                                                deny_reason.as_str(),
+                                                clock.mono_ms,
+                                                None,
+                                                fx,
+                                            );
+                                            e2.replace_player(next_p, fx);
+                                            self.players.put(pid, e2);
+                                        }
+                                        return;
+                                    }
+                                    if let Some(new_name) = modified_name {
+                                        if !new_name.is_empty() {
+                                            ch.profile.name = new_name;
+                                        }
+                                    }
+                                    let chosen = match initial_server {
+                                        Some(srv) => match self.lookup_server_any(srv.as_str()) {
+                                            Some((t, tr)) if tr != Some(Transport::RakNet) => {
+                                                Some(t)
+                                            }
+                                            _ => None,
+                                        },
+                                        None => match al.default_server {
+                                            Some(srv) => match self.lookup_server_any(srv.as_str())
+                                            {
+                                                Some((t, tr)) if tr != Some(Transport::RakNet) => {
+                                                    Some(t)
+                                                }
+                                                _ => None,
+                                            },
+                                            None => None,
+                                        },
+                                    };
+                                    self.finish_login_connect(
+                                        pid,
+                                        ch,
+                                        route,
+                                        chosen,
+                                        permissions,
+                                        packs,
+                                        clock,
+                                        fx,
+                                    );
+                                }
+                                _ => {
+                                    let chosen = match al.default_server {
+                                        Some(srv) => match self.lookup_server_any(srv.as_str()) {
+                                            Some((t, tr)) if tr != Some(Transport::RakNet) => {
+                                                Some(t)
+                                            }
+                                            _ => None,
+                                        },
+                                        None => None,
+                                    };
+                                    self.finish_login_connect(
+                                        pid,
+                                        ch,
+                                        route,
+                                        chosen,
+                                        Vec::new(),
+                                        None,
+                                        clock,
+                                        fx,
+                                    );
+                                }
+                            }
+                        }
+                        other => {
+                            let _ = close_player_links(other, CloseMode::Abort, fx);
+                        }
+                    }
+                    return;
+                }
+                if match_kind == 3 {
+                    let old_p = core::mem::replace(
+                        &mut entry.player,
+                        Player::Closing(Closing {
+                            deadline_ms: u64::MAX,
+                            was_online: None,
+                        }),
+                    );
+                    match old_p {
+                        Player::Online(on) => {
+                            let Online { data, link } = on;
+                            match link {
+                                Link::AwaitingPluginRoute {
+                                    cur,
+                                    hook_id: _,
+                                    deadline_ms: _,
+                                    kind,
+                                } => {
+                                    let dummy_link = Link::AwaitingPluginRoute {
+                                        cur: None,
+                                        hook_id: PluginHookId(0),
+                                        deadline_ms: u64::MAX,
+                                        kind: RouteHookKind::ServerPreConnect {
+                                            target_server: String::new(),
+                                            is_initial: false,
+                                        },
+                                    };
+                                    entry.replace_player(
+                                        Player::Online(Online {
+                                            data,
+                                            link: dummy_link,
+                                        }),
+                                        fx,
+                                    );
+                                    self.players.put(pid, entry);
+                                    match kind {
+                                        RouteHookKind::ServerPreConnect {
+                                            target_server,
+                                            is_initial: _,
+                                        } => match decision {
+                                            PluginDecision::ServerPreConnect {
+                                                allowed,
+                                                target_server: new_target,
+                                                packs,
+                                            } => {
+                                                let dest = if new_target.is_empty() {
+                                                    target_server
+                                                } else {
+                                                    new_target
+                                                };
+                                                self.complete_server_pre_connect(
+                                                    pid, cur, allowed, dest, packs, clock, fx,
+                                                );
+                                            }
+                                            _ => {
+                                                self.complete_server_pre_connect(
+                                                    pid,
+                                                    cur,
+                                                    true,
+                                                    target_server,
+                                                    None,
+                                                    clock,
+                                                    fx,
+                                                );
+                                            }
+                                        },
+                                        RouteHookKind::KickedFromServer {
+                                            server,
+                                            reason,
+                                            kicked,
+                                            was_current,
+                                        } => {
+                                            let fail = BackendFail {
+                                                server,
+                                                reason,
+                                                kicked,
+                                                was_current,
+                                            };
+                                            self.complete_kicked_decision(
+                                                pid, cur, decision, fail, clock, fx,
+                                            );
+                                        }
+                                        RouteHookKind::PlayerTransfer {
+                                            host,
+                                            port,
+                                            raw_frame,
+                                        } => {
+                                            self.complete_player_transfer(
+                                                pid,
+                                                cur,
+                                                Some(decision),
+                                                host,
+                                                port,
+                                                raw_frame,
+                                                clock,
+                                                fx,
+                                            );
+                                        }
+                                        RouteHookKind::SwitchIncompatible {
+                                            target_server,
+                                            reasons: _,
+                                            can_stay,
+                                            default_reason,
+                                            default_reconnect,
+                                        } => match decision {
+                                            PluginDecision::SwitchIncompatible {
+                                                reconnect,
+                                                message,
+                                            } => {
+                                                self.complete_switch_incompatibility(
+                                                    pid,
+                                                    cur,
+                                                    target_server,
+                                                    can_stay,
+                                                    reconnect,
+                                                    message,
+                                                    default_reason,
+                                                    clock,
+                                                    fx,
+                                                );
+                                            }
+                                            _ => {
+                                                self.complete_switch_incompatibility(
+                                                    pid,
+                                                    cur,
+                                                    target_server,
+                                                    can_stay,
+                                                    default_reconnect,
+                                                    None,
+                                                    default_reason,
+                                                    clock,
+                                                    fx,
+                                                );
+                                            }
+                                        },
+                                    }
+                                    return;
+                                }
+                                other_link => {
+                                    entry.replace_player(
+                                        Player::Online(Online {
+                                            data,
+                                            link: other_link,
+                                        }),
+                                        fx,
+                                    );
+                                }
+                            }
+                        }
+                        other => {
+                            let _ = close_player_links(other, CloseMode::Abort, fx);
+                        }
+                    }
+                    self.players.put(pid, entry);
+                    return;
+                }
+                if match_kind == 4 {
+                    let mut removed: Option<PendingActionHook> = None;
+                    if let Player::Online(ref mut on) = entry.player {
+                        let mut hi: usize = 0;
+                        'pd_rm: while hi < on.data.pending_hooks.len() {
+                            if on.data.pending_hooks[hi].hook_id == hook_id {
+                                removed = Some(on.data.pending_hooks.remove(hi));
+                                break;
+                            }
+                            hi += 1;
+                        }
+                    }
+                    self.players.put(pid, entry);
+                    if let Some(act) = removed {
+                        match act.kind {
+                            PendingActionKind::Command {
+                                raw_frame,
+                                command_line,
+                            } => match decision {
+                                PluginDecision::CommandDenied => {}
+                                PluginDecision::CommandForwardToServer => {
+                                    if let Some(mut e2) = self.players.take(pid) {
+                                        if let Player::Online(ref mut on) = e2.player {
+                                            let mut one = Vec::with_capacity(1);
+                                            one.push(raw_frame);
+                                            deliver_client_frames(on, &[], one, false, fx);
+                                        }
+                                        self.players.put(pid, e2);
+                                    }
+                                }
+                                PluginDecision::CommandRewrite {
+                                    command_line: new_line,
+                                } => {
+                                    let rewritten = match self.players.take(pid) {
+                                        Some(e2) => {
+                                            let rw = match &e2.player {
+                                                Player::Online(on) => encode::splice_command_request(
+                                                    on.data.version,
+                                                    raw_frame.as_slice(),
+                                                    new_line.as_str(),
+                                                )
+                                                .map(|b| b.into_vec()),
+                                                _ => None,
+                                            };
+                                            self.players.put(pid, e2);
+                                            rw.unwrap_or(raw_frame)
+                                        }
+                                        None => raw_frame,
+                                    };
+                                    self.execute_command_line(
+                                        Some(pid),
+                                        None,
+                                        new_line.as_str(),
+                                        Some(rewritten),
+                                        clock,
+                                        fx,
+                                    );
+                                }
+                                _ => {
+                                    self.execute_command_line(
+                                        Some(pid),
+                                        None,
+                                        command_line.as_str(),
+                                        Some(raw_frame),
+                                        clock,
+                                        fx,
+                                    );
+                                }
+                            },
+                            PendingActionKind::Chat { raw_frame, sender } => match decision {
+                                PluginDecision::ChatDenied => {}
+                                PluginDecision::ChatAllowed { message } => {
+                                    if let Some(mut e2) = self.players.take(pid) {
+                                        if let Player::Online(ref mut on) = e2.player {
+                                            let frame = if message.is_empty() {
+                                                raw_frame
+                                            } else {
+                                                encode::encode_client_chat_text(
+                                                    on.data.version,
+                                                    sender.as_str(),
+                                                    message.as_str(),
+                                                )
+                                                .into_vec()
+                                            };
+                                            let mut one = Vec::with_capacity(1);
+                                            one.push(frame);
+                                            deliver_client_frames(on, &[], one, false, fx);
+                                        }
+                                        self.players.put(pid, e2);
+                                    }
+                                }
+                                _ => {
+                                    if let Some(mut e2) = self.players.take(pid) {
+                                        if let Player::Online(ref mut on) = e2.player {
+                                            let mut one = Vec::with_capacity(1);
+                                            one.push(raw_frame);
+                                            deliver_client_frames(on, &[], one, false, fx);
+                                        }
+                                        self.players.put(pid, e2);
+                                    }
+                                }
+                            },
+                        }
+                    }
+                    return;
+                }
+                self.players.put(pid, entry);
+            }
+            i += 1;
+        }
+    }
+
+    pub(crate) fn tick_pending_console_hooks(&mut self, clock: Clock, fx: &mut Vec<Effect>) {
+        let now = clock.mono_ms;
+        let old = core::mem::replace(&mut self.pending_console_hooks, Vec::new());
+        let mut kept: Vec<PendingConsoleHook> = Vec::with_capacity(old.len());
+        let mut expired: Vec<PendingConsoleHook> = Vec::new();
+        let mut i: usize = 0;
+        'tpc_f: while i < old.len() {
+            if now >= old[i].deadline_ms {
+                expired.push(old[i].clone());
+            } else {
+                kept.push(old[i].clone());
+            }
+            i += 1;
+        }
+        self.pending_console_hooks = kept;
+        let mut j: usize = 0;
+        'tpc_e: while j < expired.len() {
+            self.execute_command_line(
+                None,
+                Some(expired[j].ticket),
+                expired[j].command_line.as_str(),
+                None,
+                clock,
+                fx,
+            );
+            j += 1;
+        }
+    }
+
+    pub(crate) fn drain_expired_player_action_hooks(
+        &mut self,
+        player: PlayerId,
+        clock: Clock,
+        fx: &mut Vec<Effect>,
+    ) {
+        let now = clock.mono_ms;
+        let mut expired: Vec<PendingActionHook> = Vec::new();
+        if let Some(mut entry) = self.players.take(player) {
+            if let Player::Online(ref mut on) = entry.player {
+                if !on.data.pending_hooks.is_empty() {
+                    let old = core::mem::replace(&mut on.data.pending_hooks, Vec::new());
+                    let mut kept: Vec<PendingActionHook> = Vec::with_capacity(old.len());
+                    let mut i: usize = 0;
+                    'dpah_f: while i < old.len() {
+                        if now >= old[i].deadline_ms {
+                            expired.push(old[i].clone());
+                        } else {
+                            kept.push(old[i].clone());
+                        }
+                        i += 1;
+                    }
+                    on.data.pending_hooks = kept;
+                }
+            }
+            self.players.put(player, entry);
+        }
+        let mut j: usize = 0;
+        'dpah_e: while j < expired.len() {
+            match &expired[j].kind {
+                PendingActionKind::Command {
+                    raw_frame,
+                    command_line,
+                } => {
+                    self.execute_command_line(
+                        Some(player),
+                        None,
+                        command_line.as_str(),
+                        Some(raw_frame.clone()),
+                        clock,
+                        fx,
+                    );
+                }
+                PendingActionKind::Chat {
+                    raw_frame,
+                    sender: _,
+                } => {
+                    if let Some(mut e2) = self.players.take(player) {
+                        if let Player::Online(ref mut on) = e2.player {
+                            let mut one = Vec::with_capacity(1);
+                            one.push(raw_frame.clone());
+                            deliver_client_frames(on, &[], one, false, fx);
+                        }
+                        self.players.put(player, e2);
+                    }
+                }
+            }
+            j += 1;
+        }
+    }
+
+    pub(crate) fn on_console_with_hooks(
+        &mut self,
+        clock: Clock,
+        ticket: u64,
+        line: String,
+        fx: &mut Vec<Effect>,
+    ) {
+        if self.config.is_log_command_executions() {
+            let mut m = String::from("CONSOLE -> executed command /");
+            m.push_str(line.as_str());
+            Kernel::log_msg(fx, Level::Info, LoggerName::CommandManager, m);
+        }
+        if (self.last_hook_mask & HOOK_COMMAND_EXECUTE) != 0 && self.pending_console_hooks.len() < 64
+        {
+            let hook_id = self.alloc_hook_id();
+            let dl = clock.mono_ms.saturating_add(self.command_timeout_ms());
+            let is_proxy_command = self.is_proxy_command_line(None, line.as_str());
+            self.pending_console_hooks.push(PendingConsoleHook {
+                hook_id,
+                ticket,
+                command_line: line.clone(),
+                deadline_ms: dl,
+            });
+            fx.push(Effect::EmitPluginHook {
+                hook_id,
+                deadline_ms: dl,
+                event: PluginHookEvent::CommandExecute {
+                    player: None,
+                    console_ticket: Some(ticket),
+                    uuid: None,
+                    username: String::from("CONSOLE"),
+                    command_line: line,
+                    is_proxy_command,
+                },
+            });
+            return;
+        }
+        self.execute_command_line(None, Some(ticket), line.as_str(), None, clock, fx);
+    }
+}

@@ -1,0 +1,712 @@
+from Prim.Native.Nat use bit_and, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.endgate_crypto.specs.Bigint use fe256_val, fe384_val, u256_val, u384_val
+from native.Bool use eqb, ltb
+from native.List use get_or
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+
+pub data AffineNat : Type 0 where
+  AffInf : AffineNat
+  AffPt : ℕ → ℕ → AffineNat
+
+pub record JacNat : Type 0 where
+  pub x : ℕ
+  pub y : ℕ
+  pub z : ℕ
+  pub is_inf : Bool
+
+abbrev pub jac_inf_nat : JacNat
+jac_inf_nat = record { x = 0; y = 0; z = 0; is_inf = true }
+
+abbrev pub jac_from_xy_nat : ℕ → ℕ → JacNat
+jac_from_xy_nat x y = record { x = x; y = y; z = 1; is_inf = false }
+
+abbrev pub jac_tbl_at : List JacNat → ℕ → JacNat
+jac_tbl_at tbl idx = get_or tbl idx jac_inf_nat
+
+abbrev pub p256_p_limbs : List ℕ
+p256_p_limbs = [ 0xffffffffffffffff, 0x00000000ffffffff, 0x0000000000000000, 0xffffffff00000001 ]
+
+abbrev pub p256_n_limbs : List ℕ
+p256_n_limbs = [ 0xf3b9cac2fc632551, 0xbce6faada7179e84, 0xffffffffffffffff, 0xffffffff00000000 ]
+
+abbrev pub p256_b_limbs : List ℕ
+p256_b_limbs = [ 0x3bce3c3e27d2604b, 0x651d06b0cc53b0f6, 0xb3ebbd55769886bc, 0x5ac635d8aa3a93e7 ]
+
+abbrev pub p256_gx_limbs : List ℕ
+p256_gx_limbs = [ 0xf4a13945d898c296, 0x77037d812deb33a0, 0xf8bce6e563a440f2, 0x6b17d1f2e12c4247 ]
+
+abbrev pub p256_gy_limbs : List ℕ
+p256_gy_limbs = [ 0xcbb6406837bf51f5, 0x2bce33576b315ece, 0x8ee7eb4a7c0f9e16, 0x4fe342e2fe1a7f9b ]
+
+abbrev pub p256_p : ℕ
+p256_p = u256_val p256_p_limbs
+
+abbrev pub p256_n : ℕ
+p256_n = u256_val p256_n_limbs
+
+abbrev pub p256_b : ℕ
+p256_b = u256_val p256_b_limbs
+
+abbrev pub p256_gx : ℕ
+p256_gx = u256_val p256_gx_limbs
+
+abbrev pub p256_gy : ℕ
+p256_gy = u256_val p256_gy_limbs
+
+abbrev pub p384_p_limbs : List ℕ
+p384_p_limbs = [
+  0x00000000ffffffff, 0xffffffff00000000, 0xfffffffffffffffe,
+  0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff
+]
+
+abbrev pub p384_n_limbs : List ℕ
+p384_n_limbs = [
+  0xecec196accc52973, 0x581a0db248b0a77a, 0xc7634d81f4372ddf,
+  0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff
+]
+
+abbrev pub p384_b_limbs : List ℕ
+p384_b_limbs = [
+  0x2a85c8edd3ec2aef, 0xc656398d8a2ed19d, 0x0314088f5013875a,
+  0x181d9c6efe814112, 0x988e056be3f82d19, 0xb3312fa7e23ee7e4
+]
+
+abbrev pub p384_gx_limbs : List ℕ
+p384_gx_limbs = [
+  0x3a545e3872760ab7, 0x5502f25dbf55296c, 0x59f741e082542a38,
+  0x6e1d3b628ba79b98, 0x8eb1c71ef320ad74, 0xaa87ca22be8b0537
+]
+
+abbrev pub p384_gy_limbs : List ℕ
+p384_gy_limbs = [
+  0x7a431d7c90ea0e5f, 0x0a60b1ce1d7e819d, 0xe9da3113b5f0b8c0,
+  0xf8f41dbd289a147c, 0x5d9e98bf9292dc29, 0x3617de4a96262c6f
+]
+
+abbrev pub p384_p : ℕ
+p384_p = u384_val p384_p_limbs
+
+abbrev pub p384_n : ℕ
+p384_n = u384_val p384_n_limbs
+
+abbrev pub p384_b : ℕ
+p384_b = u384_val p384_b_limbs
+
+abbrev pub p384_gx : ℕ
+p384_gx = u384_val p384_gx_limbs
+
+abbrev pub p384_gy : ℕ
+p384_gy = u384_val p384_gy_limbs
+
+unfoldable pub all_u256_lt : ℕ → List (List ℕ) → Bool
+all_u256_lt _ [] = true
+all_u256_lt p (x ∷ xs) = ltb (u256_val x) p && all_u256_lt p xs
+
+unfoldable pub all_u384_lt : ℕ → List (List ℕ) → Bool
+all_u384_lt _ [] = true
+all_u384_lt p (x ∷ xs) = ltb (u384_val x) p && all_u384_lt p xs
+
+unfoldable pub p256_g_win15_x : List (List ℕ)
+p256_g_win15_x = [
+  [ 0x79e730d418a9143c, 0x75ba95fc5fedb601, 0x79fb732b77622510, 0x18905f76a53755c6 ],
+  [ 0x850046d410ddd64d, 0xaa6ae3c1a433827d, 0x732205038d1490d9, 0xf6bb32e43dcf3a3b ],
+  [ 0xffac3f904eebc127, 0xb027f84a087d81fb, 0x66ad77dd87cbbc98, 0x26936a3fb6ff747e ],
+  [ 0x74b0b50d46918dcc, 0x4650a6edc623c173, 0x0cdaacace8100af2, 0x577362f541b0176b ],
+  [ 0xbe1b8aaec45c61f5, 0x90ec649a94b9537d, 0x941cb5aad076c20c, 0xc9079605890523c8 ],
+  [ 0x403947373e77664a, 0x55ae744f346cee3e, 0xd50a961a5b17a3ad, 0x13074b5954213673 ],
+  [ 0x0746354ea0173b4f, 0x2bd20213d23c00f7, 0xf43eaab50c23bb08, 0x13ba5119c3123e03 ],
+  [ 0x27f14cd19499a78f, 0x462ab5c56f9b3455, 0x8f90f02af02cfc6b, 0xb763891eb265230d ],
+  [ 0x75c96e8f264e20e8, 0xabe6bfed59a7a841, 0x2cc09c0444c8eb00, 0xe05b3080f0c4e16b ],
+  [ 0x2c18dbd19dc21ec8, 0x98f9868a0fcf8139, 0x737d2cd648250b49, 0xcc61c94724b3428f ],
+  [ 0xea7d260a6245e404, 0x9de407956e7fdfe0, 0x1ff3a4158dac1ab5, 0x3e7090f1649c9073 ],
+  [ 0x04b71aa7d2697768, 0xabdedef5ca345a33, 0x2409d29dee37385e, 0x4ee1df77cb83e156 ],
+  [ 0xccc425634b2ed709, 0x0e356769856fd30d, 0xbcbcd43f559e9811, 0x738477ac5395b759 ],
+  [ 0xa242a35bb0cf664a, 0x126e48f77f9707e3, 0x1717bf54c6832660, 0xfaae7332fd12c72e ],
+  [ 0x72bcd8b7bc60055b, 0x03cc23ee56e27e4b, 0xee337424e4819370, 0xe2aa0e430ad3da09 ]
+]
+
+unfoldable pub p256_g_win15_y : List (List ℕ)
+p256_g_win15_y = [
+  [ 0xddf25357ce95560a, 0x8b4ab8e4ba19e45c, 0xd2e88688dd21f325, 0x8571ff1825885d85 ],
+  [ 0x2f3648d361bee1a5, 0x152cd7cbeb236ff8, 0x19a8fb0e92042dbe, 0x78c577510a5b8a3b ],
+  [ 0xb04c5c1fc983a7eb, 0x583e47ad0861fe1a, 0x788208311a2ee98e, 0xd5f06a29e587cc07 ],
+  [ 0x2d96f24ce4cbaba6, 0x17628471fad6f447, 0x6b6c36dee5ddd22e, 0x84b14c394c5ab863 ],
+  [ 0xeb309b4ae7ba4f10, 0x73c568efe5eb882b, 0x3540a9877e7a1f68, 0x73a076bb2dd1e916 ],
+  [ 0x93d36220d377e44b, 0x299c2b53adff14b5, 0xf424d44cef639f11, 0xa4c9916d4a07f75f ],
+  [ 0x2847d0303f5b9d4d, 0x6742f2f25da67bdd, 0xef933bdc77c94195, 0xeaedd9156e240867 ],
+  [ 0xf59da3a9532d4977, 0x21e3327dcf9eba15, 0x123c7b84be60bbf0, 0x56ec12f27706df76 ],
+  [ 0x1eb7777aa45f3314, 0x56af7bedce5d45e3, 0x2b6e019a88b12f1a, 0x086659cdfd835f9b ],
+  [ 0x0c2b407880dd9e76, 0xc43a8991383fbe08, 0x5f7d2d65779be5d2, 0x78719a54eb3b4ab5 ],
+  [ 0x1a7685612b944e88, 0x250f939ee57f61c8, 0x0c0daa891ead643d, 0x68930023e125b88e ],
+  [ 0x0cac12d91cbb5b43, 0x170ed2f6ca895637, 0x28228cfa8ade6d66, 0x7ff57c9553238aca ],
+  [ 0x35752b90c00ee17f, 0x68748390742ed2e3, 0x7cd06422bd1f5bc1, 0xfbc08769c9e7b797 ],
+  [ 0x27b52db7995d586b, 0xbe29569e832237c2, 0xe8e4193e2a65e7db, 0x152706dc2eaa1bbb ],
+  [ 0x40b8524f6383c45d, 0xd766355442a41b25, 0x64efa6de778a4797, 0x2042170a7079adf4 ]
+]
+
+unfoldable pub p256_comb_x : List (List ℕ)
+p256_comb_x = [
+  [ 0x79e730d418a9143c, 0x75ba95fc5fedb601, 0x79fb732b77622510, 0x18905f76a53755c6 ],
+  [ 0x4f922fc516a0d2bb, 0x0d5cc16c1a623499, 0x9241cf3a57c62c8b, 0x2f5e6961fd1b667f ],
+  [ 0x9e566847e137bbbc, 0xe434469e8a6a0bec, 0xb1c4276179d73463, 0x5abe0285133d0015 ],
+  [ 0x62a8c244bfe20925, 0x91c19ac38fdce867, 0x5a96a5d5dd387063, 0x61d587d421d324f6 ],
+  [ 0x1c891f2b2cb19ffd, 0x01ba8d5bb1923c23, 0xb6d03d678ac5ca8e, 0x586eb04c1f13bedc ],
+  [ 0x62577734d2b533d5, 0x673b8af6a1bdddc0, 0x577e7c9aa79ec293, 0xbb6de651c3b266b1 ],
+  [ 0xbd6a38e11ae5aa1c, 0xb8b7652b49e73658, 0x0b130014ee5f87ed, 0x9d0f27b2aeebffcd ],
+  [ 0x56f8410ef4f8b16a, 0x97241afec47b266a, 0x0a406b8e6d9c87c1, 0x803f3e02cd42ab1b ],
+  [ 0x846a56f2c379ab34, 0xa8ee068b841df8d1, 0x20314459176c68ef, 0xf1af32d5915f1f30 ],
+  [ 0xed93e225d5be5a2b, 0x6fe799835934f3c6, 0x4314092622626ffc, 0x50bbb4d97990216a ],
+  [ 0xfc68b5c59b391593, 0xc385f5a2598270fc, 0x7144f3aad19adcbb, 0xdd55899983fbae0c ],
+  [ 0x5fe14bfe80ec21fe, 0xf6ce116ac255be82, 0x98bc5a072f4a5d67, 0xfad27148db7e63af ],
+  [ 0x1e9ecc49a56c0dd7, 0xa5cffcd846086c74, 0x8f7a1408f505aece, 0xb37b85c0bef0c47e ],
+  [ 0x0a1c729495c8f8be, 0x2961c4803bf362bf, 0x9e418403df63d4ac, 0xc109f9cb91ece900 ],
+  [ 0x0d5ae35642913074, 0x55491b2748a542b1, 0x469ca665b310732a, 0x29591d525f1a4cc1 ],
+  [ 0x0f0165fce3779ee3, 0xe00e7f9dbd495d9e, 0x1fa4efa220284e7a, 0x4564bade47ac6219 ],
+  [ 0xe4050f1cf1c367ca, 0x9bc85a9bc90fbc7d, 0xa373c4a2e1a11032, 0xb64232b7ad0393a9 ],
+  [ 0xf74b5ee5b65659b6, 0x58d272060de651de, 0x9a06f93c58635522, 0x1741dc84b51b7153 ],
+  [ 0x80531fe1c63c4962, 0x50541e89981fdb25, 0xdc1291a1fd4c2b6b, 0xc0693a17a6df4fca ],
+  [ 0x9da036629673d875, 0x47c5ce723335f166, 0x24e892e354e58c2d, 0x07228f0138845a00 ],
+  [ 0x19b3edb45e6b555b, 0x958c797efd18da56, 0x22dd3354e98f9273, 0x8421223409cb54d9 ],
+  [ 0xe4de6bd8583f402b, 0xede94383b3481fdb, 0x924056d748d08e35, 0x8e349069eabd2ecc ],
+  [ 0x75d9bc15adf7cccf, 0x81a3e5d6dfa1e1b0, 0x8c39e444249bc17e, 0xf37dccb28ea7fd43 ],
+  [ 0x7b2c19d8444a73f6, 0xc88f4ce46feee88a, 0x9a1f7a70d431d8d2, 0xae042119c1b25749 ],
+  [ 0xc660550e732325c7, 0xd4d12681e3fe0994, 0xffcfe8edecfd8b7c, 0x858b5225308e65b4 ],
+  [ 0x46c063953c52ebb9, 0x7333d509d02f1e43, 0x2d6b41fdb79ca51f, 0xb3b3d1dd23817a73 ],
+  [ 0x8cb0c4ac5fca6ff1, 0x9da506c24b607037, 0x46e892ab0db25734, 0x115fd8dedffb31b0 ],
+  [ 0x078a14ba418ef20c, 0x6a4cd780824ba43d, 0xe7447778c442ac87, 0x1c472acad8bba232 ],
+  [ 0xe96e5c936eff12e1, 0x0abcc1da25e31583, 0xc844e8ccdc95f5f9, 0x5a886b1b301f27cf ],
+  [ 0x85ff4f350fea91e5, 0x32954682af91bda6, 0xfe1f173d8eeaafca, 0x5badab632da4161b ],
+  [ 0x202886024147519a, 0xd0981eac26b372f0, 0xa9d4a7caa785ebc8, 0xd953c50ddbdf58e9 ],
+  [ 0x4fe7ee31b0e63d34, 0xf4600572a9e54fab, 0xc0493334d5e7b5a4, 0x8589fb9206d54831 ],
+  [ 0xabbaa0c03b89da99, 0xa6f2d79eb8284022, 0x27847862b81c05e8, 0x337a4b5905e54d63 ],
+  [ 0xd433e50f6d3549cf, 0x6f33696ffacd665e, 0x695bfdacce11fcb4, 0x810ee252af7c9860 ],
+  [ 0xce1f69bbe83f7669, 0x09f8ae8272877d6b, 0x9548ae543244278d, 0x207755dee3c2c19c ],
+  [ 0xef0f469ef49a3154, 0x3e85a5956e2b2e9a, 0x45aaec1eaa924a9c, 0xaa12dfc8a09e4719 ],
+  [ 0xe1e421e1a47153f0, 0xb86c3b79920418c9, 0x93bdce87705d7672, 0xf25ae793cab79a77 ],
+  [ 0xe3417bc035d0b34a, 0x440b386b8327c0a7, 0x8fb7262dac0362d1, 0x2c41114ce0cdf943 ],
+  [ 0x0f121b41bc0a67d2, 0x62d4760a444d248a, 0x0e044f1d659b4737, 0x08fde365250bb4a8 ],
+  [ 0x0a0122b5178a876b, 0x51ff96ff085104b4, 0x050b31ab14f29f76, 0x84abb28b5f87d4e6 ],
+  [ 0xc2965ecc9aeb596d, 0x01ea03e7023c92b4, 0x4704b4b62e013961, 0x0ca8fd3f905ea367 ],
+  [ 0x231c210e15339848, 0xe87a28e870778c8d, 0x9d1de6616956e170, 0x4ac3c9382bb09c0b ],
+  [ 0x3685954b8c31c31d, 0x68533d005bf21a0c, 0x0bd7626e75c79ec9, 0xca17754742c69d54 ],
+  [ 0xce37ab11b43ea1db, 0x0a7ff1a95259d292, 0x851b02218f84f186, 0xa7222beadefaad13 ],
+  [ 0x2d8daefd79ec1a0f, 0x3bbcd6fdceb39c97, 0xf5575ffc58f61a95, 0xdbd986c4adf7b420 ],
+  [ 0xcc7a64880a750c0f, 0x39bacfe34e548e83, 0x3d418c760c110f05, 0x3e4daa4cb1f11588 ],
+  [ 0x8ce9b6bfc360e25a, 0xe6425195075a1a78, 0x9dc756a8481732f4, 0x83c0440f5432b57a ],
+  [ 0x4516b5b8b7881c8b, 0xcfe743c69a5825b4, 0x3d5b8b06c24e3024, 0x31c1a413cf8c9326 ],
+  [ 0xb81d783e979f3925, 0x1efd130aaf4c89a7, 0x525c2144fd1bf7fa, 0x4b2969041b265a9e ],
+  [ 0x396b8d047025aa01, 0xa98b2ce9e23e9595, 0x9769e7c820bb29f4, 0x23778ebb201a51a5 ],
+  [ 0x39a3bd51f67a99fa, 0x63441f7cba72c87f, 0xcc3fc76f745125ca, 0x670e00c69c686d78 ],
+  [ 0x907c4f80ec245c99, 0xa8943d3316273128, 0x8984e2cb2e233ae1, 0x655a4dda794c6256 ],
+  [ 0x1083e2ea1f095615, 0x0a28ad7714e68c33, 0x6bfc02523d8818be, 0xb585113af35850cd ],
+  [ 0x222c4a8a10fb29b2, 0x5508658630b7eb36, 0x22d15c091ee898a1, 0xb4a70d45854090de ],
+  [ 0x3067f7937eafb650, 0xe37dfbf43bf2a0cb, 0xe6b8e19a8c3ac824, 0x8c4930bfa05e8b4b ],
+  [ 0x9bdfc7a96c5f67d0, 0x64a44be0986471a7, 0x7f12c705b721aca9, 0xcc2f523cd760d701 ],
+  [ 0x3857f5c48ee50f1e, 0xf8f801d209a578e4, 0xbe6c89fdf20f170e, 0x5ba08b2fabcf2fa9 ],
+  [ 0x18288cfe6a658c2b, 0xe9eaef2d0b3d9e91, 0x58f2023f9ae474f2, 0x0bdae4b1bcf34170 ],
+  [ 0x58b1117cb4998e4b, 0xa2ccc539ee2b2e32, 0x5d1033e8127f3f60, 0x6958923bbbc4b91d ],
+  [ 0x8de0880532237e81, 0xf43684ec874dfaee, 0xfdba26b988bef633, 0xac2994045d2a9c91 ]
+]
+
+unfoldable pub p256_comb_y : List (List ℕ)
+p256_comb_y = [
+  [ 0xddf25357ce95560a, 0x8b4ab8e4ba19e45c, 0xd2e88688dd21f325, 0x8571ff1825885d85 ],
+  [ 0x5c15c70bf5a01797, 0x3d20b44d60956192, 0x04911b37071fdb52, 0xf648f9168d6f0f7b ],
+  [ 0x92aa837cc04c7dab, 0x573d9f4c43260c07, 0x0c93156278e6cc37, 0x94bb725b6b6f7383 ],
+  [ 0xe87673a2a37173ea, 0x2384800853778b65, 0x10f8441e05bab43e, 0xfa11fe124621efbe ],
+  [ 0x0c35c6e527e8ed09, 0x1e81a33c1819ede2, 0x278fd6c056c652fa, 0x19d5ac0870864f11 ],
+  [ 0xe7e9303ab65259b3, 0xd6a0afd3d03a7480, 0xc5ac83d19b3cfc27, 0x60b4619a5d18b99b ],
+  [ 0xca9246317a730a55, 0x9c955b2fddbbc83a, 0x07c1dfe0ac019a71, 0x244a566d356ec48d ],
+  [ 0x7f0309a804dbec69, 0xa83b85f73bbad05f, 0xc6097273ad8e197f, 0xc097440e5067adc1 ],
+  [ 0x99c375315d75bd50, 0x837cffbaf72f67bc, 0x0613a41848d7723f, 0x23d0f130e2d41c8b ],
+  [ 0x378191c6e57ec63e, 0x65422c40181dcdb2, 0x41a8099b0236e0f6, 0x2b10011801fe49c3 ],
+  [ 0x93b88b8e74b82ff4, 0xd2e03c4071e734c9, 0x9a7a9eaf43c0322a, 0xe6e4c551149d6041 ],
+  [ 0x90c0b6ac29ab05b3, 0x37a9a83c4e251ae6, 0x0a7dc875c2aade7d, 0x77387de39f0e1a84 ],
+  [ 0x3596b6e4cc0e6a8f, 0xfd6d4bbf6b388f23, 0xaba453fac39cef4e, 0x9c135ac8f9f628d5 ],
+  [ 0xc2d095d058945705, 0xb9083d96ddeb85c0, 0x84692b8d7a40449b, 0x9bc3344f2eee1ee1 ],
+  [ 0xe76f5b6bb84f983f, 0xbe7eef419f5f84e1, 0x1200d49680baa189, 0x6376551f18ef332c ],
+  [ 0x90e6312ac4708e8e, 0x4f5725fba71e9adf, 0xe95f55ae3d684b9f, 0x47f7ccb11e94b415 ],
+  [ 0xf5577eb0167dad29, 0x1604f30194b78ab2, 0x0baa94afe829348b, 0x77fbd8dd41654342 ],
+  [ 0xd74e2f485e3b1cf2, 0x71f6a8e9f2886a41, 0x0f719872034d98f3, 0xee792e37bca289a6 ],
+  [ 0xb2c4604e0117f203, 0x245f19630a99b8d0, 0xaedc20aac6212c44, 0xb1ed4e56520f52a8 ],
+  [ 0xff9f34a22f8855a7, 0xf7d6d205c4e307fc, 0xbcd425e23455bb93, 0xd7cbb02c6d96414f ],
+  [ 0xe39ca71d7a6402ba, 0x822d787c9378f1de, 0xaaf852d02beaa75d, 0xd8af72b4510fc33a ],
+  [ 0x7b33363ce0d67374, 0x70e419452d8c05eb, 0xb78a5b3582d2ba0a, 0x8490d830e005d3e7 ],
+  [ 0xda654873907fba12, 0x35daa6da4a372904, 0x0564cfc66283a6c5, 0xd09fa4f64a9395bf ],
+  [ 0x467b64ce45b9ddf1, 0x45df2010689f927b, 0xc874c67101d12b64, 0xc4aca24dd4df95fe ],
+  [ 0x9523f8b4dc162423, 0x89507a8024271a6b, 0xb4d2eaf6658d58c5, 0x80e7ba28b9c205ed ],
+  [ 0x1fdeddb41cf976a4, 0x4be0fc0f97b7bac8, 0x1e638fd1a784d816, 0xfa4eaf60e439bf08 ],
+  [ 0xd9135992c90eaaae, 0xb41eeaa6eebf8578, 0xcb24be1e7a389c05, 0x29971d57b1809587 ],
+  [ 0xb45c362f44237888, 0x7b2c167684ef1c00, 0x1e9f3c994500185c, 0x8122fdd0cfb13db4 ],
+  [ 0x845d7086b7b385f0, 0x8d1c658c05090238, 0xcdd1b2a62c07960b, 0xef902dccee151588 ],
+  [ 0x2107bc51bf84e659, 0xf4368698ad86caa0, 0x84ad8cf46e9fbe0e, 0xf7f134adb45a2551 ],
+  [ 0x9d6361ccfd590f8f, 0x72e9626b44e6c917, 0x7fd9611022eb64cf, 0x863ebb7e9eb288f3 ],
+  [ 0xaa70f5cc6583553a, 0x0879094ae25649e5, 0xcc90450710044652, 0xebb0696d02541c4f ],
+  [ 0x3c67500d21f7794a, 0x207005b77d6d7f61, 0x0a5a378104cfd6e8, 0x0d65e0d5f4c2fbd6 ],
+  [ 0x65450fe17159bb2c, 0xf7dfbebe758b357b, 0x2b057e74d69fea72, 0xd485717a92731745 ],
+  [ 0x87bd61d96fef1945, 0x18813cefb12d28c3, 0x9fbcd1d672df64aa, 0x48dc5ee57154b00d ],
+  [ 0x26f272274df69f1d, 0xe0e4c82ca2ff5e73, 0xb9d8ce73b7a9dd44, 0x6c036e73e48ca901 ],
+  [ 0x1f3194a36d869d0c, 0x9d55c8824986c264, 0x49fb5ea3096e945e, 0x39b8e65313db0a3e ],
+  [ 0x2ba5cef1ad95a0b1, 0xc09b37a867d54362, 0x26d6cdd201e486c9, 0x20477abf42ff9297 ],
+  [ 0xaceec3da848bf287, 0xc2a62182d3369d6e, 0x3582dfdc92449482, 0x2f7e2fd2565d6cd7 ],
+  [ 0xd5ed439f8270790a, 0x2d6cb59d85e3f46b, 0x75f55c1b6c1e2212, 0xe5436f6717655640 ],
+  [ 0x92523a42551b2b61, 0x1eb7a89c390fcd06, 0xe7f1d2be0392a63e, 0x96dca2644ddb0c33 ],
+  [ 0x19be05516998987d, 0x8b2376c4ae09f4d6, 0x1de0b7651a3f933d, 0x380d94c7e39705f4 ],
+  [ 0xcc6edafff6d2dbb2, 0xfd0d8cbd174a9d18, 0x875e8793aa4578e8, 0xa976a7139cab2ce6 ],
+  [ 0xa2ac78ec2b0a9144, 0x5a024051f2fa59c5, 0x91d1eca56147ce38, 0xbe94d523bc2ac690 ],
+  [ 0x81aa881415f39eb7, 0x6ee2fcf5b98d976c, 0x5465475dcf2f717d, 0x8e24d3c46860bbd0 ],
+  [ 0x2733e7b55ffc69ff, 0x46f147bc92053127, 0x885b2434d722df94, 0x6a444f65e6fc6b7c ],
+  [ 0xc670b3f1d720281f, 0x2205910ed135e051, 0xded14b0edb052be7, 0x697b3d27c568ea39 ],
+  [ 0x5e6eee84b632ae3b, 0xdfb7eb6b2bd48b14, 0x6a6515299a7261e9, 0x996b358daa69133c ],
+  [ 0xed8e9634b9db65b6, 0x35c82e3203599d8a, 0xdaa7a54f403563f3, 0x9df088ad022c38ab ],
+  [ 0x653ff433a9b810a4, 0x017773dc66f269a7, 0xbce2ae82129ae800, 0x3234515151317d6b ],
+  [ 0xa35c29f9a0277d6d, 0x078badcf3e443178, 0x1ca01d3f5d1c6e16, 0x23751c99fc8934cf ],
+  [ 0x88e95ce7ee6e1497, 0x977f927f129d3376, 0x2758787a568a3ff3, 0x0bdf684fdc3cbce1 ],
+  [ 0x7d935f0b30df8aa1, 0xaddda07c4ab7e3ac, 0x92c34299552f00cb, 0xc33ed1de2909df6c ],
+  [ 0x3be7a3896f61fbdc, 0xa7d262affd3348c4, 0x9682ec29e66d5552, 0x5ef177ea14cbb8d6 ],
+  [ 0xd691267645cdb7bc, 0xcebdce5705ea892c, 0xf00c54038015170f, 0x2e12dfcc7b65a3e5 ],
+  [ 0x49bb9288b46febf2, 0x6a207099375964e6, 0x6ca4a4990420792f, 0x2188c12d38bca9e8 ],
+  [ 0x86803b77486f3cfc, 0x846a92f79cf883ea, 0xbfb52676474feb56, 0x483127b0d252161a ],
+  [ 0x9b725d7bb1861d12, 0x2bc04f740b4725bb, 0xd9fe2c7cd2aefc19, 0x5e985bb6610b818e ],
+  [ 0xa077a0cf70aa136d, 0xd2fa8875641bbf55, 0x74d271aa32837130, 0xfe89c10033c1d7bf ],
+  [ 0xeea6a5a0a96659e1, 0xe74a555dd25ec31a, 0x8663b8f1d7d5a482, 0x50b490d71b5845e4 ]
+]
+
+unfoldable pub p384_g_win15_x : List (List ℕ)
+p384_g_win15_x = [
+  [ 0x3dd0756649c0b528, 0x20e378e2a0d6ce38, 0x879c3afc541b4d6e, 0x6454868459a30eff, 0x812ff723614ede2b, 0x4d3aadc2299e1513 ],
+  [ 0xc8229e55783dde91, 0x8e6c8f2e022b53f0, 0x3504e6f0ff9d48a1, 0xda821495f0687f50, 0x9c90a4fd2de4b506, 0xdb93b776427460c3 ],
+  [ 0x05e4dbe6c1dc4073, 0xc54ea9fff04f779c, 0x6b2034e9a170ccf0, 0x3a48d732d51c6c3e, 0xe36f7e2d263aa470, 0xd283fe68e7c1c3ac ],
+  [ 0x0aae8477ebb68f2c, 0x30594ccbee0421e3, 0x2e4f153b0aecac46, 0x078358d4736400ad, 0xfb40f647d685d979, 0xcfeee6dd34179228 ],
+  [ 0xbb595eba68f1f0df, 0xc185c0cbcc873466, 0x7f1eb1b5293c703b, 0x60db2cf5aacc05e6, 0xc676b987e2e8e4c6, 0xe1bb26b11d178ffb ],
+  [ 0x7eb5c9317d56dad8, 0xcb2454b339d3413a, 0xec52930f580d57f2, 0x2a33f6661bdf6015, 0x4f0f6a962b02d33b, 0xc482e189f0430c40 ],
+  [ 0xdf13b9d17d69222b, 0x4ce6415f874774b1, 0x731edcf8211faa95, 0x5f4215d1659753ed, 0xf893db589db2df55, 0x932c9f811c89025b ],
+  [ 0x23f60a05dd9bcbba, 0x9e336de5ae9b587a, 0x1c5c2e7193d7e30f, 0x1d9aebd64f3ddb37, 0x1c7b5fe116b66423, 0x5db4f184349cd9b1 ],
+  [ 0x2f5d200e2353b92f, 0xe35d87293fd7e4f9, 0x26094833a96d745d, 0xdc351dc13cbfff3f, 0x26d464c6dad54d6a, 0x5cab1d1d53636c6a ],
+  [ 0x845539d3c8d99c02, 0x2a15a9a6e58d6787, 0xe9f6368eab225fa3, 0x54a612d7eb32cabe, 0xc2f646025c4845ec, 0xa91a5280db1c212e ],
+  [ 0xc7708b19b68b8c7d, 0x4532077c44377aba, 0x0dcc67706cdad64f, 0x01b8bf56147b6602, 0xf8d89885f0561d79, 0x9c19e9fc7ba9c437 ],
+  [ 0x3db8477270313de0, 0xd4258cc55d970420, 0x03aced26c8edfee1, 0xf67eb42235d77d83, 0x523c40dbcf9ab45c, 0x627b415f9c35b26d ],
+  [ 0x9b7aeb7e75ccbdfb, 0xb25e28c5f6749a95, 0x8a7a8e4633b7d4ae, 0xdb5203a8d9c1bd56, 0xd2657265ed22df97, 0xb51c56e18cf23c94 ],
+  [ 0x5865e5018f75244c, 0xd02225fb01ec909f, 0xca6b1af8b1f85c2a, 0x44ce05ff88957166, 0x8058994c5710c0c9, 0x46d227c432f6b1ba ],
+  [ 0x446ad8884709f4a9, 0x2b7210e2ec3dabd8, 0x83ccf19550e07b34, 0x59500917789b3075, 0x0fc01fd4eb085993, 0xfb62d26f4903026b ]
+]
+
+unfoldable pub p384_g_win15_y : List (List ℕ)
+p384_g_win15_y = [
+  [ 0x23043dad4b03a4fe, 0xa1bfa8bf7bb4a9ac, 0x8bade7562e83b050, 0xc6c3521968f4ffd9, 0xdd8002263969a840, 0x2b78abc25a15c5e9 ],
+  [ 0x42ea84633140bfda, 0xe8e8e4a8c2aaccd8, 0x15e4f18bdc588258, 0x09f1fe415172bad9, 0x070d430900b0e684, 0xe34947f7123df0c2 ],
+  [ 0x7e284821c04ee157, 0x92d789a77ae0e36d, 0x132663c04ef67446, 0x68012d5ad2e1d0b4, 0xf6db68b15102b339, 0x465465fc983292af ],
+  [ 0x54f3e8e79b3a03b2, 0xe74bb7f17bfec97e, 0x8e3e61a34c542ad1, 0x147162d30418c693, 0xe607b9e33820017d, 0x50946875303df319 ],
+  [ 0x2b694ba07073fa21, 0x22c16e2e72f34566, 0x80b61b3101c35b99, 0x4b237faf982c0411, 0xe6c5944024de236d, 0x4db1c9d6e209e4a3 ],
+  [ 0x3f62b16ea7b08203, 0x739ac69d5b3d4dce, 0x8bd4bffcb79e33b0, 0x93c9e5f61b546f05, 0x586d8ededf21559a, 0xc9962152af2a9eba ],
+  [ 0x0996b2207706a61e, 0x135349d5a8641c79, 0x65aad76f50130844, 0x0ff37c0401fff780, 0xf57f238e693b0706, 0xd90a16b6af6c9b3e ],
+  [ 0x0d2cfe83e6655a44, 0x836dbb36b7e55e87, 0x701754bf7d8686e4, 0xe9923263a42dbba2, 0x7008d943c48ecf0e, 0x3c0c6dd70d27ef61 ],
+  [ 0xf2813072b18ec0b0, 0x3777e270d742aa2f, 0x27f061c7033ca7c2, 0xa6ecaccc68ead0d8, 0x7d9429f4ee69a754, 0xe770633431e8f5c6 ],
+  [ 0xbb971f78e67b5fce, 0x03a530eb13b9e85c, 0x592ac0ba794eabfd, 0x81961b8ccfd7fd1d, 0x3e03370a47a9b8aa, 0x6eb995bec80174e8 ],
+  [ 0x764eb146bdc4ba25, 0x604fe46bac144b83, 0x3ce813298a77e780, 0x2e070f36fe9e682e, 0x41821d0c3a53287a, 0x9aa62f9f3533f918 ],
+  [ 0xfacc45e48be55ed8, 0x80d60af627aa651a, 0x8c79848fd0e102ac, 0x40c64a4e66bed5af, 0x0329eab1f7942f0e, 0x0c6e430ef9c4af3d ],
+  [ 0xf4d394596c3d812d, 0xd8e88f1a87cae0c2, 0x789a2a48cf4d0fe3, 0xb7feac2dfec38d60, 0x81fdbd1c3b490ec3, 0x4617adb7cc6979e1 ],
+  [ 0xbe4b4a9003cb68e5, 0x540b8b82730a99d1, 0x1ecc8585e11dbbbf, 0x72445345d9c3b691, 0x647d24db13690a74, 0x4429839ddefbadf5 ],
+  [ 0x2309cc9d6fe989bb, 0x61609cbd144bd586, 0x4b23d3a0de06610c, 0xdddc2866d898f470, 0x8733fc41400c5797, 0x5a68c6fed0bc2716 ]
+]
+
+unfoldable pub p384_comb_x : List (List ℕ)
+p384_comb_x = [
+  [ 0x3dd0756649c0b528, 0x20e378e2a0d6ce38, 0x879c3afc541b4d6e, 0x6454868459a30eff, 0x812ff723614ede2b, 0x4d3aadc2299e1513 ],
+  [ 0x24480c57f26feef9, 0xc31a26943a0e1240, 0x735002c3273e2bc7, 0x8c42e9c53ef1ed4c, 0x028babf67f4948e8, 0x6a502f438a978632 ],
+  [ 0x11426e2ee349ddd0, 0x9f117ef99b2fc250, 0xff36b480ec0174a6, 0x4f4bde7618458466, 0x2f2edb6d05806049, 0x8adc75d119dfca92 ],
+  [ 0x378205de2f9fbe67, 0xc4afcb837f728e44, 0xdbcec06c682e00f1, 0xf2a145c3114d5423, 0xa01d98747a52463e, 0xfc0935b17d717b0a ],
+  [ 0x73ade4da2341c342, 0xdd326e54ea704422, 0x336c7d983741cef3, 0x1eafa00d59e61549, 0xcd3ed892bd9a3efd, 0x03faf26cc5c6c7e4 ],
+  [ 0xfab086073f3b236f, 0x19e9d41d81e221da, 0xf3f6571e3927b428, 0x4348a9337550f1f6, 0x7167b996a85e62f0, 0x62d437597f5452bf ],
+  [ 0x90b2e5b33062e8af, 0xa8572375e8a3d369, 0x3fe1b00b201db7b1, 0xe926def0ee651aa2, 0x6542c9beb9b10ad7, 0x098e309ba2fcbe74 ],
+  [ 0x070d34e116973cf4, 0x20aee08b7e4f34f7, 0x269af9b95eb8ad29, 0xdde0a036a6a45dda, 0xa18b528e63df41e0, 0x03cc71b2a260df2a ],
+  [ 0xba1464b401ab5245, 0x9b8d0b6dc48d93ff, 0x939867dc93ad272c, 0xbebe085eae9fdc77, 0x73ae5103894ea8bd, 0x740fc89a39ac22e1 ],
+  [ 0x03cf292200623f3b, 0x095c71115f29ebff, 0x42d7224780aa6823, 0x044c7ba17458c0b0, 0xca62f7ef0959ec20, 0x40ae2ab7f8ca929f ],
+  [ 0x744d14008435af04, 0x5f255b1dfec192da, 0x1f17dc12336dc542, 0x5c90c2a7636a68a8, 0x960c9eb77704ca1e, 0x9de8cf1e6fb3d65a ],
+  [ 0x867db63998683186, 0xfb5cf424ddcc4ea9, 0xcc9a7ffed4f0e7bd, 0x7c57f71c7a779f7e, 0x90774079d6b25ef2, 0x90eae903b4081680 ],
+  [ 0xfbd838f9e0540015, 0x2c323946c39077dc, 0x8b1fb9e6ad619124, 0x9612440c0ca62ea8, 0x9ad9b52c2dbe00ff, 0xf52abaa1ae197643 ],
+  [ 0xcd96866db8a9e8c9, 0xa11963b85bb8091e, 0xc7f90d53045b3cd2, 0x755a72b580f36504, 0x46f8b39921d3751c, 0x4bffdc9153c193de ],
+  [ 0xd71e4aab6328e33f, 0x5486782baf8136d1, 0x07a4995f86d57231, 0xf1f0a5bd1651a968, 0xa5dc5b2476803b6d, 0x5c587cbc42dda935 ],
+  [ 0x7d27d71fd186cb09, 0x67cb7f4e3bc213c7, 0x418cafeb6075b2cf, 0xc0d691e6d93a06f7, 0xc16a95259dd001b9, 0xa0583230026f17b9 ],
+  [ 0x2af8ed8170d4d7bc, 0xabc3e15fb632435c, 0x4c0e726f78219356, 0x8c1962a1b87254c4, 0x30796a71c9e7691a, 0xd453ef19a75a12ee ],
+  [ 0x80855672957f806a, 0x1458611b2ee4d548, 0x4306f80b5c050437, 0x93b76f1cabdcd718, 0xea9ab31154ce4ce3, 0xaeb363b046590447 ],
+  [ 0x9b23ab4e94d0864f, 0x46356266009c9fc1, 0xdbe99e51e798edf9, 0x38547449307675c7, 0x23ffaf55628c0fb6, 0x56ccd2a31698c372 ],
+  [ 0x884ad7a0ef0663a8, 0x894c04fcef912205, 0x46a8a5df20068767, 0x04afe77691a8f2e7, 0xe89e46a77fb12771, 0xf7b635a383346844 ],
+  [ 0x2ef044c2684de09f, 0x4ecd1581c34864c8, 0x6ca81092fd9f3f33, 0x80d5c90aa70aeb44, 0x399c4f299f9c06f8, 0xf8d7a76e460eed4f ],
+  [ 0xfc189c0ab48f1236, 0x511eeb59b93e2565, 0xbe405edf5a1302cb, 0xa63ceb0be29386ef, 0xd4e46f07b1823278, 0x5f895744935ed6b7 ],
+  [ 0x1e34781aa6a1913d, 0x9a8f32287d0adc38, 0xfc185ccc28af85ba, 0xc923d78b3ae9ba11, 0x7d494d7ea7bdb313, 0xf774dfa5af8f8b87 ],
+  [ 0xdebae1bab55f8b80, 0xd021f3214c42f148, 0xc4a208a69ef7f395, 0x9f1b82ecd93a97a5, 0x211b85dd83d6ab99, 0xf9797406798e4105 ],
+  [ 0xc2d8e475a7946f53, 0xecf38492cb886120, 0xad547c3d842676aa, 0x1630d2cf3c44c548, 0x6af4e3c701d235a5, 0x77a8955fbbfb29ee ],
+  [ 0x25db1ca8b1b0a14d, 0xdb1ad7125710d76f, 0xd42ee012ee3f392c, 0x04224ece44ac3cd5, 0x5baef7192e7d6e6d, 0xdd2a0e40d1b0f89e ],
+  [ 0x39b5486294c37b12, 0xd3bd92c23078209b, 0xc96aef0978e31f7d, 0x8760415ca7a7e982, 0xa93eaffc9b1f09a5, 0x8a8eee33897de93e ],
+  [ 0x1c6b31a9dabb725c, 0x6cc294f85082b361, 0xd7d0f6225d32bc3f, 0xef3b95c0f7032c1c, 0xb2c35c7315de8649, 0x3616fb1993ddc023 ],
+  [ 0xde631163e767ab25, 0x110a05d4efc7f5cb, 0x8800f65f5aa357a2, 0xbc04ffd09e66cba2, 0x2881418ac54b19d5, 0x7055f01cb24d0100 ],
+  [ 0xfa7f9dcde6dd34b4, 0x29728b6f0b478a78, 0x27278279fb1d37a8, 0xf436bff503063217, 0xa1553f18258f3d1c, 0x1db76fba4d3edcbf ],
+  [ 0x298647532b0c535b, 0x90dd695370506296, 0x038cd6b4216ab9ac, 0x3df9b7b7be12d76a, 0x13f4d9785f347bdb, 0x222c5c9c13e94489 ],
+  [ 0x5584cbb3893b9a2d, 0x820c660b00850c5d, 0x4126d8267df2d43d, 0xdd5bbbf00109e801, 0x85b92ee338172f1c, 0x609d4f93f31430d9 ],
+  [ 0xc07611f4df5bdf53, 0x45d331a758b11a6d, 0x58965daf1c4ee394, 0xba8bebe75a5878d1, 0xaecc0a1882dd3025, 0xcf2a3899a923eb8b ],
+  [ 0xc0426b775e3c647b, 0xbfcbd9398cf05348, 0x31d312e3172c0d3d, 0x5f49fde6ee754737, 0x895530f06da7ee61, 0xcf281b0ae8b3a5fb ],
+  [ 0x4e50430efc14ab48, 0x195b7f4f26706a74, 0x2fe8a228cc881ff6, 0xb1b968e2d945013d, 0x936aa5794b92162b, 0x4fb766b7364e754a ],
+  [ 0x5cd9f5a87237cac0, 0x93f0b59d43586794, 0x4384a764e94f6c4e, 0x8304ed2bb62782d3, 0x0b8db8b3cde06015, 0x4336dd535dbe190f ],
+  [ 0x8e74dc3579efdc58, 0x456bd3694ff68ddb, 0x724e74ccd32096a5, 0xe41cff42386783d0, 0xa04c7f217c70d8a4, 0x41199d2fe61a19a2 ],
+  [ 0x87c7dd7d139b3239, 0x8b57824e4d833bae, 0xbcbc48789fff0015, 0x8ffcef8b909eaf1a, 0x9905f4eef1443a78, 0x020dd4a2e15cbfed ],
+  [ 0xd6d9aec823e4712c, 0x7ca8376cc3c198ee, 0xe6d8318731bebd8a, 0xed57aff3d88bfef3, 0x72a645eecf44edc7, 0xd4e63d0b5cbb1517 ],
+  [ 0x18482cec9b3f5034, 0x962d445acd9e68fd, 0x266fb1d695746f23, 0xc66ade5a58c94a4b, 0xdbbda826ed68a5b6, 0x05664a4d7ab0d6ae ],
+  [ 0xc1004cff44b2e045, 0x91b5e1364b1c05d4, 0x53ae409088a48a07, 0x73fb2995ea11bb1a, 0x320485703d93a4ea, 0xcce45de83bfc8a5f ],
+  [ 0x5285d116141d161c, 0x67cd2e0e93c4ed17, 0x12c62a647c36187e, 0xf5329539ed2584ca, 0xc4c777c442fbbd69, 0x107de7761bdfc50a ],
+  [ 0x1a60d1522ca8f2fe, 0x61640948491bd41f, 0x6dae29a558dfe035, 0x9a615bea278e4863, 0xbbdb44779ad7c8e5, 0x1c7066302ceac2fc ],
+  [ 0xaa9da167b8153a9d, 0xa49fe3ac9e83ecf0, 0x14c18f8e1b661384, 0x61c24dab38434de1, 0x3d973c3a283dae96, 0xc99baa0182754fc9 ],
+  [ 0xe361a1987ffa0a5f, 0xf4b26102c63fe109, 0x264acbc56c74e111, 0x4af445fa77abebaf, 0x448c4fdd24cddb75, 0x0b13157d44506eea ],
+  [ 0x9ded9b0d744ec273, 0x5bdfe5472e79e4d5, 0x94f3aaf539393728, 0x22136862a438413e, 0x449286da373c7de3, 0xa709d85d29aa1540 ],
+  [ 0x0869457a01a8eb44, 0x522239857a7bedd7, 0x2c04b0c600057505, 0x468be6e80b09adeb, 0x2f3bf32b6f81474f, 0xf54f949da712ccce ],
+  [ 0xc7d9d3de751fa30c, 0xd303c59d4bc5daae, 0x0d1b6c323f8f6f9b, 0xba44f0aca31218df, 0x1e1057a88f4201ff, 0xac71ae1dacb04b1a ],
+  [ 0x114a25c844922386, 0xdd084d446d4e8b57, 0xc49b68411e7bd7de, 0x5b0359fad6da54db, 0xa6e6e5f93f0da321, 0xb65ec55cd640a87e ],
+  [ 0x17de61446812e780, 0xb1c7b4d8d243b0d5, 0xd413df6d245c0793, 0xc9ecf8dbf85e8293, 0x27f4d6b42d33d6fe, 0xba81769fd7c40b93 ],
+  [ 0x7784652ec20bbb3d, 0x6618bfa53f6571de, 0xe3ef0e8ebad0e35e, 0x9140d12f47c65761, 0xd8bda7c098455b2f, 0x87016ab10cfb4738 ],
+  [ 0xc3e8f6ed0343552b, 0xa065a083e9d22e75, 0x603a617e208d51fc, 0x4df8f481e40e15e5, 0xa45985408eed5bd3, 0xc678515c12d13823 ],
+  [ 0xc32730e8dd14d47e, 0xcdc1fd42c0f01e0f, 0x2bacfdbf3f5cd846, 0x45f364167272d4dd, 0xdd813a795eb75776, 0xb57885e450997be2 ],
+  [ 0x8ca500763b9997ed, 0x33aec9f82ec272de, 0x6bc1fbef9fe3a987, 0xc1d2769a597872ba, 0x265ff2127397dd07, 0x4930ca11d995d8b7 ],
+  [ 0xe09b6388492fe002, 0xa52a2153403f15be, 0x73802096588c2819, 0x3ff3a99e89595ed4, 0xadabd530d87dbdcc, 0x12c9997fb4f9aef2 ],
+  [ 0x437ed9951d9572c3, 0xc9095b256507ec0b, 0x2cf5dd1b6df488be, 0x0224850dbcf9048f, 0x7170ce6f4541395e, 0x114037bdf8b9adec ],
+  [ 0x62d7ec284b26090d, 0xe5f42111fd58bd0c, 0xf70c3202001852e1, 0xb794ab2b4062c0cd, 0x47b006885eb3ab9e, 0xcf8cf4a99bb54b3c ],
+  [ 0x24c6f02f7704ac4e, 0x1b7fd9cda95806f6, 0xd9a56cc10176ee5a, 0x7c1ce37b3f788421, 0x57ac9f962c4133dc, 0x947580814cd87491 ],
+  [ 0x69c1a72df9b72198, 0xcb69d0c3710c5f9a, 0xc9b2d9acf1741756, 0xfa6776f7a5a40d73, 0x0c30eb2d86b49dd0, 0x0d0dc995ee4bd1ca ],
+  [ 0x54e7b7d217535093, 0xea0fe4dc9fd34f34, 0x79686048c759bd21, 0xb3a4150d9cc71d31, 0x5bd495331944bb4d, 0xc28cba43ca493cd4 ]
+]
+
+unfoldable pub p384_comb_y : List (List ℕ)
+p384_comb_y = [
+  [ 0x23043dad4b03a4fe, 0xa1bfa8bf7bb4a9ac, 0x8bade7562e83b050, 0xc6c3521968f4ffd9, 0xdd8002263969a840, 0x2b78abc25a15c5e9 ],
+  [ 0xf5f13a46b74536fe, 0x1d218babd8a9f0eb, 0x30f36bcc37232768, 0xc5317b31576e8c18, 0xef1d57a69bbcb766, 0x917c4930b3e3d4dc ],
+  [ 0xa619d097b7d5a7ce, 0x874275e5a34411e9, 0x5403e0470da4b4ef, 0x2ebaafd977901d8f, 0x5e63ebcea747170f, 0x12a369447f9d8036 ],
+  [ 0x9653bc4fd4d01f95, 0x9aa83ea89560ad34, 0xf77943dcaf8e3f3f, 0x70774a10e86fe16e, 0x6b62e6f1bf9ffdcf, 0x8a72f39e588745c9 ],
+  [ 0x087e2fcf3045f8ac, 0x14a65532174f1e73, 0x2cf84f28fe0af9a7, 0xddfd7a842cdc935b, 0x4c0f117b6929c895, 0x356572d64c8bcfcc ],
+  [ 0xd85feb9ef2955926, 0x440a561f6df78353, 0x389668ec9ca36b59, 0x052bf1a1a22da016, 0xbdfbff72f6093254, 0x94e50f28e22209f3 ],
+  [ 0x779deeb3fff1d63f, 0x23d0e80a20bfd374, 0x8452bb3b8768f797, 0xcf75bb4d1f952856, 0x8fe6b40029ea3faa, 0x12bd3e4081373a53 ],
+  [ 0x24a6770aa06b1dd7, 0x5bfa9c119d2675d3, 0x73c1e2a196844432, 0x3660558d131a6cf0, 0xb0289c832ee79454, 0xa6aefb01c6d8ddcd ],
+  [ 0x5e28b0a328e23b23, 0x2352722ee13104d0, 0xf4667a18b0a2640d, 0xac74a72e49bb37c3, 0x79f734f0e81e183a, 0xbffe5b6c3fd9c0eb ],
+  [ 0xb8c5377aa927b102, 0x398a86a0dc031771, 0x04908f9dc216a406, 0xb423a73a918d3300, 0x634b0ff1e0b94739, 0xe29de7252d69f697 ],
+  [ 0xc60fee0d511d3d06, 0x466e2313f9eb52c7, 0x743c0f5f206b0914, 0x42f55bac2191aa4d, 0xcefc7c8fffebdbc2, 0xd4fa6081e6e8ed1c ],
+  [ 0xdf2aae5e0ee1fceb, 0x3ff1da24e86c1a1f, 0x80f587d6ca193edf, 0xa5695523dc9b9d6a, 0x7b84090085920303, 0x1efa4dfcba6dbdef ],
+  [ 0xd0e898942cac32ad, 0xdfb79e4262a98f91, 0x65452ecf276f55cb, 0xdb1ac0d27ad23e12, 0xf68c5f6ade4986f0, 0x389ac37b82ce327d ],
+  [ 0xcd15c049b89554e7, 0x353c6754f7a26be6, 0x79602370bd41d970, 0xde16470b12b176c0, 0x56ba117540c8809d, 0xe2db35c3e435fb1e ],
+  [ 0x2b6cdb32bae8b4c0, 0x66d1598bb1331138, 0x4a23b2d25d7e9614, 0x93e402a674a8c05d, 0x45ac94e6da7ce82e, 0xeb9f8281e463d465 ],
+  [ 0x4c1041b07845900b, 0x2874079147a22aae, 0x8d08efd62c1758e9, 0x9cc6f207e6c3229a, 0xec69e902082d8924, 0x9cfa1deaf331dfe7 ],
+  [ 0x535f42c213ae4964, 0x86831c3c0da9586a, 0xb7f1ef35e39a7a58, 0xa2789ae2d459b91a, 0xeadbca7f02fd429d, 0x94f215d465290f57 ],
+  [ 0x853d9ce96129e532, 0x4ca1aee36e6a6058, 0x6f9f475719cd69d7, 0xe4c87b3eb93b3256, 0x638ae5af6f5785fb, 0x986289410586beda ],
+  [ 0x39f45a578347ce95, 0xe0aaec744f2c6118, 0x2a89079e4af138fc, 0xb86371ea2ee4ecc0, 0x076d256a06bbf92f, 0x9073adb8ae3c4c51 ],
+  [ 0x3bb51e8dbd2c240f, 0xf1589e9b5910f8d6, 0x40eacc0a66e8ea66, 0x38819cf811866e28, 0x067f967986950da3, 0xe268a76f2db713c4 ],
+  [ 0xd7185266b32c7dc0, 0x4246821cfc5ce5c6, 0xf717a648cefe98a6, 0x9a6b70dd5ee49f38, 0x0373fbd2b8ba907b, 0x06e2a1d5b320d24a ],
+  [ 0x08bca58f726a0d18, 0xcab59629a3983bdf, 0x4db789ea60d11f9d, 0x663a12d9182ef35e, 0x14a7569f902ff292, 0x8b6cd435cb061314 ],
+  [ 0xc178ccc116e863b8, 0x2d472f2aa8899691, 0x608747cc80a50372, 0x8147aa90e6f90197, 0x4683d4c978c2f216, 0x8323652c552f3b51 ],
+  [ 0x006073ac900691f3, 0x8d8cb3cd8c60c564, 0x6bdb2b6e88638301, 0x4651fb430769617c, 0x61aa71e697e0ffb0, 0xe3258782e652e328 ],
+  [ 0x8c02e385a731bdce, 0x37b57e1b9c9d328c, 0xa6871c2c79b8306e, 0x0a2f637ec7c3bb41, 0x8eee103cd1350ffd, 0xa9db506442bdefd1 ],
+  [ 0xc5b45c76bf68752d, 0x08be347dbb6a53e1, 0xf7bae8b5407d7fa5, 0x152e6be83c81e6b5, 0x6c59a8cd0917e4e1, 0x71e2b6a1dc0f0ce5 ],
+  [ 0x5933eef017105edd, 0x27ccf1faef11a321, 0xfe0e76e17593a8d1, 0x1170a3645b841aaf, 0x96a32f8f0f4a9db4, 0x9bd14e3bd640d44d ],
+  [ 0x0f00149d00f1e982, 0x2a9c39d97a614817, 0xfa65554736d93c72, 0xe57908a72af6b2b4, 0x6234191075b9616d, 0xc263a9a480e4391b ],
+  [ 0x1f5637005fc24a76, 0xd660da828890dca5, 0xd26402fdab970655, 0x6ca6acd0f0e8c563, 0x5240b0809bc15397, 0xbc4e7b7394fec620 ],
+  [ 0xb5def29400a9345b, 0xb5ca314a47429b71, 0x92a17e88f2e6327c, 0xad7e1da4eefaf809, 0xe097189a4d27b265, 0x4e4f3a9e67ee59ac ],
+  [ 0x5f8e796f2680dc64, 0x120e7cb758352417, 0x254b5d8ad10740b8, 0xc38b8efb5337dee6, 0xf688c2e194f02247, 0x7b5c75f36c25bc4c ],
+  [ 0x1e059a07eadaf9d6, 0x70e6536c0f125fb0, 0xd6220751560f20e7, 0xa59489ae7aaf3a9a, 0x7b70e2f664bae14e, 0x0dd0370176d08249 ],
+  [ 0xf98c9281d24fd048, 0x841bfb598bbb025d, 0xb8ddf8cec9ab9d53, 0x538a4cb67fef044e, 0x092ac21f23236662, 0xa919d3850b66f065 ],
+  [ 0xfd14973541b8a543, 0x41a625a73080dd30, 0xe2baae07653908cf, 0xc3d01436ba02a278, 0xa0d0222e7b21b8f8, 0xfdc270e9d7ec1297 ],
+  [ 0x13f93bca31e1ff7f, 0x696eb5cace4f2691, 0xff754bf8a2b09e02, 0x58f13c9ce58e3ff8, 0xb757346f1678c0b0, 0xd54200dba86692b3 ],
+  [ 0x5744355392ab473a, 0x031c7275be5ed046, 0x3e78678c21909aa4, 0x4ab7e04f99202ddb, 0x2648d2066977e635, 0xd427d184093198be ],
+  [ 0xd389a3e029c05dd2, 0x535f2a6be7e3fda9, 0x26ecf72d7c2b4df8, 0x678275f4fe745294, 0x6319c9cc9d23f519, 0x1e05a02d88048fc4 ],
+  [ 0xca2969eca306d695, 0xdf940cadb93caf60, 0x67f7fab787ea6e39, 0x0d0ee10ff98c4fe5, 0xc646879ac19cb91e, 0x4b4ea50c7d1d7ab4 ],
+  [ 0x98ce7a1cceee0ecf, 0x8f0126335383ee8e, 0x3b879078a6b455e8, 0xcbcd3d96c7658c06, 0x721d6fe70783336a, 0xf21a72635a677136 ],
+  [ 0xbcd4fe51025e32fc, 0x61a5aebfa96df252, 0xd88a07e231592a31, 0x5d9d94de98905517, 0x96bb40105fd440e7, 0x1b0c47a2e807db4c ],
+  [ 0xaff4a97ec2b3106e, 0x9069c630b6848b4f, 0xeda837a6ed76241c, 0x8a0daf136cc3f6cf, 0x199d049d3da018a8, 0xf867c6b1d9093ba3 ],
+  [ 0x9976dcc5e96beebd, 0xbe2aff95a865a151, 0x0e0a9da19d8872af, 0x5e357a3da63c17cc, 0xd31fdfd8e15cc67c, 0xc44bbefd7970c6d8 ],
+  [ 0x5e2b54c699699b4b, 0xb509ca6d239e17e8, 0x728165feea063a82, 0x6b5e609db6a22e02, 0x12813905b26ee1df, 0x07b9f722439491fa ],
+  [ 0x477d198f4c26b1e3, 0x12e8e186a7516202, 0x386e52f6362addfa, 0x31e8f695c3962853, 0xdec2af136aaedb60, 0xfcfdb4c629cf74ac ],
+  [ 0x22a6b15972e9993d, 0x2c3c57e485e5ecbe, 0xa673560bfd83e1a1, 0x6be23f82c3b8c83b, 0x40b13a9640bbe38e, 0x66eea033ad17399b ],
+  [ 0x1bd13e410284a4f6, 0x37b54d69f0799c8b, 0xd43b558f6bcd0cb2, 0xf5757c0e9e610369, 0x15c80b23c16e0651, 0xacb2cf64001820aa ],
+  [ 0x292cee424cdd8f2a, 0x3d9fdf6b9c221be1, 0xe54da66156f47b2a, 0x2ca76835840b5d1b, 0xb52adb6a8a6e8cf6, 0x8b416a6bdade153e ],
+  [ 0xbd007d670bbb422a, 0xe8c542af9ebd6ad3, 0x22b423a5041d7c1c, 0x137798f41662088b, 0x783350095f547427, 0x7271ecc963a3c450 ],
+  [ 0xc1a4f6ceae64020e, 0x91e29cd2088e1337, 0xf44ceb8e3c0a631c, 0x0205b11db756445f, 0x04844e845bc8880e, 0xb630ddc0b85e00d3 ],
+  [ 0x6d9fac69dee05415, 0xc5469e6ffcf8e567, 0xb8f29bf00e08c52c, 0xd6fc24af591a708f, 0x311e375361d18bdc, 0x036d0c8821d4d884 ],
+  [ 0xa1611dfb5c2e85f9, 0x716b36dbaafbb2bd, 0xd34d19c7fd5c68a4, 0x020d497e3edf4079, 0xdd84d00fb3a61005, 0x5db7dd0b2b44b845 ],
+  [ 0x85da409a305e9e35, 0xdb5614451179239d, 0x0c3f0d6eab29e86e, 0x79aab395a37fae7d, 0xa4681a1870cd2bee, 0x7f3d1a054b6d1485 ],
+  [ 0xda054e2bdb8c9829, 0x4161d820aab5a594, 0x4c428f31026116a3, 0x372af9a0dcd85e91, 0xfda6e903673adc2d, 0x4526b8aca8db59e6 ],
+  [ 0x1fd14f00263f7e46, 0xff7c36b55053cfd5, 0xa4466e51779b1fce, 0x9ac8f112f38fd2ec, 0xff531834caf39589, 0x66d3a933f8153981 ],
+  [ 0x807f58511c2b3ebf, 0x4ddb0309ebc87b0f, 0x4396a3b526dc0170, 0x7b42e0c18b4b8bc8, 0x0a120d39b602aa57, 0x4d0f123295c986b6 ],
+  [ 0xceadb9eef7d637bf, 0x37e0208c2d371721, 0xfab8369113a01252, 0xed524e6332d98679, 0x0691a1b11aeafe93, 0xdb2157188f9d3767 ],
+  [ 0x65f1cf67128f1b36, 0x405decf6cc4cd245, 0x89c7b0cfe180ab15, 0x4e1e77a89f04fac3, 0x62df7334119fc1dd, 0x39f5205196751054 ],
+  [ 0xe2b637b1b79c1c9a, 0x0c6b2ae4cf92c54a, 0xed3d41c8d9eb45a9, 0x48a56205939c10b6, 0x5664c783d5524c67, 0x6fd4df46fca016ac ],
+  [ 0x8e5f19e2c28bbf1f, 0xe83d161cc0b5c7d6, 0xd036bf04a5ea9592, 0xef7698d98bece468, 0xeaff920546530ee5, 0x693f5b41f6315cd9 ],
+  [ 0x92c6728e4acd026b, 0x678218a9398611d7, 0xff2fb846d844c9d5, 0xebe1c30ab5421c2b, 0x5fbf6b7289f725a8, 0x1b754adddbdc3da4 ]
+]
+
+abbrev pub p256_g_win15_at_x : ℕ → ℕ
+p256_g_win15_at_x i = fe256_val (get_or p256_g_win15_x i [])
+
+abbrev pub p256_g_win15_at_y : ℕ → ℕ
+p256_g_win15_at_y i = fe256_val (get_or p256_g_win15_y i [])
+
+abbrev pub p256_comb_at_x : ℕ → ℕ
+p256_comb_at_x i = fe256_val (get_or p256_comb_x i [])
+
+abbrev pub p256_comb_at_y : ℕ → ℕ
+p256_comb_at_y i = fe256_val (get_or p256_comb_y i [])
+
+abbrev pub p384_g_win15_at_x : ℕ → ℕ
+p384_g_win15_at_x i = fe384_val (get_or p384_g_win15_x i [])
+
+abbrev pub p384_g_win15_at_y : ℕ → ℕ
+p384_g_win15_at_y i = fe384_val (get_or p384_g_win15_y i [])
+
+abbrev pub p384_comb_at_x : ℕ → ℕ
+p384_comb_at_x i = fe384_val (get_or p384_comb_x i [])
+
+abbrev pub p384_comb_at_y : ℕ → ℕ
+p384_comb_at_y i = fe384_val (get_or p384_comb_y i [])
+
+abbrev pub fadd : ℕ → ℕ → ℕ → ℕ
+fadd p a b = (a + b) % p
+
+abbrev pub fsub : ℕ → ℕ → ℕ → ℕ
+fsub p a b = (a + p - b) % p
+
+abbrev pub fmul : ℕ → ℕ → ℕ → ℕ
+fmul p a b = (a * b) % p
+
+abbrev pub is_on_curve : ℕ → ℕ → ℕ → ℕ → Bool
+is_on_curve p b x y =
+    let lhs = fmul p y y in
+    let x2 = fmul p x x in
+    let x3 = fmul p x2 x in
+    let three_x = fadd p (fadd p x x) x in
+    let rhs = fadd p (fsub p x3 three_x) b in
+    ltb 0 x && ltb x p && ltb 0 y && ltb y p && eqb lhs rhs
+
+abbrev pub jac_double_nat : ℕ → JacNat → JacNat
+jac_double_nat p pt =
+    cond (pt.is_inf || eqb pt.y 0 || eqb pt.z 0)
+      jac_inf_nat
+      (let delta = fmul p pt.z pt.z in
+       let gamma = fmul p pt.y pt.y in
+       let beta = fmul p pt.x gamma in
+       let t = fmul p (fsub p pt.x delta) (fadd p pt.x delta) in
+       let alpha = fadd p (fadd p t t) t in
+       let two_b = fadd p beta beta in
+       let four_b = fadd p two_b two_b in
+       let eight_b = fadd p four_b four_b in
+       let x3 = fsub p (fmul p alpha alpha) eight_b in
+       let yz = fmul p pt.y pt.z in
+       let z3 = fadd p yz yz in
+       let g2 = fmul p gamma gamma in
+       let two_g2 = fadd p g2 g2 in
+       let four_g2 = fadd p two_g2 two_g2 in
+       let eight_g2 = fadd p four_g2 four_g2 in
+       let y3 = fsub p (fmul p alpha (fsub p four_b x3)) eight_g2 in
+       record { x = x3; y = y3; z = z3; is_inf = false })
+
+abbrev pub jac_add_nat : ℕ → JacNat → JacNat → JacNat
+jac_add_nat p p1 p2 =
+    cond (p1.is_inf || eqb p1.z 0)
+      p2
+      (cond (p2.is_inf || eqb p2.z 0)
+        p1
+        (let z1z1 = fmul p p1.z p1.z in
+         let z2z2 = fmul p p2.z p2.z in
+         let u1 = fmul p p1.x z2z2 in
+         let u2 = fmul p p2.x z1z1 in
+         let s1 = fmul p p1.y (fmul p p2.z z2z2) in
+         let s2 = fmul p p2.y (fmul p p1.z z1z1) in
+         cond (eqb u1 u2)
+           (cond (eqb s1 s2) (jac_double_nat p p1) jac_inf_nat)
+           (let h = fsub p u2 u1 in
+            let r = fsub p s2 s1 in
+            let h2 = fmul p h h in
+            let h3 = fmul p h2 h in
+            let v = fmul p u1 h2 in
+            let x3 = fsub p (fsub p (fmul p r r) h3) (fadd p v v) in
+            let y3 = fsub p (fmul p r (fsub p v x3)) (fmul p s1 h3) in
+            let z3 = fmul p (fmul p p1.z p2.z) h in
+            record { x = x3; y = y3; z = z3; is_inf = false })))
+
+abbrev pub jac_to_affine_nat : ℕ → JacNat → AffineNat
+jac_to_affine_nat p pt =
+    cond (pt.is_inf || eqb pt.z 0)
+      AffInf
+      (let zi = (pt.z ^ (p - 2)) % p in
+       let zi2 = fmul p zi zi in
+       let zi3 = fmul p zi2 zi in
+       AffPt (fmul p pt.x zi2) (fmul p pt.y zi3))
+
+abbrev pub jac_base_table_nat : ℕ → JacNat → List JacNat
+jac_base_table_nat p q1 =
+    let q2 = jac_double_nat p q1 in
+    let q3 = jac_add_nat p q2 q1 in
+    let q4 = jac_double_nat p q2 in
+    let q5 = jac_add_nat p q4 q1 in
+    let q6 = jac_double_nat p q3 in
+    let q7 = jac_add_nat p q6 q1 in
+    let q8 = jac_double_nat p q4 in
+    let q9 = jac_add_nat p q8 q1 in
+    let q10 = jac_double_nat p q5 in
+    let q11 = jac_add_nat p q10 q1 in
+    let q12 = jac_double_nat p q6 in
+    let q13 = jac_add_nat p q12 q1 in
+    let q14 = jac_double_nat p q7 in
+    let q15 = jac_add_nat p q14 q1 in
+    [ q1, q2, q3, q4, q5, q6, q7, q8, q9, q10, q11, q12, q13, q14, q15 ]
+
+abbrev pub jac_q_table_nat : ℕ → ℕ → ℕ → List JacNat
+jac_q_table_nat p qx qy = jac_base_table_nat p (jac_from_xy_nat qx qy)
+
+unfoldable pub jac_win_limb_nat : ℕ → ℕ → ℕ → List JacNat → JacNat → JacNat
+jac_win_limb_nat _ zero _ _ acc = acc
+jac_win_limb_nat p (suc r) limb tbl acc =
+    let a1 = jac_double_nat p (jac_double_nat p (jac_double_nat p (jac_double_nat p acc))) in
+    let w = bit_and (limb / 2 ^ (4 * r)) 15 in
+    let pt = cond (eqb w 0) jac_inf_nat (get_or tbl (w - 1) jac_inf_nat) in
+    let a2 = cond (not (eqb w 0)) (jac_add_nat p a1 pt) a1 in
+    jac_win_limb_nat p r limb tbl a2
+
+abbrev pub p256_comb_idx : List ℕ → ℕ → ℕ → ℕ
+p256_comb_idx limbs t i =
+    let sh = t * 16 + i in
+    let b0 = bit_and (get_or limbs 0 0 / 2 ^ sh) 1 in
+    let b1 = bit_and (get_or limbs 1 0 / 2 ^ sh) 1 in
+    let b2 = bit_and (get_or limbs 2 0 / 2 ^ sh) 1 in
+    let b3 = bit_and (get_or limbs 3 0 / 2 ^ sh) 1 in
+    b0 + b1 * 2 + b2 * 4 + b3 * 8
+
+abbrev pub p256_comb_step_nat : List ℕ → ℕ → ℕ → JacNat → JacNat
+p256_comb_step_nat limbs t i acc =
+    let idx = p256_comb_idx limbs t i in
+    let px = cond (eqb idx 0) 0 (fe256_val (get_or p256_comb_x (t * 15 + (idx - 1)) [])) in
+    let py = cond (eqb idx 0) 0 (fe256_val (get_or p256_comb_y (t * 15 + (idx - 1)) [])) in
+    cond (not (eqb idx 0)) (jac_add_nat p256_p acc (jac_from_xy_nat px py)) acc
+
+unfoldable pub p256_comb_loop_nat : ℕ → List ℕ → JacNat → JacNat
+p256_comb_loop_nat zero _ acc = acc
+p256_comb_loop_nat (suc r) limbs acc =
+    let a0 = jac_double_nat p256_p acc in
+    let a1 = p256_comb_step_nat limbs 0 r a0 in
+    let a2 = p256_comb_step_nat limbs 1 r a1 in
+    let a3 = p256_comb_step_nat limbs 2 r a2 in
+    let a4 = p256_comb_step_nat limbs 3 r a3 in
+    p256_comb_loop_nat r limbs a4
+
+unfoldable pub p256_shamir_limb_nat : ℕ → ℕ → ℕ → List JacNat → JacNat → JacNat
+p256_shamir_limb_nat zero _ _ _ acc = acc
+p256_shamir_limb_nat (suc r) limb1 limb2 q_tbl acc =
+    let a0 = jac_double_nat p256_p (jac_double_nat p256_p (jac_double_nat p256_p (jac_double_nat p256_p acc))) in
+    let w1 = bit_and (limb1 / 2 ^ (4 * r)) 15 in
+    let a1 = cond (eqb w1 0) a0
+        (jac_add_nat p256_p a0
+          (jac_from_xy_nat
+            (fe256_val (get_or p256_g_win15_x (w1 - 1) []))
+            (fe256_val (get_or p256_g_win15_y (w1 - 1) [])))) in
+    let w2 = bit_and (limb2 / 2 ^ (4 * r)) 15 in
+    let a2 = cond (eqb w2 0) a1 (jac_add_nat p256_p a1 (get_or q_tbl (w2 - 1) jac_inf_nat)) in
+    p256_shamir_limb_nat r limb1 limb2 q_tbl a2
+
+abbrev pub p256_scalar_mul_jac : List ℕ → JacNat → JacNat
+p256_scalar_mul_jac limbs base =
+    let tbl = jac_base_table_nat p256_p base in
+    let a3 = jac_win_limb_nat p256_p 16 (get_or limbs 3 0) tbl jac_inf_nat in
+    let a2 = jac_win_limb_nat p256_p 16 (get_or limbs 2 0) tbl a3 in
+    let a1 = jac_win_limb_nat p256_p 16 (get_or limbs 1 0) tbl a2 in
+    jac_win_limb_nat p256_p 16 (get_or limbs 0 0) tbl a1
+
+abbrev pub p256_scalar_mul : List ℕ → ℕ → ℕ → AffineNat
+p256_scalar_mul limbs x y =
+    let tbl = jac_q_table_nat p256_p x y in
+    let a3 = jac_win_limb_nat p256_p 16 (get_or limbs 3 0) tbl jac_inf_nat in
+    let a2 = jac_win_limb_nat p256_p 16 (get_or limbs 2 0) tbl a3 in
+    let a1 = jac_win_limb_nat p256_p 16 (get_or limbs 1 0) tbl a2 in
+    jac_to_affine_nat p256_p (jac_win_limb_nat p256_p 16 (get_or limbs 0 0) tbl a1)
+
+abbrev pub p256_base_mul : List ℕ → AffineNat
+p256_base_mul limbs =
+    jac_to_affine_nat p256_p (p256_comb_loop_nat 16 limbs jac_inf_nat)
+
+abbrev pub p256_double_scalar_mul : List ℕ → List ℕ → ℕ → ℕ → AffineNat
+p256_double_scalar_mul u1 u2 qx qy =
+    let q_tbl = jac_q_table_nat p256_p qx qy in
+    let a3 = p256_shamir_limb_nat 16 (get_or u1 3 0) (get_or u2 3 0) q_tbl jac_inf_nat in
+    let a2 = p256_shamir_limb_nat 16 (get_or u1 2 0) (get_or u2 2 0) q_tbl a3 in
+    let a1 = p256_shamir_limb_nat 16 (get_or u1 1 0) (get_or u2 1 0) q_tbl a2 in
+    jac_to_affine_nat p256_p (p256_shamir_limb_nat 16 (get_or u1 0 0) (get_or u2 0 0) q_tbl a1)
+
+abbrev pub u384_bit_nat : List ℕ → ℕ → ℕ
+u384_bit_nat limbs pos = bit_and (get_or limbs (pos / 64) 0 / 2 ^ (pos % 64)) 1
+
+abbrev pub p384_comb_idx : List ℕ → ℕ → ℕ → ℕ
+p384_comb_idx limbs t i =
+    let base = t * 24 + i in
+    let b0 = u384_bit_nat limbs base in
+    let b1 = u384_bit_nat limbs (96 + base) in
+    let b2 = u384_bit_nat limbs (192 + base) in
+    let b3 = u384_bit_nat limbs (288 + base) in
+    b0 + b1 * 2 + b2 * 4 + b3 * 8
+
+abbrev pub p384_comb_step_nat : List ℕ → ℕ → ℕ → JacNat → JacNat
+p384_comb_step_nat limbs t i acc =
+    let idx = p384_comb_idx limbs t i in
+    let px = cond (eqb idx 0) 0 (fe384_val (get_or p384_comb_x (t * 15 + (idx - 1)) [])) in
+    let py = cond (eqb idx 0) 0 (fe384_val (get_or p384_comb_y (t * 15 + (idx - 1)) [])) in
+    cond (not (eqb idx 0)) (jac_add_nat p384_p acc (jac_from_xy_nat px py)) acc
+
+unfoldable pub p384_comb_loop_nat : ℕ → List ℕ → JacNat → JacNat
+p384_comb_loop_nat zero _ acc = acc
+p384_comb_loop_nat (suc r) limbs acc =
+    let a0 = jac_double_nat p384_p acc in
+    let a1 = p384_comb_step_nat limbs 0 r a0 in
+    let a2 = p384_comb_step_nat limbs 1 r a1 in
+    let a3 = p384_comb_step_nat limbs 2 r a2 in
+    let a4 = p384_comb_step_nat limbs 3 r a3 in
+    p384_comb_loop_nat r limbs a4
+
+unfoldable pub p384_shamir_limb_nat : ℕ → ℕ → ℕ → List JacNat → JacNat → JacNat
+p384_shamir_limb_nat zero _ _ _ acc = acc
+p384_shamir_limb_nat (suc r) limb1 limb2 q_tbl acc =
+    let a0 = jac_double_nat p384_p (jac_double_nat p384_p (jac_double_nat p384_p (jac_double_nat p384_p acc))) in
+    let w1 = bit_and (limb1 / 2 ^ (4 * r)) 15 in
+    let a1 = cond (eqb w1 0) a0
+        (jac_add_nat p384_p a0
+          (jac_from_xy_nat
+            (fe384_val (get_or p384_g_win15_x (w1 - 1) []))
+            (fe384_val (get_or p384_g_win15_y (w1 - 1) [])))) in
+    let w2 = bit_and (limb2 / 2 ^ (4 * r)) 15 in
+    let a2 = cond (eqb w2 0) a1 (jac_add_nat p384_p a1 (get_or q_tbl (w2 - 1) jac_inf_nat)) in
+    p384_shamir_limb_nat r limb1 limb2 q_tbl a2
+
+abbrev pub p384_scalar_mul_jac : List ℕ → JacNat → JacNat
+p384_scalar_mul_jac limbs base =
+    let tbl = jac_base_table_nat p384_p base in
+    let a5 = jac_win_limb_nat p384_p 16 (get_or limbs 5 0) tbl jac_inf_nat in
+    let a4 = jac_win_limb_nat p384_p 16 (get_or limbs 4 0) tbl a5 in
+    let a3 = jac_win_limb_nat p384_p 16 (get_or limbs 3 0) tbl a4 in
+    let a2 = jac_win_limb_nat p384_p 16 (get_or limbs 2 0) tbl a3 in
+    let a1 = jac_win_limb_nat p384_p 16 (get_or limbs 1 0) tbl a2 in
+    jac_win_limb_nat p384_p 16 (get_or limbs 0 0) tbl a1
+
+abbrev pub p384_scalar_mul : List ℕ → ℕ → ℕ → AffineNat
+p384_scalar_mul limbs x y =
+    let tbl = jac_q_table_nat p384_p x y in
+    let a5 = jac_win_limb_nat p384_p 16 (get_or limbs 5 0) tbl jac_inf_nat in
+    let a4 = jac_win_limb_nat p384_p 16 (get_or limbs 4 0) tbl a5 in
+    let a3 = jac_win_limb_nat p384_p 16 (get_or limbs 3 0) tbl a4 in
+    let a2 = jac_win_limb_nat p384_p 16 (get_or limbs 2 0) tbl a3 in
+    let a1 = jac_win_limb_nat p384_p 16 (get_or limbs 1 0) tbl a2 in
+    jac_to_affine_nat p384_p (jac_win_limb_nat p384_p 16 (get_or limbs 0 0) tbl a1)
+
+abbrev pub p384_base_mul : List ℕ → AffineNat
+p384_base_mul limbs =
+    jac_to_affine_nat p384_p (p384_comb_loop_nat 24 limbs jac_inf_nat)
+
+abbrev pub p384_double_scalar_mul : List ℕ → List ℕ → ℕ → ℕ → AffineNat
+p384_double_scalar_mul u1 u2 qx qy =
+    let q_tbl = jac_q_table_nat p384_p qx qy in
+    let a5 = p384_shamir_limb_nat 16 (get_or u1 5 0) (get_or u2 5 0) q_tbl jac_inf_nat in
+    let a4 = p384_shamir_limb_nat 16 (get_or u1 4 0) (get_or u2 4 0) q_tbl a5 in
+    let a3 = p384_shamir_limb_nat 16 (get_or u1 3 0) (get_or u2 3 0) q_tbl a4 in
+    let a2 = p384_shamir_limb_nat 16 (get_or u1 2 0) (get_or u2 2 0) q_tbl a3 in
+    let a1 = p384_shamir_limb_nat 16 (get_or u1 1 0) (get_or u2 1 0) q_tbl a2 in
+    jac_to_affine_nat p384_p (p384_shamir_limb_nat 16 (get_or u1 0 0) (get_or u2 0 0) q_tbl a1)

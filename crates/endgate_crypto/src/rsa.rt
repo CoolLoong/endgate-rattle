@@ -1,0 +1,642 @@
+use crate::{sha256, sha384, sha512};
+
+ghost { from native.Bool use eqb, leb, ltb };
+ghost { from Rattle.core.specs.Numbers.Bits use big_endian, of_big_endian };
+
+pub const MAX_RSA_LIMBS: usize = 64;
+pub const MAX_RSA_BYTES: usize = 512;
+
+pub const DIGEST_INFO_SHA256: [u8; 19] = [
+    0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05,
+    0x00, 0x04, 0x20,
+];
+
+pub const DIGEST_INFO_SHA384: [u8; 19] = [
+    0x30, 0x41, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02, 0x05,
+    0x00, 0x04, 0x30,
+];
+
+pub const DIGEST_INFO_SHA512: [u8; 19] = [
+    0x30, 0x51, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03, 0x05,
+    0x00, 0x04, 0x40,
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RsaHashAlg {
+    Sha256,
+    Sha384,
+    Sha512,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RsaPssAlg {
+    Sha256,
+    Sha384,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct BigUint {
+    pub limbs: [u64; 64],
+}
+
+impl BigUint {
+    pub const fn zero() -> BigUint
+        ensures { specs.big_val result.limbs ≡ 0 }
+    {
+        BigUint { limbs: [0u64; 64] }
+    }
+
+    pub const fn one() -> BigUint
+        ensures { specs.big_val result.limbs ≡ 1 }
+    {
+        let mut limbs = [0u64; 64];
+        limbs[0] = 1;
+        BigUint { limbs }
+    }
+
+    pub fn is_zero(&self) -> bool
+        ensures { result ≡ eqb (specs.big_val self.now.limbs) 0 }
+    {
+        let mut i: usize = 0;
+        'zero_scan: while i < MAX_RSA_LIMBS {
+            if self.limbs[i] != 0 {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+
+    pub fn active_limbs(&self) -> usize
+        ensures {
+            (result ≤ 64)
+            × (specs.big_val_n self.now.limbs result ≡ specs.big_val self.now.limbs)
+        }
+    {
+        let mut n: usize = MAX_RSA_LIMBS;
+        'act_scan: while n > 0 {
+            if self.limbs[n - 1] != 0 {
+                return n;
+            }
+            n -= 1;
+        }
+        0
+    }
+
+    pub fn lt(&self, other: &BigUint) -> bool
+        ensures { result ≡ ltb (specs.big_val self.now.limbs) (specs.big_val other.now.limbs) }
+    {
+        let mut i: usize = MAX_RSA_LIMBS;
+        'lt_scan: while i > 0 {
+            i -= 1;
+            let a = self.limbs[i];
+            let b = other.limbs[i];
+            if a != b {
+                return a < b;
+            }
+        }
+        false
+    }
+
+    pub fn add_with_carry(&self, other: &BigUint) -> (BigUint, u64)
+        ensures {
+            (specs.big_val result.0.limbs + result.1 * 2 ^ 4096
+                ≡ specs.big_val self.now.limbs + specs.big_val other.now.limbs)
+            × (result.1 ≤ 1)
+        }
+    {
+        let mut out = [0u64; 64];
+        let mut carry: u64 = 0;
+        let mut i: usize = 0;
+        'add_loop: while i < MAX_RSA_LIMBS {
+            let sum = (self.limbs[i] as u128) + (other.limbs[i] as u128) + (carry as u128);
+            out[i] = (sum % 0x1_0000_0000_0000_0000_u128) as u64;
+            carry = (sum / 0x1_0000_0000_0000_0000_u128) as u64;
+            i += 1;
+        }
+        (BigUint { limbs: out }, carry)
+    }
+
+    pub fn sub_with_borrow(&self, other: &BigUint) -> (BigUint, u64)
+        ensures {
+            (specs.big_val result.0.limbs + specs.big_val other.now.limbs
+                ≡ specs.big_val self.now.limbs + result.1 * 2 ^ 4096)
+            × (result.1 ≤ 1)
+        }
+    {
+        let mut out = [0u64; 64];
+        let mut borrow: u64 = 0;
+        let mut i: usize = 0;
+        'sub_loop: while i < MAX_RSA_LIMBS {
+            let a = self.limbs[i] as u128;
+            let b = (other.limbs[i] as u128) + (borrow as u128);
+            if a >= b {
+                out[i] = (a - b) as u64;
+                borrow = 0;
+            } else {
+                out[i] = (a + 0x1_0000_0000_0000_0000_u128 - b) as u64;
+                borrow = 1;
+            }
+            i += 1;
+        }
+        (BigUint { limbs: out }, borrow)
+    }
+
+    pub fn add_mod(&self, other: &BigUint, m: &BigUint) -> BigUint
+        requires {
+            (0 < specs.big_val m.now.limbs)
+            × (specs.big_val self.now.limbs < specs.big_val m.now.limbs)
+            × (specs.big_val other.now.limbs < specs.big_val m.now.limbs)
+        }
+        ensures {
+            (specs.big_val result.limbs
+                ≡ (specs.big_val self.now.limbs + specs.big_val other.now.limbs)
+                    % specs.big_val m.now.limbs)
+            × (specs.big_val result.limbs < specs.big_val m.now.limbs)
+        }
+    {
+        let (sum, carry) = self.add_with_carry(other);
+        if carry != 0 || !sum.lt(m) {
+            let (reduced, _) = sum.sub_with_borrow(m);
+            reduced
+        } else {
+            sum
+        }
+    }
+
+    fn mul_mod_limb_step(acc: BigUint, a: &BigUint, limb: u64, m: &BigUint) -> BigUint
+        requires {
+            (0 < specs.big_val m.now.limbs)
+            × (specs.big_val acc.limbs < specs.big_val m.now.limbs)
+            × (specs.big_val a.now.limbs < specs.big_val m.now.limbs)
+        }
+        ensures {
+            (specs.big_val result.limbs
+                ≡ (specs.big_val acc.limbs * 2 ^ 64 + specs.big_val a.now.limbs * limb)
+                    % specs.big_val m.now.limbs)
+            × (specs.big_val result.limbs < specs.big_val m.now.limbs)
+        }
+    {
+        let mut cur = acc;
+        let mut bit: u32 = 64;
+        'ml_bits: while bit > 0 {
+            bit -= 1;
+            cur = cur.add_mod(&cur, m);
+            if ((limb >> bit) & 1) != 0 {
+                cur = cur.add_mod(a, m);
+            }
+        }
+        cur
+    }
+
+    pub fn mul_mod(&self, other: &BigUint, m: &BigUint) -> BigUint
+        requires {
+            (0 < specs.big_val m.now.limbs)
+            × (specs.big_val self.now.limbs < specs.big_val m.now.limbs)
+            × (specs.big_val other.now.limbs < specs.big_val m.now.limbs)
+        }
+        ensures {
+            (specs.big_val result.limbs
+                ≡ (specs.big_val self.now.limbs * specs.big_val other.now.limbs)
+                    % specs.big_val m.now.limbs)
+            × (specs.big_val result.limbs < specs.big_val m.now.limbs)
+        }
+    {
+        let mut acc = BigUint::zero();
+        let mut idx = other.active_limbs();
+        'mul_limbs: while idx > 0 {
+            idx -= 1;
+            acc = BigUint::mul_mod_limb_step(acc, self, other.limbs[idx], m);
+        }
+        acc
+    }
+
+    fn pow_mod_limb_step(acc: BigUint, base: &BigUint, limb: u64, m: &BigUint) -> BigUint
+        requires {
+            (1 < specs.big_val m.now.limbs)
+            × (specs.big_val acc.limbs < specs.big_val m.now.limbs)
+            × (specs.big_val base.now.limbs < specs.big_val m.now.limbs)
+        }
+        ensures {
+            (specs.big_val result.limbs
+                ≡ ((specs.big_val acc.limbs ^ (2 ^ 64)) * (specs.big_val base.now.limbs ^ limb))
+                    % specs.big_val m.now.limbs)
+            × (specs.big_val result.limbs < specs.big_val m.now.limbs)
+        }
+    {
+        let mut cur = acc;
+        let mut bit: u32 = 64;
+        'pm_bits: while bit > 0 {
+            bit -= 1;
+            cur = cur.mul_mod(&cur, m);
+            if ((limb >> bit) & 1) != 0 {
+                cur = cur.mul_mod(base, m);
+            }
+        }
+        cur
+    }
+
+    pub fn pow_mod(&self, exp: &BigUint, m: &BigUint) -> BigUint
+        requires {
+            (1 < specs.big_val m.now.limbs)
+            × (specs.big_val self.now.limbs < specs.big_val m.now.limbs)
+        }
+        ensures {
+            (specs.big_val result.limbs
+                ≡ (specs.big_val self.now.limbs ^ specs.big_val exp.now.limbs)
+                    % specs.big_val m.now.limbs)
+            × (specs.big_val result.limbs < specs.big_val m.now.limbs)
+        }
+    {
+        let mut acc = BigUint::one();
+        let mut idx = exp.active_limbs();
+        'pow_limbs: while idx > 0 {
+            idx -= 1;
+            acc = BigUint::pow_mod_limb_step(acc, self, exp.limbs[idx], m);
+        }
+        acc
+    }
+
+    pub fn from_be_bytes_slice(bytes: &[u8]) -> Option<BigUint>
+        ensures {
+            elim result [
+              | Some v ↦ (length bytes.now ≤ 512) × (specs.big_val v.limbs ≡ of_big_endian bytes.now)
+              | None ↦ 512 < length bytes.now
+            ]
+        }
+    {
+        let len = bytes.len();
+        if len > MAX_RSA_BYTES {
+            return None;
+        }
+        let mut limbs = [0u64; 64];
+        let mut limb: usize = 0;
+        'from_limbs: while limb < MAX_RSA_LIMBS {
+            let low_bytes = limb * 8;
+            if low_bytes >= len {
+                break;
+            }
+            let end = len - low_bytes;
+            let start = if end > 8 { end - 8 } else { 0 };
+            let mut v: u64 = 0;
+            let mut p: usize = start;
+            'limb_b: while p < end {
+                v = (v << 8) + (bytes[p] as u64);
+                p += 1;
+            }
+            limbs[limb] = v;
+            limb += 1;
+        }
+        Some(BigUint { limbs })
+    }
+
+    pub fn to_be_bytes_vec(&self, out_len: usize) -> Vec<u8>
+        requires { out_len ≤ 512 }
+        ensures { length result ≡ out_len }
+    {
+        let mut out = Vec::with_capacity(out_len);
+        let mut i: usize = 0;
+        'to_be: while i < out_len {
+            let pos = out_len - 1 - i;
+            let limb_idx = pos / 8;
+            let shift = ((pos % 8) * 8) as u32;
+            let byte = ((self.limbs[limb_idx] >> shift) & 0xFF) as u8;
+            out.push(byte);
+            i += 1;
+        }
+        out
+    }
+}
+
+pub fn strip_leading_zeros<'a>(bytes: &'a [u8]) -> &'a [u8]
+    ensures { result.now ≡ specs.strip_zeros bytes.now }
+{
+    let mut i: usize = 0;
+    'strip_z: while i < bytes.len() && bytes[i] == 0 {
+        i += 1;
+    }
+    &bytes[i..bytes.len()]
+}
+
+fn bit_len_be(bytes: &[u8]) -> usize
+    requires { (0 < length bytes.now) × (length bytes.now ≤ 512) }
+    ensures { result ≤ length bytes.now * 8 }
+{
+    let top = bytes[0];
+    let mut top_bits: usize = 0;
+    let mut b = top;
+    'top_b: while b > 0 && top_bits < 8 {
+        b = b >> 1;
+        top_bits += 1;
+    }
+    (bytes.len() - 1) * 8 + top_bits
+}
+
+fn valid_rsa_modulus_and_exp(n: &[u8], e: &[u8], min_bytes: usize) -> Option<(BigUint, BigUint)>
+    ensures {
+        elim result [
+          | Some pair ↦ (0 < length n.now) × (length n.now ≤ 512) × (1 < specs.big_val pair.0.limbs)
+          | None ↦ ⊤
+        ]
+    }
+{
+    if n.is_empty() || n.len() < min_bytes || n.len() > MAX_RSA_BYTES {
+        return None;
+    }
+    if (n[n.len() - 1] & 1) == 0 {
+        return None;
+    }
+    if e.is_empty() || e.len() > MAX_RSA_BYTES {
+        return None;
+    }
+    if (e[e.len() - 1] & 1) == 0 {
+        return None;
+    }
+    if e.len() == 1 && e[0] < 3 {
+        return None;
+    }
+    let n_val = BigUint::from_be_bytes_slice(n)?;
+    let e_val = BigUint::from_be_bytes_slice(e)?;
+    if !BigUint::one().lt(&n_val) {
+        return None;
+    }
+    Some((n_val, e_val))
+}
+
+pub fn rsa_verify_pkcs1_v15(
+    alg: RsaHashAlg,
+    n_be: &[u8],
+    e_be: &[u8],
+    msg: &[u8],
+    sig: &[u8],
+    min_mod_bytes: usize,
+) -> bool {
+    let n = strip_leading_zeros(n_be);
+    let e = strip_leading_zeros(e_be);
+    let Some((n_val, e_val)) = valid_rsa_modulus_and_exp(n, e, min_mod_bytes) else {
+        return false;
+    };
+    let k = n.len();
+    if sig.len() != k {
+        return false;
+    }
+    let Some(s_val) = BigUint::from_be_bytes_slice(sig) else {
+        return false;
+    };
+    if !s_val.lt(&n_val) {
+        return false;
+    }
+    let m_val = s_val.pow_mod(&e_val, &n_val);
+    let em = m_val.to_be_bytes_vec(k);
+    let em_s = em.as_slice();
+
+    let (prefix, digest_vec): (&[u8; 19], Vec<u8>) = match alg {
+        RsaHashAlg::Sha256 => {
+            let h = sha256(msg);
+            let mut v = Vec::with_capacity(32);
+            v.extend_from_copies(&h);
+            (&DIGEST_INFO_SHA256, v)
+        }
+        RsaHashAlg::Sha384 => {
+            let h = sha384(msg);
+            let mut v = Vec::with_capacity(48);
+            v.extend_from_copies(&h);
+            (&DIGEST_INFO_SHA384, v)
+        }
+        RsaHashAlg::Sha512 => {
+            let h = sha512(msg);
+            let mut v = Vec::with_capacity(64);
+            v.extend_from_copies(&h);
+            (&DIGEST_INFO_SHA512, v)
+        }
+    };
+    let t_len = 19 + digest_vec.len();
+    if k < t_len + 11 {
+        return false;
+    }
+    if em_s[0] != 0x00 || em_s[1] != 0x01 {
+        return false;
+    }
+    let ps_end = k - t_len - 1;
+    let mut i: usize = 2;
+    'ps_check: while i < ps_end {
+        if em_s[i] != 0xFF {
+            return false;
+        }
+        i += 1;
+    }
+    if em_s[ps_end] != 0x00 {
+        return false;
+    }
+    let pref_start = ps_end + 1;
+    if &em_s[pref_start..pref_start + 19] != prefix.as_slice() {
+        return false;
+    }
+    let dig_start = pref_start + 19;
+    &em_s[dig_start..k] == digest_vec.as_slice()
+}
+
+fn mgf1(alg: RsaPssAlg, seed: &[u8], out_len: usize) -> Vec<u8>
+    requires { out_len ≤ 512 }
+    ensures { length result ≡ out_len }
+{
+    let h_len: usize = match alg {
+        RsaPssAlg::Sha256 => 32,
+        RsaPssAlg::Sha384 => 48,
+    };
+    let mut out = Vec::with_capacity(out_len);
+    let mut counter: u32 = 0;
+    let mut buf = Vec::with_capacity(seed.len().saturating_add(4));
+    buf.extend_from_copies(seed);
+    buf.extend_from_copies(&[0u8; 4]);
+    let base_len = seed.len();
+    'mgf_loop: while out.len() < out_len {
+        let cb = counter.to_be_bytes();
+        buf[base_len] = cb[0];
+        buf[base_len + 1] = cb[1];
+        buf[base_len + 2] = cb[2];
+        buf[base_len + 3] = cb[3];
+        let rem = out_len - out.len();
+        let take = if rem < h_len { rem } else { h_len };
+        match alg {
+            RsaPssAlg::Sha256 => {
+                let d = sha256(buf.as_slice());
+                out.extend_from_copies(&d[0..take]);
+            }
+            RsaPssAlg::Sha384 => {
+                let d = sha384(buf.as_slice());
+                out.extend_from_copies(&d[0..take]);
+            }
+        }
+        counter = counter.saturating_add(1);
+    }
+    out
+}
+
+pub fn rsa_verify_pss(
+    alg: RsaPssAlg,
+    n_be: &[u8],
+    e_be: &[u8],
+    msg: &[u8],
+    sig: &[u8],
+) -> bool {
+    let n = strip_leading_zeros(n_be);
+    let e = strip_leading_zeros(e_be);
+    let Some((n_val, e_val)) = valid_rsa_modulus_and_exp(n, e, 128) else {
+        return false;
+    };
+    let k = n.len();
+    if sig.len() != k {
+        return false;
+    }
+    let Some(s_val) = BigUint::from_be_bytes_slice(sig) else {
+        return false;
+    };
+    if !s_val.lt(&n_val) {
+        return false;
+    }
+    let mod_bits = bit_len_be(n);
+    if mod_bits < 2 {
+        return false;
+    }
+    let em_bits = mod_bits - 1;
+    let em_len = (em_bits + 7) / 8;
+    let h_len: usize = match alg {
+        RsaPssAlg::Sha256 => 32,
+        RsaPssAlg::Sha384 => 48,
+    };
+    if em_len < h_len + h_len + 2 || em_len > k {
+        return false;
+    }
+    let m_val = s_val.pow_mod(&e_val, &n_val);
+    let em = m_val.to_be_bytes_vec(em_len);
+    let em_s = em.as_slice();
+    if em_s[em_len - 1] != 0xbc {
+        return false;
+    }
+    let db_len = em_len - h_len - 1;
+    let masked_db = &em_s[0..db_len];
+    let h_slice = &em_s[db_len..db_len + h_len];
+
+    let unused_bits = (8 * em_len - em_bits) as u32;
+    if unused_bits > 0 && unused_bits < 8 {
+        let top_mask = 0xFFu8 << (8 - unused_bits);
+        if (masked_db[0] & top_mask) != 0 {
+            return false;
+        }
+    }
+
+    let db_mask = mgf1(alg, h_slice, db_len);
+    let mut db = Vec::with_capacity(db_len);
+    let mut i: usize = 0;
+    'unmask: while i < db_len {
+        db.push(masked_db[i] ^ db_mask[i]);
+        i += 1;
+    }
+    if unused_bits > 0 && unused_bits < 8 {
+        let keep_mask = 0xFFu8 >> unused_bits;
+        db[0] = db[0] & keep_mask;
+    }
+
+    let zero_len = db_len - h_len - 1;
+    let mut j: usize = 0;
+    'zero_db: while j < zero_len {
+        if db[j] != 0 {
+            return false;
+        }
+        j += 1;
+    }
+    if db[zero_len] != 0x01 {
+        return false;
+    }
+    let salt = &db.as_slice()[zero_len + 1..db_len];
+
+    let mut m_prime = Vec::with_capacity(8 + h_len + h_len);
+    m_prime.extend_from_copies(&[0u8; 8]);
+    match alg {
+        RsaPssAlg::Sha256 => {
+            let mh = sha256(msg);
+            m_prime.extend_from_copies(&mh);
+            m_prime.extend_from_copies(salt);
+            let h_prime = sha256(m_prime.as_slice());
+            h_prime.as_slice() == h_slice
+        }
+        RsaPssAlg::Sha384 => {
+            let mh = sha384(msg);
+            m_prime.extend_from_copies(&mh);
+            m_prime.extend_from_copies(salt);
+            let h_prime = sha384(m_prime.as_slice());
+            h_prime.as_slice() == h_slice
+        }
+    }
+}
+
+pub fn rsa_sign_pss_sha256(
+    n_be: &[u8],
+    d_be: &[u8],
+    msg: &[u8],
+    salt: &[u8; 32],
+) -> Option<Vec<u8>> {
+    let n = strip_leading_zeros(n_be);
+    let d = strip_leading_zeros(d_be);
+    if n.len() < 128 || n.len() > MAX_RSA_BYTES || (n[n.len() - 1] & 1) == 0 {
+        return None;
+    }
+    if d.is_empty() || d.len() > MAX_RSA_BYTES {
+        return None;
+    }
+    let n_val = BigUint::from_be_bytes_slice(n)?;
+    let d_val = BigUint::from_be_bytes_slice(d)?;
+    if !BigUint::one().lt(&n_val) || d_val.is_zero() {
+        return None;
+    }
+    let k = n.len();
+    let mod_bits = bit_len_be(n);
+    if mod_bits < 2 {
+        return None;
+    }
+    let em_bits = mod_bits - 1;
+    let em_len = (em_bits + 7) / 8;
+    let h_len: usize = 32;
+    if em_len < h_len + h_len + 2 || em_len > k {
+        return None;
+    }
+    let mh = sha256(msg);
+    let mut m_prime = Vec::with_capacity(8 + h_len + h_len);
+    m_prime.extend_from_copies(&[0u8; 8]);
+    m_prime.extend_from_copies(&mh);
+    m_prime.extend_from_copies(salt);
+    let h = sha256(m_prime.as_slice());
+
+    let db_len = em_len - h_len - 1;
+    let zero_len = db_len - h_len - 1;
+    let mut db = Vec::with_capacity(db_len);
+    db.extend_with_copies(0u8, zero_len);
+    db.push(0x01);
+    db.extend_from_copies(salt);
+
+    let db_mask = mgf1(RsaPssAlg::Sha256, &h, db_len);
+    if db.len() != db_len || db_mask.len() != db_len {
+        return None;
+    }
+    let mut em = Vec::with_capacity(em_len);
+    let mut i: usize = 0;
+    'mask_db: while i < db_len {
+        em.push(db[i] ^ db_mask[i]);
+        i += 1;
+    }
+    let unused_bits = (8 * em_len - em_bits) as u32;
+    if unused_bits > 0 && unused_bits < 8 && !em.is_empty() {
+        let keep_mask = 0xFFu8 >> unused_bits;
+        em[0] = em[0] & keep_mask;
+    }
+    em.extend_from_copies(&h);
+    em.push(0xbc);
+
+    let m_val = BigUint::from_be_bytes_slice(em.as_slice())?;
+    if !m_val.lt(&n_val) {
+        return None;
+    }
+    let s_val = m_val.pow_mod(&d_val, &n_val);
+    Some(s_val.to_be_bytes_vec(k))
+}

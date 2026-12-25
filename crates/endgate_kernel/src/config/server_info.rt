@@ -1,0 +1,257 @@
+pub const DEFAULT_PORT: u16 = 19132;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Transport {
+    RakNet,
+    NetherNet,
+}
+
+impl Transport {
+    pub const fn as_str(self) -> &'static str
+        ensures { result.now ≡ specs.transport_str self }
+    {
+        match self {
+            Transport::RakNet => "RakNet",
+            Transport::NetherNet => "NetherNet",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub struct ServerInfo {
+    name: String,
+    address: String,
+    host: String,
+    port: u16,
+    transport: Option<Transport>,
+}
+
+fn starts_with_bytes(haystack: &[u8], prefix: &[u8]) -> bool
+    ensures { result ≡ specs.starts_with haystack.now prefix.now }
+{
+    if haystack.len() < prefix.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    'prefix_cmp: while i < prefix.len() {
+        if haystack[i] != prefix[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn contains_scheme_sep(bytes: &[u8]) -> bool
+    ensures { result ≡ specs.has_scheme_sep bytes.now }
+{
+    if bytes.len() < 3 {
+        return false;
+    }
+    let limit = bytes.len() - 2;
+    let mut i: usize = 0;
+    'sep_scan: while i < limit {
+        if bytes[i] == 58 && bytes[i + 1] == 47 && bytes[i + 2] == 47 {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn find_byte(bytes: &[u8], target: u8) -> Option<usize>
+    ensures { result ≡ specs.find_byte_from bytes.now target 0 }
+{
+    let mut i: usize = 0;
+    'find_loop: while i < bytes.len() {
+        if bytes[i] == target {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn rfind_byte(bytes: &[u8], target: u8) -> Option<usize>
+    ensures { result ≡ specs.rfind_byte_prefix bytes.now target (length bytes.now) }
+{
+    let mut i: usize = bytes.len();
+    'rfind_loop: while i > 0 {
+        i -= 1;
+        if bytes[i] == target {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn strip_ascii_prefix<'a>(s: &'a str, prefix: &str) -> Option<&'a str>
+    requires {
+        (0 < length prefix.now)
+        × (specs.byte_at prefix.now (length prefix.now - 1) < 0x80)
+    }
+    ensures {
+        elim result [
+          | Some rest ↦ specs.strip_prefix_bytes s.now prefix.now ≡ Some rest.now
+          | None ↦ specs.strip_prefix_bytes s.now prefix.now ≡ None
+        ]
+    }
+{
+    let _ = s.is_char_boundary(0);
+    if starts_with_bytes(s.as_bytes(), prefix.as_bytes()) {
+        let (_, rest) = s.split_at(prefix.len());
+        Some(rest)
+    } else {
+        None
+    }
+}
+
+fn split_at_ascii_byte<'a>(s: &'a str, idx: usize) -> (&'a str, &'a str)
+    requires {
+        (idx < length s.now)
+        × (specs.byte_at s.now idx < 0x80)
+    }
+    ensures {
+        (result.0.now ≡ take idx s.now)
+        × (result.1.now ≡ drop (idx + 1) s.now)
+    }
+{
+    let (front, tail) = s.split_at(idx);
+    let _ = tail.is_char_boundary(0);
+    let (_, rest) = tail.split_at(1);
+    (front, rest)
+}
+
+fn parse_port_bytes(bytes: &[u8]) -> Option<u16>
+    ensures { result ≡ specs.parse_port_bytes bytes.now }
+{
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut acc: u32 = 0;
+    let mut i: usize = 0;
+    'port_digits: while i < bytes.len() {
+        let b = bytes[i];
+        if b < 48 || b > 57 {
+            return None;
+        }
+        acc = acc * 10 + (b - 48) as u32;
+        if acc > 65535 {
+            return None;
+        }
+        i += 1;
+    }
+    if acc == 0 {
+        None
+    } else {
+        Some(acc as u16)
+    }
+}
+
+impl ServerInfo {
+    pub fn parse(name: &str, address: &str) -> Option<ServerInfo>
+        ensures {
+            elim (specs.parse_server_info name.now address.now) [
+              | None ↦ result ≡ None
+              | Some sp ↦
+                  (info : _) × (result ≡ Some info)
+                  × (info.name ≡ sp.name)
+                  × (info.address ≡ sp.address)
+                  × (info.host ≡ sp.host)
+                  × (info.port ≡ sp.port)
+                  × (info.transport ≡ sp.transport)
+            ]
+        }
+    {
+        let (transport, authority) = match strip_ascii_prefix(address, "nethernet://") {
+            Some(rest) => (Some(Transport::NetherNet), rest),
+            None => match strip_ascii_prefix(address, "raknet://") {
+                Some(rest) => (Some(Transport::RakNet), rest),
+                None => {
+                    if contains_scheme_sep(address.as_bytes()) {
+                        return None;
+                    }
+                    (None, address)
+                }
+            },
+        };
+
+        let (host, port_str) = match strip_ascii_prefix(authority, "[") {
+            Some(bracketed) => {
+                let Some(close_idx) = find_byte(bracketed.as_bytes(), 93) else {
+                    return None;
+                };
+                let (h, rest) = split_at_ascii_byte(bracketed, close_idx);
+                if rest.is_empty() {
+                    (h, None)
+                } else {
+                    let Some(p) = strip_ascii_prefix(rest, ":") else {
+                        return None;
+                    };
+                    (h, Some(p))
+                }
+            }
+            None => {
+                let first = find_byte(authority.as_bytes(), 58);
+                let last = rfind_byte(authority.as_bytes(), 58);
+                match (first, last) {
+                    (Some(f), Some(l)) if f == l => {
+                        let (h, p) = split_at_ascii_byte(authority, f);
+                        (h, Some(p))
+                    }
+                    _ => (authority, None),
+                }
+            }
+        };
+
+        let port = match port_str {
+            None => DEFAULT_PORT,
+            Some(digits) => match parse_port_bytes(digits.as_bytes()) {
+                Some(p) => p,
+                None => return None,
+            },
+        };
+
+        if host.is_empty() {
+            return None;
+        }
+
+        Some(ServerInfo {
+            name: String::from(name),
+            address: String::from(address),
+            host: String::from(host),
+            port,
+            transport,
+        })
+    }
+
+    pub fn get_name(&self) -> &str
+        ensures { result.now ≡ self.now.name }
+    {
+        self.name.as_str()
+    }
+
+    pub fn get_address(&self) -> &str
+        ensures { result.now ≡ self.now.address }
+    {
+        self.address.as_str()
+    }
+
+    pub fn get_host(&self) -> &str
+        ensures { result.now ≡ self.now.host }
+    {
+        self.host.as_str()
+    }
+
+    pub const fn get_port(&self) -> u16
+        ensures { result ≡ self.now.port }
+    {
+        self.port
+    }
+
+    pub const fn get_transport(&self) -> Option<Transport>
+        ensures { result ≡ self.now.transport }
+    {
+        self.transport
+    }
+}

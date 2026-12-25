@@ -1,0 +1,32 @@
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌^◌
+from native.Bool use eqb
+from native.List use drop, get_or, length
+from std.Bool use cond
+from std.List use List
+from std.Path use refl, ◌≡◌
+
+pub big_val_n : List ℕ → ℕ → ℕ
+big_val_n _ zero = 0
+big_val_n l (suc k) = big_val_n l k + get_or l k 0 * (2 ^ (64 * k))
+
+pub big_val_n_zero : (l : List ℕ) → big_val_n l 0 ≡ 0
+unfolding big_val_n
+big_val_n_zero _ = refl
+
+pub big_val_n_suc : (l : List ℕ) (k : ℕ)
+    → big_val_n l (suc k) ≡ big_val_n l k + get_or l k 0 * (2 ^ (64 * k))
+unfolding big_val_n
+big_val_n_suc _ _ = refl
+
+abbrev pub big_val : List ℕ → ℕ
+big_val l = big_val_n l 64
+
+abbrev pub strip_zeros_from : List ℕ → ℕ → ℕ → ℕ
+strip_zeros_from _ idx zero = idx
+strip_zeros_from bs idx (suc rem) =
+    cond (eqb (get_or bs idx 0) 0)
+      (strip_zeros_from bs (idx + 1) rem)
+      idx
+
+abbrev pub strip_zeros : List ℕ → List ℕ
+strip_zeros bs = drop (strip_zeros_from bs 0 (length bs)) bs

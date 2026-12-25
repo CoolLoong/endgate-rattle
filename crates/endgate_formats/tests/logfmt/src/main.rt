@@ -1,0 +1,122 @@
+#![targets("x86_64-linux")]
+#![never_panics]
+
+use endgate_formats::{
+    GzipError, Level, LevelFilter, Levels, MAX_GZIP_DECOMPRESSED, UtcDateTime, archive_filename,
+    console_line, console_line_colored, crc32_ieee, crc32c, file_line, format_ip_port,
+    gzip_compress, gzip_decompress, gzip_roundtrip, level_name, mask_crc32c, parent_dir,
+    player_label, push_i64_dec, push_u16_hex, push_u64_dec, server_conn_label, unmask_crc32c,
+};
+use std::os::linux;
+
+#[partial]
+fn test_gzip_roundtrip_and_rfc1952() -> bool {
+    let empty_ok = gzip_roundtrip(b"", 6, MAX_GZIP_DECOMPRESSED) == Ok(Vec::new());
+    let hello_ok = match gzip_roundtrip(b"Hello, Endgate Gzip!", 6, MAX_GZIP_DECOMPRESSED) {
+        Ok(v) => v.as_slice() == b"Hello, Endgate Gzip!",
+        Err(_) => false,
+    };
+    let mut big = Vec::with_capacity(4096);
+    let mut i: usize = 0;
+    while i < 4096 {
+        big.push((b'A' + ((i % 26) as u8)) as u8);
+        i += 1;
+    }
+    if big.len() > MAX_GZIP_DECOMPRESSED {
+        return false;
+    }
+    let gz_big = gzip_compress(big.as_slice(), 6);
+    let big_rt = match gzip_decompress(gz_big.as_slice(), MAX_GZIP_DECOMPRESSED) {
+        Ok(v) => v.as_slice() == big.as_slice(),
+        Err(_) => false,
+    };
+    let too_large_rej = gzip_decompress(gz_big.as_slice(), 100) == Err(GzipError::TooLarge);
+    let gz_hello = gzip_compress(b"abc", 6);
+    if gz_hello.len() < 18 {
+        return false;
+    }
+    let mut bad_crc = gz_hello.clone();
+    let crc_idx = bad_crc.len() - 8;
+    bad_crc[crc_idx] = bad_crc[crc_idx] ^ 0x01;
+    let rej_ok = gzip_decompress(b"short", MAX_GZIP_DECOMPRESSED) == Err(GzipError::Truncated)
+        && gzip_decompress(bad_crc.as_slice(), MAX_GZIP_DECOMPRESSED) == Err(GzipError::CrcMismatch);
+    empty_ok && hello_ok && big_rt && too_large_rej && rej_ok
+}
+
+#[total]
+fn test_levels_and_logfmt() -> bool {
+    let parsed = Levels::parse(" debug , ProxyConfig = TRACE , ProxyConfig = warn , dep::mod = error ");
+    let lv_ok = parsed.default_filter() == LevelFilter::Debug
+        && parsed.allows("Endgate", Level::Debug)
+        && parsed.allows("ProxyConfig", Level::Warn)
+        && !parsed.allows("ProxyConfig", Level::Info)
+        && parsed.most_verbose() == LevelFilter::Trace;
+    let dt = UtcDateTime { year: 2026, month: 12, day: 22, hour: 9, minute: 5, second: 3 };
+    let c_info = console_line(&dt, Level::Info, "started");
+    let c_warn = console_line_colored(&dt, Level::Warn, "careful", true);
+    let f_line = file_line(&dt, "Reactor", Level::Info, "Endgate", "ready");
+    let fmt_ok = level_name(Level::Error) == "ERROR"
+        && c_info.as_str() == "[09:05:03 INFO]: started"
+        && c_warn.as_str() == "\x1b[33m[09:05:03 WARN]: careful\x1b[m"
+        && f_line.as_str() == "[09:05:03] [Reactor/INFO] [Endgate]: ready\n"
+        && parent_dir("logs/latest.log") == "logs"
+        && archive_filename("logs/latest.log", &dt, 1).as_str() == "logs/2026-12-22-1.log.gz";
+    lv_ok && fmt_ok
+}
+
+#[total]
+fn test_fmt_and_crc32() -> bool {
+    let mut s = String::new();
+    push_u64_dec(&mut s, 0);
+    s.push_str(",");
+    push_u64_dec(&mut s, 18446744073709551615u64);
+    s.push_str(",");
+    push_i64_dec(&mut s, -9223372036854775808i64);
+    s.push_str(",");
+    push_u16_hex(&mut s, 0x0a1b);
+    let dec_ok = s.as_str() == "0,18446744073709551615,-9223372036854775808,a1b";
+
+    let ip4: [u8; 4] = [127, 0, 0, 1];
+    let ip6: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    let pl = player_label(Some("Steve"), &ip4, false, 19132);
+    let pl_unk = player_label(None, &ip6, true, 443);
+    let sc = server_conn_label(Some("Steve"), "lobby");
+    let lbl_ok = format_ip_port(&ip4, false, 19132).as_str() == "127.0.0.1:19132"
+        && format_ip_port(&ip6, true, 443).as_str() == "[0:0:0:0:0:0:0:1]:443"
+        && pl.as_str() == "[connected player] Steve (127.0.0.1:19132)"
+        && pl_unk.as_str() == "[connected player] unknown ([0:0:0:0:0:0:0:1]:443)"
+        && sc.as_str() == "[server connection] Steve -> lobby";
+
+    let crc_ok = crc32_ieee(b"123456789") == 0xcbf43926
+        && crc32c(b"123456789") == 0xe3069283
+        && unmask_crc32c(mask_crc32c(0xe3069283)) == 0xe3069283;
+    dec_ok && lbl_ok && crc_ok
+}
+
+#[unconfined]
+fn report(ok: bool, name: &[u8]) -> bool {
+    if ok {
+        let _ = linux::write(1, b"PASS ");
+    } else {
+        let _ = linux::write(1, b"FAIL ");
+    }
+    let _ = linux::write(1, name);
+    let _ = linux::write(1, b"\n");
+    ok
+}
+
+#[unconfined]
+#[never_panics]
+#[partial]
+fn main() -> u8 {
+    if !report(test_gzip_roundtrip_and_rfc1952(), b"gzip_roundtrip_and_rfc1952") {
+        1
+    } else if !report(test_levels_and_logfmt(), b"levels_and_logfmt") {
+        2
+    } else if !report(test_fmt_and_crc32(), b"fmt_and_crc32") {
+        3
+    } else {
+        let _ = linux::write(1, b"ALL_PASSED 3/3\n");
+        0
+    }
+}

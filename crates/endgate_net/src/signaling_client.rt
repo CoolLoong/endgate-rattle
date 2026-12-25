@@ -1,0 +1,181 @@
+use crate::signal_http::{
+    HttpSignalingError, answer_sdp, offer_request, parse_response, response_complete,
+    response_complete_eof,
+};
+use endgate_formats::push_u64_dec;
+
+ghost { from Prim.Native.Nat use min, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌ };
+ghost { from Rattle.endgate_net.types use signaling_client-SignalingProgress as SignalingProgress };
+ghost { from native.List use drop, length };
+
+pub const SIGNALING_MAX_RESPONSE: usize = 64 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SignalingError {
+    Timeout,
+    Closed,
+    TooLarge,
+    BadResponse,
+    Status(u16),
+    BadAnswer,
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub enum SignalingProgress {
+    Pending,
+    Answer(String),
+    Failed(SignalingError),
+}
+
+fn format_host_port(host: &str, port: u16) -> String {
+    let mut out = String::with_capacity(host.len().saturating_add(8));
+    let mut has_colon = false;
+    let hb = host.as_bytes();
+    let mut i: usize = 0;
+    'sc_col: while i < hb.len() {
+        if hb[i] == 58 {
+            has_colon = true;
+            break;
+        }
+        i += 1;
+    }
+    if has_colon && (hb.is_empty() || hb[0] != 91) {
+        out.push_str("[");
+        out.push_str(host);
+        out.push_str("]");
+    } else {
+        out.push_str(host);
+    }
+    out.push_str(":");
+    push_u64_dec(&mut out, port as u64);
+    out
+}
+
+#[derive(Clone, Drop)]
+pub struct SignalingClient {
+    deadline_ms: u64,
+    request: Vec<u8>,
+    sent: usize,
+    buf: Vec<u8>,
+    done: bool,
+    terminal: SignalingProgress,
+    ghost bounded: { length buf ≤ 65536 },
+    ghost sent_le: { sent ≤ length request },
+}
+
+impl SignalingClient {
+    pub fn new(
+        host: &str,
+        port: u16,
+        network_id: u64,
+        offer_sdp: &str,
+        now_ms: u64,
+        timeout_ms: u64,
+    ) -> SignalingClient
+        ensures {
+            (result.sent ≡ 0)
+            × (result.buf ≡ [])
+            × (result.deadline_ms ≡ min (now_ms + timeout_ms) (2 ^ 64 - 1))
+        }
+    {
+        let authority = format_host_port(host, port);
+        let request = offer_request(authority.as_str(), network_id, offer_sdp);
+        SignalingClient {
+            deadline_ms: now_ms.saturating_add(timeout_ms),
+            request,
+            sent: 0,
+            buf: Vec::new(),
+            done: false,
+            terminal: SignalingProgress::Pending,
+        }
+    }
+
+    pub fn pending_output(&self) -> &[u8]
+        ensures { result.now ≡ drop self.now.sent self.now.request }
+    {
+        &self.request.as_slice()[self.sent..self.request.len()]
+    }
+
+    pub fn advance_output(&mut self, n: usize)
+        ensures { self.new.sent ≡ min (self.old.sent + n) (length self.old.request) }
+    {
+        let rem = self.request.len() - self.sent;
+        let step = if n < rem { n } else { rem };
+        self.sent += step;
+    }
+
+    fn finish(&mut self, progress: SignalingProgress) -> SignalingProgress {
+        self.done = true;
+        self.terminal = progress.clone();
+        progress
+    }
+
+    pub fn on_bytes(&mut self, data: &[u8]) -> SignalingProgress {
+        if self.done {
+            return self.terminal.clone();
+        }
+        if self.buf.len() > SIGNALING_MAX_RESPONSE
+            || data.len() > SIGNALING_MAX_RESPONSE - self.buf.len()
+        {
+            return self.finish(SignalingProgress::Failed(SignalingError::TooLarge));
+        }
+        self.buf.extend_from_copies(data);
+        if !response_complete(self.buf.as_slice()) {
+            return SignalingProgress::Pending;
+        }
+        let status = match parse_response(self.buf.as_slice()) {
+            Ok((st, _)) => st,
+            Err(_) => {
+                return self.finish(SignalingProgress::Failed(SignalingError::BadResponse));
+            }
+        };
+        if status != 200 {
+            return self.finish(SignalingProgress::Failed(SignalingError::Status(status)));
+        }
+        match answer_sdp(self.buf.as_slice()) {
+            Ok(sdp) => self.finish(SignalingProgress::Answer(sdp)),
+            Err(HttpSignalingError::HttpStatus(st)) => {
+                self.finish(SignalingProgress::Failed(SignalingError::Status(st)))
+            }
+            Err(_) => self.finish(SignalingProgress::Failed(SignalingError::BadAnswer)),
+        }
+    }
+
+    pub fn on_eof(&mut self) -> SignalingProgress {
+        if self.done {
+            return self.terminal.clone();
+        }
+        if response_complete_eof(self.buf.as_slice()) {
+            let status = match parse_response(self.buf.as_slice()) {
+                Ok((st, _)) => st,
+                Err(_) => {
+                    return self.finish(SignalingProgress::Failed(SignalingError::BadResponse));
+                }
+            };
+            if status != 200 {
+                return self.finish(SignalingProgress::Failed(SignalingError::Status(status)));
+            }
+            return match answer_sdp(self.buf.as_slice()) {
+                Ok(sdp) => self.finish(SignalingProgress::Answer(sdp)),
+                Err(_) => self.finish(SignalingProgress::Failed(SignalingError::BadAnswer)),
+            };
+        }
+        self.finish(SignalingProgress::Failed(SignalingError::Closed))
+    }
+
+    pub fn on_timeout(&mut self, now_ms: u64) -> SignalingProgress
+        ensures { (self.old.done ≡ false) → now_ms < self.old.deadline_ms → result ≡ SignalingProgress.Pending }
+    {
+        if self.done {
+            return self.terminal.clone();
+        }
+        if now_ms < self.deadline_ms {
+            return SignalingProgress::Pending;
+        }
+        self.finish(SignalingProgress::Failed(SignalingError::Timeout))
+    }
+
+    pub const fn deadline_ms(&self) -> u64 {
+        self.deadline_ms
+    }
+}

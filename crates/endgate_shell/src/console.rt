@@ -1,0 +1,240 @@
+use crate::appender::{Logger, TerminalConsoleAppender};
+use crate::os::{EPOLLERR, EPOLLHUP, EPOLLIN, EpollEvent, EpollPoller};
+use crate::server::ProxyServer;
+use endgate_formats::{Level, render_mc_formatting};
+use std::env;
+use std::os::linux;
+
+const TOK_STDIN: u64 = 1;
+const TOK_SIGNAL: u64 = 2;
+const TOK_COMPLETE: u64 = 3;
+
+#[partial]
+#[unconfined]
+fn write_all_fd(fd: u32, bytes: &[u8]) {
+    let mut off: usize = 0;
+    while off < bytes.len() {
+        let rc = linux::write(fd, &bytes[off..bytes.len()]);
+        if rc <= 0 {
+            if rc == -4 {
+                continue;
+            }
+            break;
+        }
+        off = off.saturating_add(rc as usize);
+    }
+}
+
+#[partial]
+#[unconfined]
+fn write_line_stdout(s: &str) {
+    let mut out = String::from(s);
+    out.push_str("\n");
+    write_all_fd(1, out.as_bytes());
+}
+
+#[partial]
+fn parse_env_fd(name: &str) -> Option<u32> {
+    let Ok(val) = env::var(name) else {
+        return None;
+    };
+    let b = val.as_bytes();
+    if b.is_empty() || b.len() > 10 {
+        return None;
+    }
+    let mut acc: u64 = 0;
+    let mut i: usize = 0;
+    while i < b.len() {
+        let ch = b[i];
+        if ch < 48 || ch > 57 {
+            return None;
+        }
+        acc = acc.saturating_mul(10).saturating_add((ch - 48) as u64);
+        i += 1;
+    }
+    if acc < 3 || acc > 0x7fff_ffff {
+        return None;
+    }
+    Some(acc as u32)
+}
+
+#[partial]
+#[unconfined]
+fn emit_console_reply(logger: Option<&Logger>, text: &str) {
+    if let Some(lg) = logger {
+        lg.log_now("Console", Level::Info, "Console", text);
+    } else {
+        let rendered = render_mc_formatting(text, TerminalConsoleAppender::new().uses_colors());
+        write_line_stdout(rendered.as_str());
+    }
+}
+
+#[partial]
+#[unconfined]
+pub fn run_console(proxy: &ProxyServer) {
+    run_console_with_signals(proxy, None, None);
+}
+
+#[partial]
+#[unconfined]
+pub fn run_console_with_signals(
+    proxy: &ProxyServer,
+    signal_fd: Option<u32>,
+    logger: Option<&Logger>,
+) {
+    let Ok(poller) = EpollPoller::create() else {
+        return;
+    };
+    let mut stdin_open = poller.add(0, EPOLLIN, TOK_STDIN).is_ok();
+    let has_sig = match signal_fd {
+        Some(sfd) => poller.add(sfd, EPOLLIN, TOK_SIGNAL).is_ok(),
+        None => false,
+    };
+    let comp_fds = match (
+        parse_env_fd("ENDGATE_COMPLETE_RX_FD"),
+        parse_env_fd("ENDGATE_COMPLETE_TX_FD"),
+    ) {
+        (Some(rx), Some(tx)) => {
+            if poller.add(rx, EPOLLIN, TOK_COMPLETE).is_ok() {
+                Some((rx, tx))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    let mut comp_open = comp_fds.is_some();
+    let mut line_buf: Vec<u8> = Vec::with_capacity(256);
+    let mut comp_buf: Vec<u8> = Vec::with_capacity(256);
+    let mut chunk = [0u8; 256];
+    let mut events = [EpollEvent::new(0, 0); 8];
+
+    while !proxy.is_shutdown() {
+        if !stdin_open && !has_sig && !comp_open {
+            break;
+        }
+        let ready = match poller.wait(&mut events, Some(100)) {
+            Ok(n) => n,
+            Err(_) => 0,
+        };
+        let mut ei: usize = 0;
+        while ei < ready && ei < events.len() {
+            let ev = events[ei];
+            if ev.token == TOK_SIGNAL {
+                if let Some(sfd) = signal_fd {
+                    let mut siginfo = [0u8; 128];
+                    let _ = linux::read(sfd, &mut siginfo);
+                }
+                return;
+            } else if ev.token == TOK_STDIN {
+                let rc = linux::read(0, &mut chunk);
+                if rc <= 0 {
+                    if rc != -4 {
+                        let _ = poller.delete(0);
+                        stdin_open = false;
+                        if !has_sig {
+                            return;
+                        }
+                    }
+                } else {
+                    let n = rc as usize;
+                    let limit = if n <= chunk.len() { n } else { chunk.len() };
+                    let mut i: usize = 0;
+                    while i < limit {
+                        let b = chunk[i];
+                        if b == 10 {
+                            if let Ok(raw) = core::str::from_utf8(line_buf.as_slice()) {
+                                let trimmed = trim_line(raw);
+                                if !trimmed.is_empty() {
+                                    let replies = proxy.execute_console_command(trimmed);
+                                    let mut k: usize = 0;
+                                    while k < replies.len() {
+                                        emit_console_reply(logger, replies[k].as_str());
+                                        k += 1;
+                                    }
+                                }
+                            }
+                            line_buf.clear();
+                            if proxy.is_shutdown() {
+                                return;
+                            }
+                        } else if b != 13 && line_buf.len() < 4096 {
+                            line_buf.push(b);
+                        }
+                        i += 1;
+                    }
+                }
+                if (ev.events & (EPOLLERR | EPOLLHUP)) != 0 && stdin_open {
+                    let _ = poller.delete(0);
+                    stdin_open = false;
+                    if !has_sig && !comp_open {
+                        return;
+                    }
+                }
+            } else if ev.token == TOK_COMPLETE {
+                if let Some((rx_fd, tx_fd)) = comp_fds {
+                    let rc = linux::read(rx_fd, &mut chunk);
+                    if rc <= 0 {
+                        if rc != -4 {
+                            let _ = poller.delete(rx_fd);
+                            comp_open = false;
+                        }
+                    } else {
+                        let n = rc as usize;
+                        let limit = if n <= chunk.len() { n } else { chunk.len() };
+                        let mut i: usize = 0;
+                        while i < limit {
+                            let b = chunk[i];
+                            if b == 10 {
+                                let mut resp = String::new();
+                                if let Ok(raw) = core::str::from_utf8(comp_buf.as_slice()) {
+                                    let cands = proxy.suggest_console_command(raw);
+                                    let mut ci: usize = 0;
+                                    while ci < cands.len() {
+                                        if ci > 0 {
+                                            resp.push_str("\t");
+                                        }
+                                        resp.push_str(cands[ci].as_str());
+                                        ci += 1;
+                                    }
+                                }
+                                resp.push_str("\n");
+                                write_all_fd(tx_fd, resp.as_bytes());
+                                comp_buf.clear();
+                            } else if b != 13 && comp_buf.len() < 4096 {
+                                comp_buf.push(b);
+                            }
+                            i += 1;
+                        }
+                    }
+                    if (ev.events & (EPOLLERR | EPOLLHUP)) != 0 && comp_open {
+                        let _ = poller.delete(rx_fd);
+                        comp_open = false;
+                    }
+                }
+            }
+            ei += 1;
+        }
+    }
+}
+
+#[total]
+pub fn trim_line<'a>(s: &'a str) -> &'a str {
+    let b = s.as_bytes();
+    let mut start: usize = 0;
+    'tl_l: while start < b.len() && (b[start] == 32 || b[start] == 9) {
+        start += 1;
+    }
+    let mut end = b.len();
+    'tl_r: while end > start && (b[end - 1] == 32 || b[end - 1] == 9) {
+        end -= 1;
+    }
+    if s.is_char_boundary(end) {
+        let (pref, _) = s.split_at(end);
+        if pref.is_char_boundary(start) {
+            let (_, mid) = pref.split_at(start);
+            return mid;
+        }
+    }
+    s
+}

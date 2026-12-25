@@ -1,0 +1,101 @@
+from Prim.Native.Nat use bit_and, ℕ, ◌%◌
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.endgate_wire.types use idmap-EntityMap as EntityMap
+from RattleIntegers.Integer use eqb_ℤ, ℤ
+from native.Bits use bit_and-two-pow-sub-one
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.Path use refl, ◌≡◌
+
+pub mask_id_1024 : (n : ℕ) → bit_and n 1023 ≡ n % 1024
+mask_id_1024 n = bit_and-two-pow-sub-one 10 n
+
+pub by_bool : {A : Type 0} (b : Bool) → (b ≡ true → A) → (b ≡ false → A) → A
+by_bool true pt _ = pt refl
+by_bool false _ pf = pf refl
+
+abbrev pub eqb_int : ℤ → ℤ → Bool
+eqb_int a b = eqb_ℤ a b
+
+pub eqb_int_iff : (a b : ℤ) → (eqb_int a b ≡ true → a ≡ b) × (a ≡ b → eqb_int a b ≡ true)
+eqb_int_iff a b = (λ h. grind auto, λ h. grind auto)
+
+abbrev pub spec_entity_map_is_identity : EntityMap → Bool
+spec_entity_map_is_identity m =
+    eqb m.client_runtime.field-0 m.server_runtime.field-0
+    && eqb_int m.client_unique.field-0 m.server_unique.field-0
+
+abbrev pub swap_id : (c s x : ℕ) → ℕ
+swap_id c s x =
+    cond (eqb c s)
+      x
+      (cond (eqb x c)
+        s
+        (cond (eqb x s) c x))
+
+abbrev pub swap_id_changed : (c s x : ℕ) → Bool
+swap_id_changed c s x =
+    cond (eqb c s)
+      false
+      (cond (eqb x c)
+        true
+        (cond (eqb x s) true false))
+
+pub swap_id_involution : (c s x : ℕ) → swap_id c s (swap_id c s x) ≡ x
+swap_id_involution c s x =
+    by_bool (eqb c s)
+      (λ hcs. grind only hcs)
+      (λ hcs.
+        by_bool (eqb x c)
+          (λ hxc.
+            let eq_xc : x ≡ c = grind auto in
+            let hsc : eqb s c ≡ false = grind auto in
+            let hss : eqb s s ≡ true = grind auto in
+            grind only (hcs, hxc, eq_xc, hsc, hss))
+          (λ hxc.
+            by_bool (eqb x s)
+              (λ hxs.
+                let eq_xs : x ≡ s = grind auto in
+                let hcc : eqb c c ≡ true = grind auto in
+                grind only (hcs, hxc, hxs, eq_xs, hcc))
+              (λ hxs. grind only (hcs, hxc, hxs))))
+
+abbrev pub swap_unique_id : (c s x : ℤ) → ℤ
+swap_unique_id c s x =
+    cond (eqb_int c s)
+      x
+      (cond (eqb_int x c)
+        s
+        (cond (eqb_int x s) c x))
+
+abbrev pub swap_unique_changed : (c s x : ℤ) → Bool
+swap_unique_changed c s x =
+    cond (eqb_int c s)
+      false
+      (cond (eqb_int x c)
+        true
+        (cond (eqb_int x s) true false))
+
+pub swap_unique_involution : (c s x : ℤ) → swap_unique_id c s (swap_unique_id c s x) ≡ x
+swap_unique_involution c s x =
+    by_bool (eqb_int c s)
+      (λ hcs. grind only hcs)
+      (λ hcs.
+        by_bool (eqb_int x c)
+          (λ hxc.
+            let eq_xc : x ≡ c = (eqb_int_iff x c).0 hxc in
+            let hsc : eqb_int s c ≡ false = grind auto in
+            let hss : eqb_int s s ≡ true = grind auto in
+            grind only (hcs, hxc, eq_xc, hsc, hss))
+          (λ hxc.
+            by_bool (eqb_int x s)
+              (λ hxs.
+                let eq_xs : x ≡ s = (eqb_int_iff x s).0 hxs in
+                let hcc : eqb_int c c ≡ true = grind auto in
+                grind only (hcs, hxc, hxs, eq_xs, hcc))
+              (λ hxs. grind only (hcs, hxc, hxs))))
+
+abbrev pub is_actor_id_key : ℕ → Bool
+is_actor_id_key id =
+    eqb id 5 || eqb id 6 || eqb id 37 || eqb id 49 || eqb id 50
+    || eqb id 51 || eqb id 68 || eqb id 85 || eqb id 88

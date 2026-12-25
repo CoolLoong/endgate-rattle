@@ -1,0 +1,559 @@
+use endgate_protocol_gen::commands::{
+    AvailableCommandsPacket, AvailableCommandsPacketCommandData,
+    AvailableCommandsPacketEnumData, AvailableCommandsPacketOverloadData,
+    AvailableCommandsPacketParamData, CommandPermissionLevel, Commands,
+};
+use endgate_wire::BStr;
+
+const COMMAND_FLAGS: u16 = 0x80;
+const PARSE_VALID: u32 = 0x10_0000;
+const PARSE_ENUM: u32 = 0x20_0000;
+const PARSE_INT: u32 = PARSE_VALID | 0x01;
+const PARSE_FLOAT: u32 = PARSE_VALID | 0x03;
+const PARSE_TARGET: u32 = PARSE_VALID | 0x08;
+const PARSE_STRING: u32 = PARSE_VALID | 0x38;
+const PARSE_RAW_TEXT: u32 = PARSE_VALID | 0x44;
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct PluginCommandParam {
+    pub name: String,
+    pub kind: u8,
+    pub optional: bool,
+    pub enum_values: Vec<String>,
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct PluginCommandOverload {
+    pub params: Vec<PluginCommandParam>,
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct PluginCommandDecl {
+    pub name: String,
+    pub aliases: Vec<String>,
+    pub description: String,
+    pub overloads: Vec<PluginCommandOverload>,
+}
+
+pub const CMD_PERM_ENDGATE_DUMP: u8 = 1 << 0;
+pub const CMD_PERM_ENDGATE_INFO: u8 = 1 << 1;
+pub const CMD_PERM_ENDGATE_PLUGINS: u8 = 1 << 2;
+pub const CMD_PERM_ENDGATE_RELOAD: u8 = 1 << 3;
+pub const CMD_PERM_ENDGATE_MASK: u8 = 0x0f;
+pub const CMD_PERM_SERVER: u8 = 1 << 4;
+pub const CMD_PERM_GLIST: u8 = 1 << 5;
+pub const CMD_PERM_SEND: u8 = 1 << 6;
+pub const CMD_PERM_ALL: u8 = 0x7f;
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct InjectSpec {
+    pub builtin_mask: u8,
+    pub server_names_sorted: Vec<String>,
+    pub plugin_commands: Vec<PluginCommandDecl>,
+}
+
+fn index_of_enum_value(values: &mut Vec<BStr>, value: &str) -> u32
+    ensures { take (length values.old) values.new ≡ values.old }
+{
+    let vb = value.as_bytes();
+    let mut i: usize = 0;
+    'io_ev: while i < values.len() {
+        if values[i].as_bytes() == vb {
+            return (i & 0xFFFF_FFFF) as u32;
+        }
+        i += 1;
+    }
+    let idx = values.len();
+    values.push(BStr::from_str(value));
+    (idx & 0xFFFF_FFFF) as u32
+}
+
+fn push_usize_dec(out: &mut String, n: usize) {
+    if n == 0 {
+        out.push_str("0");
+        return;
+    }
+    let mut digits = [0u8; 20];
+    let mut count: usize = 0;
+    let mut v = n;
+    for _ in 0..20 {
+        if v == 0 {
+            break;
+        }
+        if count < 20 {
+            digits[count] = 48u8 + ((v % 10) as u8);
+            count += 1;
+        }
+        v /= 10;
+    }
+    let mut rev = [0u8; 20];
+    let mut ri: usize = 0;
+    for _ in 0..20 {
+        if ri >= count {
+            break;
+        }
+        let src = count - 1 - ri;
+        if src < 20 && ri < 20 {
+            rev[ri] = digits[src];
+        }
+        ri += 1;
+    }
+    if count <= 20 {
+        if let Ok(s) = core::str::from_utf8(&rev[0..count]) {
+            out.push_str(s);
+        }
+    }
+}
+
+fn enum_values_match(
+    packet: &AvailableCommandsPacket,
+    enum_idx: usize,
+    expected: &[String],
+) -> bool {
+    if enum_idx >= packet.enums.len() {
+        return false;
+    }
+    let vals = packet.enums[enum_idx].values.as_slice();
+    if vals.len() != expected.len() {
+        return false;
+    }
+    let mut k: usize = 0;
+    for exp in expected {
+        if k >= vals.len() {
+            return false;
+        }
+        let v_idx = vals[k] as usize;
+        if v_idx >= packet.enum_values.len() {
+            return false;
+        }
+        if packet.enum_values[v_idx].as_bytes() != exp.as_bytes() {
+            return false;
+        }
+        k = k.saturating_add(1);
+    }
+    true
+}
+
+fn contains_u32(list: &[u32], needle: u32) -> bool {
+    for v in list {
+        if *v == needle {
+            return true;
+        }
+    }
+    false
+}
+
+fn repoint_enum_symbol(
+    commands: &mut Vec<AvailableCommandsPacketCommandData>,
+    old_sym: u32,
+    new_sym: u32,
+) {
+    let mut ci: usize = 0;
+    're_c: while ci < commands.len() {
+        let ovs = &mut commands[ci].overloads;
+        let mut oi: usize = 0;
+        're_o: while oi < ovs.len() {
+            let ps = &mut ovs[oi].params;
+            let mut pi: usize = 0;
+            're_p: while pi < ps.len() {
+                if ps[pi].parse_symbol == old_sym {
+                    ps[pi].parse_symbol = new_sym;
+                }
+                pi += 1;
+            }
+            oi += 1;
+        }
+        ci += 1;
+    }
+}
+
+fn find_enum_by_name(enums: &[AvailableCommandsPacketEnumData], name: &str) -> Option<usize> {
+    let nb = name.as_bytes();
+    let mut i: usize = 0;
+    for e in enums {
+        if e.name.as_bytes() == nb {
+            return Some(i);
+        }
+        i = i.saturating_add(1);
+    }
+    None
+}
+
+fn append_command_name_enum(packet: &mut AvailableCommandsPacket, names: &[String])
+    ensures {
+        (take (length packet.old.enum_values) packet.new.enum_values ≡ packet.old.enum_values)
+        × (take (length packet.old.enums) packet.new.enums ≡ packet.old.enums)
+    }
+{
+    if names.is_empty() {
+        return;
+    }
+    let Some(old_idx) = find_enum_by_name(packet.enums.as_slice(), "CommandName") else {
+        return;
+    };
+    if old_idx >= packet.enums.len() {
+        return;
+    }
+    let mut new_vals = packet.enums[old_idx].values.clone();
+    let mut changed = false;
+    let mut ni: usize = 0;
+    'acn_n: while ni < names.len() {
+        let ev_idx = index_of_enum_value(&mut packet.enum_values, names[ni].as_str());
+        if !contains_u32(new_vals.as_slice(), ev_idx) {
+            new_vals.push(ev_idx);
+            changed = true;
+        }
+        ni += 1;
+    }
+    if !changed {
+        return;
+    }
+    let new_idx = packet.enums.len();
+    let mut ename = String::from("EndgateCommandName_");
+    push_usize_dec(&mut ename, new_idx);
+    packet.enums.push(AvailableCommandsPacketEnumData {
+        name: BStr::from_str(ename.as_str()),
+        values: new_vals,
+    });
+    let old_sym = PARSE_VALID | PARSE_ENUM | ((old_idx & 0x000F_FFFF) as u32);
+    let new_sym = PARSE_VALID | PARSE_ENUM | ((new_idx & 0x000F_FFFF) as u32);
+    repoint_enum_symbol(&mut packet.commands, old_sym, new_sym);
+}
+
+fn declare_enum(
+    packet: &mut AvailableCommandsPacket,
+    param_name: &str,
+    enum_name: &str,
+    enum_values: &[String],
+    optional: bool,
+) -> AvailableCommandsPacketParamData
+    ensures {
+        (take (length packet.old.enum_values) packet.new.enum_values ≡ packet.old.enum_values)
+        × (take (length packet.old.enums) packet.new.enums ≡ packet.old.enums)
+    }
+{
+    let eb = enum_name.as_bytes();
+    let mut found: Option<usize> = None;
+    let mut name_taken = false;
+    let mut i: usize = 0;
+    'de_f: while i < packet.enums.len() {
+        if packet.enums[i].name.as_bytes() == eb {
+            if enum_values_match(packet, i, enum_values) {
+                found = Some(i);
+                break;
+            }
+            name_taken = true;
+        }
+        i += 1;
+    }
+    let idx = match found {
+        Some(ix) => ix,
+        None => {
+            let mut vals = Vec::with_capacity(enum_values.len());
+            let mut j: usize = 0;
+            'de_v: while j < enum_values.len() {
+                vals.push(index_of_enum_value(
+                    &mut packet.enum_values,
+                    enum_values[j].as_str(),
+                ));
+                j += 1;
+            }
+            let pos = packet.enums.len();
+            let final_name = if name_taken {
+                let mut u = String::from(enum_name);
+                u.push_str("_");
+                push_usize_dec(&mut u, pos);
+                u
+            } else {
+                String::from(enum_name)
+            };
+            packet.enums.push(AvailableCommandsPacketEnumData {
+                name: BStr::from_str(final_name.as_str()),
+                values: vals,
+            });
+            pos
+        }
+    };
+    AvailableCommandsPacketParamData {
+        name: BStr::from_str(param_name),
+        parse_symbol: PARSE_VALID | PARSE_ENUM | ((idx & 0x000F_FFFF) as u32),
+        optional,
+        param_options: 0,
+    }
+}
+
+fn remove_command_by_name(packet: &mut AvailableCommandsPacket, name: &str)
+    ensures {
+        (packet.new.enum_values ≡ packet.old.enum_values)
+        × (packet.new.enums ≡ packet.old.enums)
+    }
+{
+    let nb = name.as_bytes();
+    let mut i: usize = 0;
+    'rc_n: while i < packet.commands.len() {
+        if packet.commands[i].name.as_bytes() == nb {
+            let _ = packet.commands.remove(i);
+        } else {
+            i += 1;
+        }
+    }
+}
+
+fn build_plugin_overloads(
+    packet: &mut AvailableCommandsPacket,
+    cmd_name: &str,
+    overloads: &[PluginCommandOverload],
+) -> Vec<AvailableCommandsPacketOverloadData>
+    ensures {
+        (take (length packet.old.enum_values) packet.new.enum_values ≡ packet.old.enum_values)
+        × (take (length packet.old.enums) packet.new.enums ≡ packet.old.enums)
+    }
+{
+    if overloads.is_empty() {
+        let mut single = Vec::with_capacity(1);
+        single.push(AvailableCommandsPacketOverloadData {
+            is_chaining: false,
+            params: Vec::new(),
+        });
+        return single;
+    }
+    let mut out = Vec::with_capacity(overloads.len());
+    let mut oi: usize = 0;
+    'bpo_o: while oi < overloads.len() {
+        let src_params = overloads[oi].params.as_slice();
+        let mut dst_params = Vec::with_capacity(src_params.len());
+        let mut pi: usize = 0;
+        'bpo_p: while pi < src_params.len() {
+            let sp = &src_params[pi];
+            let pd = if sp.kind == 5 {
+                let mut ename = String::from("EndgatePlugin_");
+                ename.push_str(cmd_name);
+                ename.push_str("_");
+                push_usize_dec(&mut ename, oi);
+                ename.push_str("_");
+                push_usize_dec(&mut ename, pi);
+                ename.push_str("_");
+                ename.push_str(sp.name.as_str());
+                declare_enum(
+                    packet,
+                    sp.name.as_str(),
+                    ename.as_str(),
+                    sp.enum_values.as_slice(),
+                    sp.optional,
+                )
+            } else {
+                let sym = match sp.kind {
+                    1 => PARSE_INT,
+                    2 => PARSE_FLOAT,
+                    3 => PARSE_TARGET,
+                    4 => PARSE_RAW_TEXT,
+                    _ => PARSE_STRING,
+                };
+                AvailableCommandsPacketParamData {
+                    name: BStr::from_str(sp.name.as_str()),
+                    parse_symbol: sym,
+                    optional: sp.optional,
+                    param_options: 0,
+                }
+            };
+            dst_params.push(pd);
+            pi += 1;
+        }
+        out.push(AvailableCommandsPacketOverloadData {
+            is_chaining: false,
+            params: dst_params,
+        });
+        oi += 1;
+    }
+    out
+}
+
+fn inject_plugin_commands(
+    packet: &mut AvailableCommandsPacket,
+    cmds: &[PluginCommandDecl],
+    injected_names: &mut Vec<String>,
+)
+    ensures {
+        (take (length packet.old.enum_values) packet.new.enum_values ≡ packet.old.enum_values)
+        × (take (length packet.old.enums) packet.new.enums ≡ packet.old.enums)
+    }
+{
+    let mut ci: usize = 0;
+    'ipc_c: while ci < cmds.len() {
+        let cmd = &cmds[ci];
+        let overloads = build_plugin_overloads(packet, cmd.name.as_str(), cmd.overloads.as_slice());
+        remove_command_by_name(packet, cmd.name.as_str());
+        injected_names.push(cmd.name.clone());
+        packet.commands.push(AvailableCommandsPacketCommandData {
+            name: BStr::from_str(cmd.name.as_str()),
+            description: BStr::from_str(cmd.description.as_str()),
+            flags: COMMAND_FLAGS,
+            permission: CommandPermissionLevel::ANY,
+            alias_enum: -1,
+            chained_subcommand_indexes: Vec::new(),
+            overloads: overloads.clone(),
+        });
+        let mut ai: usize = 0;
+        'ipc_a: while ai < cmd.aliases.len() {
+            let alias = cmd.aliases[ai].as_str();
+            if alias != cmd.name.as_str() {
+                remove_command_by_name(packet, alias);
+                injected_names.push(String::from(alias));
+                packet.commands.push(AvailableCommandsPacketCommandData {
+                    name: BStr::from_str(alias),
+                    description: BStr::from_str(cmd.description.as_str()),
+                    flags: COMMAND_FLAGS,
+                    permission: CommandPermissionLevel::ANY,
+                    alias_enum: -1,
+                    chained_subcommand_indexes: Vec::new(),
+                    overloads: overloads.clone(),
+                });
+            }
+            ai += 1;
+        }
+        ci += 1;
+    }
+}
+
+fn inject_packet(packet: &mut AvailableCommandsPacket, spec: &InjectSpec, builtin_mask: u8)
+    ensures {
+        (take (length packet.old.enum_values) packet.new.enum_values ≡ packet.old.enum_values)
+        × (take (length packet.old.enums) packet.new.enums ≡ packet.old.enums)
+    }
+{
+    let s_slice = spec.server_names_sorted.as_slice();
+    let mut injected_names: Vec<String> = Vec::new();
+    if (builtin_mask & CMD_PERM_ENDGATE_MASK) != 0 {
+        remove_command_by_name(packet, "endgate");
+        injected_names.push(String::from("endgate"));
+        let mut subs = Vec::with_capacity(4);
+        if (builtin_mask & CMD_PERM_ENDGATE_DUMP) != 0 {
+            subs.push(String::from("dump"));
+        }
+        if (builtin_mask & CMD_PERM_ENDGATE_INFO) != 0 {
+            subs.push(String::from("info"));
+        }
+        if (builtin_mask & CMD_PERM_ENDGATE_PLUGINS) != 0 {
+            subs.push(String::from("plugins"));
+        }
+        if (builtin_mask & CMD_PERM_ENDGATE_RELOAD) != 0 {
+            subs.push(String::from("reload"));
+        }
+        let p = declare_enum(packet, "subcommand", "EndgateSubcommand", subs.as_slice(), true);
+        let mut params = Vec::with_capacity(1);
+        params.push(p);
+        let mut overloads = Vec::with_capacity(1);
+        overloads.push(AvailableCommandsPacketOverloadData {
+            is_chaining: false,
+            params,
+        });
+        packet.commands.push(AvailableCommandsPacketCommandData {
+            name: BStr::from_str("endgate"),
+            description: BStr::from_str("Shows what the proxy is"),
+            flags: COMMAND_FLAGS,
+            permission: CommandPermissionLevel::ANY,
+            alias_enum: -1,
+            chained_subcommand_indexes: Vec::new(),
+            overloads,
+        });
+    }
+    if (builtin_mask & CMD_PERM_SERVER) != 0 {
+        remove_command_by_name(packet, "server");
+        injected_names.push(String::from("server"));
+        let p = declare_enum(packet, "server", "EndgateServer", s_slice, true);
+        let mut params = Vec::with_capacity(1);
+        params.push(p);
+        let mut overloads = Vec::with_capacity(1);
+        overloads.push(AvailableCommandsPacketOverloadData {
+            is_chaining: false,
+            params,
+        });
+        packet.commands.push(AvailableCommandsPacketCommandData {
+            name: BStr::from_str("server"),
+            description: BStr::from_str("Connects you to another server"),
+            flags: COMMAND_FLAGS,
+            permission: CommandPermissionLevel::ANY,
+            alias_enum: -1,
+            chained_subcommand_indexes: Vec::new(),
+            overloads,
+        });
+    }
+    if (builtin_mask & CMD_PERM_GLIST) != 0 {
+        remove_command_by_name(packet, "glist");
+        injected_names.push(String::from("glist"));
+        let mut vals = Vec::with_capacity(s_slice.len().saturating_add(1));
+        for s in s_slice {
+            vals.push(s.clone());
+        }
+        vals.push(String::from("all"));
+        let p = declare_enum(packet, "server", "EndgateGlistServer", vals.as_slice(), true);
+        let mut params = Vec::with_capacity(1);
+        params.push(p);
+        let mut overloads = Vec::with_capacity(1);
+        overloads.push(AvailableCommandsPacketOverloadData {
+            is_chaining: false,
+            params,
+        });
+        packet.commands.push(AvailableCommandsPacketCommandData {
+            name: BStr::from_str("glist"),
+            description: BStr::from_str("Lists the players on the proxy"),
+            flags: COMMAND_FLAGS,
+            permission: CommandPermissionLevel::ANY,
+            alias_enum: -1,
+            chained_subcommand_indexes: Vec::new(),
+            overloads,
+        });
+    }
+    if (builtin_mask & CMD_PERM_SEND) != 0 {
+        remove_command_by_name(packet, "send");
+        injected_names.push(String::from("send"));
+        let p1 = AvailableCommandsPacketParamData {
+            name: BStr::from_str("player"),
+            parse_symbol: PARSE_STRING,
+            optional: false,
+            param_options: 0,
+        };
+        let p2 = declare_enum(packet, "server", "EndgateServer", s_slice, false);
+        let mut params = Vec::with_capacity(2);
+        params.push(p1);
+        params.push(p2);
+        let mut overloads = Vec::with_capacity(1);
+        overloads.push(AvailableCommandsPacketOverloadData {
+            is_chaining: false,
+            params,
+        });
+        packet.commands.push(AvailableCommandsPacketCommandData {
+            name: BStr::from_str("send"),
+            description: BStr::from_str("Sends players to another server"),
+            flags: COMMAND_FLAGS,
+            permission: CommandPermissionLevel::ANY,
+            alias_enum: -1,
+            chained_subcommand_indexes: Vec::new(),
+            overloads,
+        });
+    }
+    if !spec.plugin_commands.is_empty() {
+        inject_plugin_commands(packet, spec.plugin_commands.as_slice(), &mut injected_names);
+    }
+    if !injected_names.is_empty() {
+        append_command_name_enum(packet, injected_names.as_slice());
+    }
+}
+
+pub fn inject_with_mask(c: &mut Commands, spec: &InjectSpec, builtin_mask: u8)
+    ensures appends_only {
+        specs.enum_values_prefix c.old c.new × specs.enums_prefix c.old c.new
+    }
+{
+    match c {
+        Commands::A(pkt) => inject_packet(pkt, spec, builtin_mask),
+    }
+}
+
+pub fn inject(c: &mut Commands, spec: &InjectSpec)
+    ensures appends_only {
+        specs.enum_values_prefix c.old c.new × specs.enums_prefix c.old c.new
+    }
+{
+    inject_with_mask(c, spec, spec.builtin_mask)
+}

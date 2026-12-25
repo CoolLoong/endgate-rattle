@@ -1,0 +1,120 @@
+use crate::kernel::Kernel;
+use endgate_auth::JwksSnapshot;
+use endgate_formats::MAX_DECOMPRESSED;
+use endgate_protocol::consts;
+use endgate_session::{
+    ClientHandshake, Clock, CloseMode, Effect, LoginCfg, LoginStep, Player, PlayerId,
+    close_player_links, close_with_disconnect, resume_awaiting_keys,
+};
+
+impl Kernel {
+    pub(crate) fn on_keys(&mut self, clock: Clock, snap: JwksSnapshot, fx: &mut Vec<Effect>) {
+        self.jwks.on_keys(snap, clock.mono_ms);
+        self.resume_awaiting_players(clock, true, fx);
+        self.resume_parked_offers(clock, fx);
+    }
+
+    pub(crate) fn on_keys_failed(&mut self, clock: Clock, fx: &mut Vec<Effect>) {
+        self.jwks.on_failed();
+        self.resume_awaiting_players(clock, false, fx);
+        self.reject_parked_offers(fx);
+    }
+
+    fn resume_awaiting_players(&mut self, clock: Clock, has_keys: bool, fx: &mut Vec<Effect>) {
+        let rt_ms = self.read_timeout_ms();
+        let ids = self.players.ids();
+        let mut authed: Vec<(PlayerId, ClientHandshake)> = Vec::new();
+        let mut i: usize = 0;
+        'ak_l: while i < ids.len() {
+            let pid = ids[i];
+            let job_id = self.alloc_compute_job();
+            if let Some(mut entry) = self.players.take(pid) {
+                let is_ak = match &entry.player {
+                    Player::AwaitingKeys(_) => true,
+                    _ => false,
+                };
+                if is_ak {
+                    let old_p = core::mem::replace(
+                        &mut entry.player,
+                        Player::Closing(endgate_session::Closing {
+                            deadline_ms: u64::MAX,
+                            was_online: None,
+                        }),
+                    );
+                    match old_p {
+                        Player::AwaitingKeys(ak) => {
+                            let snap_opt = if has_keys { self.jwks.snapshot() } else { None };
+                            let step = match snap_opt {
+                                Some(snap) => {
+                                    let cfg = LoginCfg {
+                                        compression_threshold: self.config.get_compression_threshold(),
+                                        compression_level: self.config.get_compression_level(),
+                                        read_timeout_ms: rt_ms,
+                                        max_decompressed: MAX_DECOMPRESSED,
+                                        online_mode: self.online,
+                                        server_key: &self.server_key,
+                                    };
+                                    resume_awaiting_keys(
+                                        ak,
+                                        pid,
+                                        job_id,
+                                        snap,
+                                        &cfg,
+                                        &mut self.drbg,
+                                        clock.mono_ms,
+                                        clock.unix_s,
+                                        fx,
+                                    )
+                                }
+                                None => LoginStep::Next(close_with_disconnect(
+                                    pid,
+                                    ak.version,
+                                    Some(ak.compression),
+                                    consts::disconnect_reason_not_authenticated(ak.version),
+                                    "",
+                                    clock.mono_ms,
+                                    None,
+                                    fx,
+                                )),
+                            };
+                            match step {
+                                LoginStep::Next(next_p) => {
+                                    let dummy = core::mem::replace(&mut entry.player, next_p);
+                                    let _ = close_player_links(dummy, CloseMode::Abort, fx);
+                                    self.players.put(pid, entry);
+                                }
+                                LoginStep::NeedKeys(ak2) => {
+                                    let dummy = core::mem::replace(
+                                        &mut entry.player,
+                                        Player::AwaitingKeys(ak2),
+                                    );
+                                    let _ = close_player_links(dummy, CloseMode::Abort, fx);
+                                    self.players.put(pid, entry);
+                                }
+                                LoginStep::Authenticated(ch) => {
+                                    self.players.put(pid, entry);
+                                    authed.push((pid, ch));
+                                }
+                                LoginStep::DropNow => {
+                                    entry.discard(fx);
+                                    self.players.release(pid);
+                                }
+                            }
+                        }
+                        other => {
+                            let _ = close_player_links(other, CloseMode::Abort, fx);
+                            self.players.put(pid, entry);
+                        }
+                    }
+                } else {
+                    self.players.put(pid, entry);
+                }
+            }
+            i += 1;
+        }
+        let mut pending = authed;
+        'ak_p: while let Some((pid, ch)) = pending.pop() {
+            self.on_authenticated(pid, ch, clock, fx);
+        }
+    }
+}

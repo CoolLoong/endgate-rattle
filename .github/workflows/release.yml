@@ -1,0 +1,180 @@
+name: Release
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Check version
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Verify version consistency
+        id: version
+        run: |
+          KERNEL_VER=$(sed -nE 's/^pub const PROXY_VERSION_STR: &str = "([0-9]+\.[0-9]+\.[0-9]+)";/\1/p' crates/endgate_kernel/src/kernel.rt)
+          MODULE_VER=$(sed -nE 's/^module\(name = "endgate_rattle", version = "([0-9]+\.[0-9]+\.[0-9]+)"\)/\1/p' MODULE.bazel)
+          if [ -z "$KERNEL_VER" ] || [ -z "$MODULE_VER" ]; then
+            echo "::error::Failed to read version from kernel.rt or MODULE.bazel"
+            exit 1
+          fi
+          if [ "$KERNEL_VER" != "$MODULE_VER" ]; then
+            echo "::error::Version mismatch: kernel.rt=$KERNEL_VER vs MODULE.bazel=$MODULE_VER"
+            exit 1
+          fi
+          if [[ "$GITHUB_REF" == refs/tags/* && "$GITHUB_REF_NAME" != "v$KERNEL_VER" ]]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match version v$KERNEL_VER"
+            exit 1
+          fi
+          echo "version=$KERNEL_VER" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build release binary (linux-x86_64)
+    runs-on: ubuntu-24.04
+    needs: [ check ]
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -y -qq
+          sudo apt-get install -y -qq --no-install-recommends binutils build-essential python3 zstd
+          curl -fsSL "https://github.com/bazelbuild/bazelisk/releases/download/v1.26.0/bazelisk-linux-amd64" \
+            -o /tmp/bazel
+          sudo install -m 0755 /tmp/bazel /usr/local/bin/bazel
+          rm -f /tmp/bazel
+
+      - name: Cache Rattle toolchain and Bazel repository
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/rattle-bazel-disk-cache
+            ~/.cache/bazel-repo
+            ~/.cache/bazelisk
+          key: linux-x86_64-rattle-${{ hashFiles('MODULE.bazel', '.bazelversion', 'bazel/rattle_compiler.bzl', 'bazel/rattle_ds.bzl') }}
+          restore-keys: |
+            linux-x86_64-rattle-
+
+      - name: Configure isolated Rattle disk cache
+        run: |
+          mkdir -p "$HOME/.cache/rattle-bazel-disk-cache" "$HOME/.cache/bazel-repo"
+          printf 'build --disk_cache=%s/.cache/rattle-bazel-disk-cache\nbuild --repository_cache=%s/.cache/bazel-repo\n' \
+            "$HOME" "$HOME" > user.bazelrc
+
+      - name: Enforce zero axioms
+        run: |
+          AXIOMS=$(find crates test -name '*.axioms')
+          if [ -n "$AXIOMS" ]; then
+            echo "::error::Found .axioms files: $AXIOMS"
+            exit 1
+          fi
+
+      - name: Run full test suite
+        run: bazel test :all --nocache_test_results
+
+      - name: Build proved release binary
+        run: bazel build :endgate
+
+      - name: Package release archive
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          mkdir -p stage dist
+          install -m 0755 target/bazel-bin/crates/endgate_bin/endgate.o3 stage/endgate
+          if [ -f LICENSE ]; then cp LICENSE stage/; fi
+          ARCHIVE="endgate-${VERSION}-linux-x86_64.tar.gz"
+          tar -C stage -czf "dist/${ARCHIVE}" .
+          (cd dist && sha256sum "${ARCHIVE}" > SHA256SUMS.txt)
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-dist
+          path: dist/*
+          retention-days: 7
+
+  release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-24.04
+    needs: [ check, build ]
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-dist
+          path: dist
+
+      - name: Publish Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: v${{ needs.check.outputs.version }}
+          generate_release_notes: true
+          files: dist/*
+
+  docker:
+    name: Build and Push GHCR Image
+    runs-on: ubuntu-24.04
+    needs: [ check, build ]
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to GHCR
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract image metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/endgate-rattle
+          tags: |
+            type=raw,value=${{ needs.check.outputs.version }}
+            type=raw,value=v${{ needs.check.outputs.version }}
+            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/') }}
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          platforms: linux/amd64
+          push: ${{ startsWith(github.ref, 'refs/tags/') }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=endgate-rattle
+          cache-to: type=gha,scope=endgate-rattle,mode=max

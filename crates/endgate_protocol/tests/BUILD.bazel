@@ -1,0 +1,10 @@
+load("//bazel:defs.bzl", "endgate_test")
+
+endgate_test(
+    name = "protocol_tests",
+    deps = [
+        "//crates/endgate_protocol",
+        "//crates/endgate_protocol_gen",
+        "//crates/endgate_wire",
+    ],
+)

@@ -1,0 +1,420 @@
+use crate::idmap::EntityMap;
+use crate::nbt::{skip_raw_dynamic, skip_raw_nbt, skip_raw_nbt_data};
+use crate::patch::{Edit, Patch};
+use crate::{ErrorKind, Reader, Result};
+
+pub trait Skip {
+    fn skip(r: &mut Reader<'_>) -> Result<()>
+        ensures {
+            (r.new.buf ≡ r.old.buf)
+            × (r.old.pos ≤ r.new.pos)
+            × (r.new.pos ≤ length r.old.buf.now)
+        };
+}
+
+pub trait Scan {
+    fn scan(r: &mut Reader<'_>, map: &EntityMap, out: &mut Vec<Patch>) -> Result<()>
+        requires { specs.Ordered out.old r.old.pos }
+        ensures {
+            (r.new.buf ≡ r.old.buf)
+            × (r.old.pos ≤ r.new.pos)
+            × (r.new.pos ≤ length r.old.buf.now)
+            × specs.Ordered out.new r.new.pos
+        };
+}
+
+pub fn skip_n<T: Skip>(r: &mut Reader<'_>, n: usize) -> Result<()>
+    ensures {
+        (r.new.buf ≡ r.old.buf)
+        × (r.old.pos ≤ r.new.pos)
+        × (r.new.pos ≤ length r.old.buf.now)
+    }
+{
+    let mut i: usize = 0;
+    'skip_n: while i < n {
+        T::skip(r)?;
+        i += 1;
+    }
+    Ok(())
+}
+
+pub fn scan_n<T: Scan>(
+    r: &mut Reader<'_>,
+    n: usize,
+    map: &EntityMap,
+    out: &mut Vec<Patch>,
+) -> Result<()>
+    requires { specs.Ordered out.old r.old.pos }
+    ensures {
+        (r.new.buf ≡ r.old.buf)
+        × (r.old.pos ≤ r.new.pos)
+        × (r.new.pos ≤ length r.old.buf.now)
+        × specs.Ordered out.new r.new.pos
+    }
+{
+    let mut i: usize = 0;
+    'scan_n: while i < n {
+        T::scan(r, map, out)?;
+        i += 1;
+    }
+    Ok(())
+}
+
+pub fn skip_opt<T: Skip>(r: &mut Reader<'_>) -> Result<()>
+    ensures {
+        (r.new.buf ≡ r.old.buf)
+        × (r.old.pos ≤ r.new.pos)
+        × (r.new.pos ≤ length r.old.buf.now)
+    }
+{
+    if r.bool()? {
+        T::skip(r)
+    } else {
+        Ok(())
+    }
+}
+
+pub fn scan_opt<T: Scan>(
+    r: &mut Reader<'_>,
+    map: &EntityMap,
+    out: &mut Vec<Patch>,
+) -> Result<()>
+    requires { specs.Ordered out.old r.old.pos }
+    ensures {
+        (r.new.buf ≡ r.old.buf)
+        × (r.old.pos ≤ r.new.pos)
+        × (r.new.pos ≤ length r.old.buf.now)
+        × specs.Ordered out.new r.new.pos
+    }
+{
+    if r.bool()? {
+        T::scan(r, map, out)
+    } else {
+        Ok(())
+    }
+}
+
+pub fn skip_map<K: Skip, V: Skip>(r: &mut Reader<'_>, n: usize) -> Result<()>
+    ensures {
+        (r.new.buf ≡ r.old.buf)
+        × (r.old.pos ≤ r.new.pos)
+        × (r.new.pos ≤ length r.old.buf.now)
+    }
+{
+    let mut i: usize = 0;
+    'skip_map: while i < n {
+        K::skip(r)?;
+        V::skip(r)?;
+        i += 1;
+    }
+    Ok(())
+}
+
+pub fn scan_map<K: Skip, V: Scan>(
+    r: &mut Reader<'_>,
+    n: usize,
+    map: &EntityMap,
+    out: &mut Vec<Patch>,
+) -> Result<()>
+    requires { specs.Ordered out.old r.old.pos }
+    ensures {
+        (r.new.buf ≡ r.old.buf)
+        × (r.old.pos ≤ r.new.pos)
+        × (r.new.pos ≤ length r.old.buf.now)
+        × specs.Ordered out.new r.new.pos
+    }
+{
+    let mut i: usize = 0;
+    'scan_map: while i < n {
+        K::skip(r)?;
+        V::scan(r, map, out)?;
+        i += 1;
+    }
+    Ok(())
+}
+
+pub fn skip_bitset(r: &mut Reader<'_>, width: usize) -> Result<()>
+    ensures {
+        (r.new.buf ≡ r.old.buf)
+        × (r.old.pos ≤ r.new.pos)
+        × (r.new.pos ≤ length r.old.buf.now)
+    }
+{
+    let mut group: usize = 0;
+    'groups: while r.remaining() > 0 {
+        let byte = r.u8()?;
+        let mut offset: usize = 0;
+        'offset: while offset < 7 {
+            if (byte & (1u8 << (offset as u32))) != 0 {
+                if group >= 37 {
+                    return Err(r.error(ErrorKind::BitsetOverflow));
+                }
+                let bit = group * 7 + offset;
+                if bit >= width {
+                    return Err(r.error(ErrorKind::BitsetOverflow));
+                }
+            }
+            offset += 1;
+        }
+        if (byte & 0x80) == 0 {
+            return Ok(());
+        }
+        group += 1;
+    }
+    Err(r.error(ErrorKind::UnexpectedEnd))
+}
+
+pub fn lit_u8(r: &mut Reader<'_>, expected: u8) -> Result<()>
+    ensures {
+        (r.new.buf ≡ r.old.buf)
+        × (r.old.pos ≤ r.new.pos)
+        × (r.new.pos ≤ length r.old.buf.now)
+    }
+{
+    if r.u8()? == expected {
+        Ok(())
+    } else {
+        Err(r.error(ErrorKind::BadLiteral))
+    }
+}
+
+pub fn lit_i8(r: &mut Reader<'_>, expected: i8) -> Result<()>
+    ensures {
+        (r.new.buf ≡ r.old.buf)
+        × (r.old.pos ≤ r.new.pos)
+        × (r.new.pos ≤ length r.old.buf.now)
+    }
+{
+    if r.i8()? == expected {
+        Ok(())
+    } else {
+        Err(r.error(ErrorKind::BadLiteral))
+    }
+}
+
+pub fn lit_bool(r: &mut Reader<'_>, expected: bool) -> Result<()>
+    ensures {
+        (r.new.buf ≡ r.old.buf)
+        × (r.old.pos ≤ r.new.pos)
+        × (r.new.pos ≤ length r.old.buf.now)
+    }
+{
+    if r.bool()? == expected {
+        Ok(())
+    } else {
+        Err(r.error(ErrorKind::BadLiteral))
+    }
+}
+
+pub fn lit_var32(r: &mut Reader<'_>, expected: i32) -> Result<()>
+    ensures {
+        (r.new.buf ≡ r.old.buf)
+        × (r.old.pos ≤ r.new.pos)
+        × (r.new.pos ≤ length r.old.buf.now)
+    }
+{
+    if r.varint32()? == expected {
+        Ok(())
+    } else {
+        Err(r.error(ErrorKind::BadLiteral))
+    }
+}
+
+pub fn lit_uvar32(r: &mut Reader<'_>, expected: u32) -> Result<()>
+    ensures {
+        (r.new.buf ≡ r.old.buf)
+        × (r.old.pos ≤ r.new.pos)
+        × (r.new.pos ≤ length r.old.buf.now)
+    }
+{
+    if r.uvarint32()? == expected {
+        Ok(())
+    } else {
+        Err(r.error(ErrorKind::BadLiteral))
+    }
+}
+
+pub fn lit_str(r: &mut Reader<'_>, expected: &[u8]) -> Result<()>
+    ensures {
+        (r.new.buf ≡ r.old.buf)
+        × (r.old.pos ≤ r.new.pos)
+        × (r.new.pos ≤ length r.old.buf.now)
+    }
+{
+    let raw = r.bytes()?;
+    if raw.as_slice() == expected {
+        Ok(())
+    } else {
+        Err(r.error(ErrorKind::BadLiteral))
+    }
+}
+
+pub struct SkBool;
+impl Skip for SkBool {
+    fn skip(r: &mut Reader<'_>) -> Result<()> {
+        let _ = r.bool()?;
+        Ok(())
+    }
+}
+
+pub struct Sk1;
+impl Skip for Sk1 {
+    fn skip(r: &mut Reader<'_>) -> Result<()> {
+        r.skip(1)
+    }
+}
+
+pub struct Sk2;
+impl Skip for Sk2 {
+    fn skip(r: &mut Reader<'_>) -> Result<()> {
+        r.skip(2)
+    }
+}
+
+pub struct Sk4;
+impl Skip for Sk4 {
+    fn skip(r: &mut Reader<'_>) -> Result<()> {
+        r.skip(4)
+    }
+}
+
+pub struct Sk8;
+impl Skip for Sk8 {
+    fn skip(r: &mut Reader<'_>) -> Result<()> {
+        r.skip(8)
+    }
+}
+
+pub struct Sk16;
+impl Skip for Sk16 {
+    fn skip(r: &mut Reader<'_>) -> Result<()> {
+        r.skip(16)
+    }
+}
+
+pub struct SkUvar32;
+impl Skip for SkUvar32 {
+    fn skip(r: &mut Reader<'_>) -> Result<()> {
+        let _ = r.uvarint32()?;
+        Ok(())
+    }
+}
+
+pub struct SkUvar64;
+impl Skip for SkUvar64 {
+    fn skip(r: &mut Reader<'_>) -> Result<()> {
+        let _ = r.uvarint64()?;
+        Ok(())
+    }
+}
+
+pub struct SkBytes;
+impl Skip for SkBytes {
+    fn skip(r: &mut Reader<'_>) -> Result<()> {
+        r.skip_bytes()
+    }
+}
+
+pub struct SkNbt;
+impl Skip for SkNbt {
+    fn skip(r: &mut Reader<'_>) -> Result<()> {
+        skip_raw_nbt(r)
+    }
+}
+
+pub struct SkNbtData;
+impl Skip for SkNbtData {
+    fn skip(r: &mut Reader<'_>) -> Result<()> {
+        skip_raw_nbt_data(r)
+    }
+}
+
+pub struct SkDynamic;
+impl Skip for SkDynamic {
+    fn skip(r: &mut Reader<'_>) -> Result<()> {
+        skip_raw_dynamic(r)
+    }
+}
+
+fn push_patch_opt(out: &mut Vec<Patch>, at: usize, end: usize, edit: Option<Edit>)
+    requires { (specs.Ordered out.old at) × (at < end) }
+    ensures { specs.Ordered out.new end }
+{
+    if let Some(e) = edit {
+        out.push(Patch {
+            at,
+            len: end - at,
+            edit: e,
+        });
+    }
+}
+
+pub struct ScRuntimeUvar64;
+impl Scan for ScRuntimeUvar64 {
+    fn scan(r: &mut Reader<'_>, map: &EntityMap, out: &mut Vec<Patch>) -> Result<()> {
+        let at = r.position();
+        let v = r.uvarint64()?;
+        let edit = match map.swapped_runtime(v) {
+            Some(n) => Some(Edit::RuntimeUvar64(n)),
+            None => None,
+        };
+        push_patch_opt(out, at, r.position(), edit);
+        Ok(())
+    }
+}
+
+pub struct ScUniqueVar64;
+impl Scan for ScUniqueVar64 {
+    fn scan(r: &mut Reader<'_>, map: &EntityMap, out: &mut Vec<Patch>) -> Result<()> {
+        let at = r.position();
+        let v = r.varint64()?;
+        let edit = match map.swapped_unique(v) {
+            Some(n) => Some(Edit::UniqueVar64(n)),
+            None => None,
+        };
+        push_patch_opt(out, at, r.position(), edit);
+        Ok(())
+    }
+}
+
+pub struct ScUniqueI64Le;
+impl Scan for ScUniqueI64Le {
+    fn scan(r: &mut Reader<'_>, map: &EntityMap, out: &mut Vec<Patch>) -> Result<()> {
+        let at = r.position();
+        let v = r.i64()?;
+        let edit = match map.swapped_unique(v) {
+            Some(n) => Some(Edit::UniqueI64Le(n)),
+            None => None,
+        };
+        push_patch_opt(out, at, r.position(), edit);
+        Ok(())
+    }
+}
+
+pub struct ScUniqueUvar64;
+impl Scan for ScUniqueUvar64 {
+    fn scan(r: &mut Reader<'_>, map: &EntityMap, out: &mut Vec<Patch>) -> Result<()> {
+        let at = r.position();
+        let v = r.uvarint64()?;
+        let edit = match map.swapped_unique(v.cast_signed()) {
+            Some(n) => Some(Edit::UniqueUvar64(n.cast_unsigned())),
+            None => None,
+        };
+        push_patch_opt(out, at, r.position(), edit);
+        Ok(())
+    }
+}
+
+pub struct ScUniqueU64Le;
+impl Scan for ScUniqueU64Le {
+    fn scan(r: &mut Reader<'_>, map: &EntityMap, out: &mut Vec<Patch>) -> Result<()> {
+        let at = r.position();
+        let v = r.u64()?;
+        let edit = match map.swapped_unique(v.cast_signed()) {
+            Some(n) => Some(Edit::UniqueU64Le(n.cast_unsigned())),
+            None => None,
+        };
+        push_patch_opt(out, at, r.position(), edit);
+        Ok(())
+    }
+}

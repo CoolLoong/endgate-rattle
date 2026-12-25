@@ -1,0 +1,602 @@
+use crate::bigint::{U256, U384};
+use crate::curve::{
+    Affine256, Affine384, is_on_p256, is_on_p384, p256_base_mul, p256_double_scalar_mul, p256_n,
+    p256_n_minus_2, p384_base_mul, p384_double_scalar_mul, p384_n, p384_n_minus_2,
+};
+use crate::{
+    decode_p256_spki_base64, decode_p256_spki_der, decode_p384_spki_base64, decode_p384_spki_der,
+    ecdsa_p256_der_to_raw, ecdsa_p384_der_to_raw, encode_p256_spki_base64, encode_p256_spki_der,
+    encode_p384_spki_base64, encode_p384_spki_der, hmac_sha256, hmac_sha384, sha256, sha384,
+};
+
+fn copy_array<const N: usize>(src: &[u8], start: usize) -> [u8; N]
+    requires { start + N ≤ length src.now }
+    ensures { result ≡ take N (drop start src.now) }
+{
+    let mut out = [0u8; N];
+    out.copy_from_slice(&src[start..start + N]);
+    out
+}
+
+fn concat_arrays<const A: usize, const B: usize, const C: usize>(
+    left: &[u8; A],
+    right: &[u8; B],
+) -> [u8; C]
+    requires { A + B ≡ C }
+    ensures { result ≡ left.now ++ right.now }
+{
+    let mut out = [0u8; C];
+    out[0..A].copy_from_slice(left.as_slice());
+    out[A..C].copy_from_slice(right.as_slice());
+    out
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct P256VerifyingKey {
+    x: [u8; 32],
+    y: [u8; 32],
+    ghost valid: { specs.p256_valid_pubkey x y ≡ true },
+}
+
+impl P256VerifyingKey {
+    pub fn from_xy(x: [u8; 32], y: [u8; 32]) -> Option<P256VerifyingKey>
+        ensures {
+            elim result [
+              | Some vk ↦ (specs.p256_valid_pubkey x y ≡ true) × (vk.x ≡ x) × (vk.y ≡ y)
+              | None ↦ specs.p256_valid_pubkey x y ≡ false
+            ]
+        }
+    {
+        let xu = U256::from_be_bytes(&x);
+        let yu = U256::from_be_bytes(&y);
+        if is_on_p256(xu, yu) {
+            Some(P256VerifyingKey { x, y })
+        } else {
+            None
+        }
+    }
+
+    pub const fn x_bytes(&self) -> &[u8; 32]
+        ensures { result.now ≡ self.now.x }
+    {
+        &self.x
+    }
+
+    pub const fn y_bytes(&self) -> &[u8; 32]
+        ensures { result.now ≡ self.now.y }
+    {
+        &self.y
+    }
+
+    pub fn to_uncompressed_sec1(&self) -> [u8; 65]
+        ensures layout { result ≡ specs.p256_encode_sec1 self.now.x self.now.y }
+        ensures roundtrip { specs.p256_decode_sec1 result ≡ Some (self.now.x, self.now.y) }
+    {
+        let mut out = [0u8; 65];
+        out[0] = 0x04;
+        out[1..33].copy_from_slice(self.x.as_slice());
+        out[33..65].copy_from_slice(self.y.as_slice());
+        out
+    }
+
+    pub fn from_uncompressed_sec1(sec1: &[u8]) -> Option<P256VerifyingKey>
+        ensures {
+            elim (specs.p256_decode_sec1 sec1.now) [
+              | Some xy ↦ (vk : _) × (result ≡ Some vk) × (vk.x ≡ xy.0) × (vk.y ≡ xy.1)
+              | None ↦ result ≡ None
+            ]
+        }
+    {
+        if sec1.len() != 65 || sec1[0] != 0x04 {
+            return None;
+        }
+        let x = copy_array::<32>(sec1, 1);
+        let y = copy_array::<32>(sec1, 33);
+        P256VerifyingKey::from_xy(x, y)
+    }
+
+    pub fn to_spki_der(&self) -> [u8; 91]
+        ensures layout { result ≡ specs.encode_p256_spki_der self.now.x self.now.y }
+        ensures roundtrip { specs.p256_from_spki_der result ≡ Some (self.now.x, self.now.y) }
+    {
+        encode_p256_spki_der(&self.x, &self.y)
+    }
+
+    pub fn from_spki_der(der: &[u8]) -> Option<P256VerifyingKey>
+        ensures {
+            elim (specs.p256_from_spki_der der.now) [
+              | Some xy ↦ (vk : _) × (result ≡ Some vk) × (vk.x ≡ xy.0) × (vk.y ≡ xy.1)
+              | None ↦ result ≡ None
+            ]
+        }
+    {
+        let Some((x, y)) = decode_p256_spki_der(der) else {
+            return None;
+        };
+        P256VerifyingKey::from_xy(x, y)
+    }
+
+    pub fn to_spki_base64(&self) -> String
+        ensures layout { result ≡ specs.encode_p256_spki_base64 self.now.x self.now.y }
+        ensures roundtrip { specs.p256_from_spki_base64 result ≡ Some (self.now.x, self.now.y) }
+    {
+        encode_p256_spki_base64(&self.x, &self.y)
+    }
+
+    pub fn from_spki_base64(b64: &str) -> Option<P256VerifyingKey>
+        ensures {
+            elim (specs.p256_from_spki_base64 b64.now) [
+              | Some xy ↦ (vk : _) × (result ≡ Some vk) × (vk.x ≡ xy.0) × (vk.y ≡ xy.1)
+              | None ↦ result ≡ None
+            ]
+        }
+    {
+        let Some((x, y)) = decode_p256_spki_base64(b64) else {
+            return None;
+        };
+        P256VerifyingKey::from_xy(x, y)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct P256SigningKey {
+    secret: [u8; 32],
+    ghost valid: { specs.p256_valid_scalar secret ≡ true },
+}
+
+impl P256SigningKey {
+    pub fn from_bytes(secret: [u8; 32]) -> Option<P256SigningKey>
+        ensures {
+            elim result [
+              | Some sk ↦ (specs.p256_valid_scalar secret ≡ true) × (sk.secret ≡ secret)
+              | None ↦ specs.p256_valid_scalar secret ≡ false
+            ]
+        }
+    {
+        let d = U256::from_be_bytes(&secret);
+        if !d.is_zero() && d.lt(p256_n()) {
+            Some(P256SigningKey { secret })
+        } else {
+            None
+        }
+    }
+
+    pub const fn to_bytes(&self) -> &[u8; 32]
+        ensures { result.now ≡ self.now.secret }
+    {
+        &self.secret
+    }
+
+    pub fn public_xy(&self) -> ([u8; 32], [u8; 32])
+        ensures { result ≡ specs.p256_pubkey_of_secret self.now.secret }
+    {
+        let d = U256::from_be_bytes(&self.secret);
+        match p256_base_mul(d) {
+            Affine256::Inf => ([0u8; 32], [0u8; 32]),
+            Affine256::Point { x, y } => (x.to_be_bytes(), y.to_be_bytes()),
+        }
+    }
+
+    pub fn verifying_key(&self) -> Option<P256VerifyingKey>
+        ensures {
+            let xy = specs.p256_pubkey_of_secret self.now.secret in
+            elim result [
+              | Some vk ↦ (specs.p256_valid_pubkey xy.0 xy.1 ≡ true) × (vk.x ≡ xy.0) × (vk.y ≡ xy.1)
+              | None ↦ specs.p256_valid_pubkey xy.0 xy.1 ≡ false
+            ]
+        }
+    {
+        let (x, y) = self.public_xy();
+        P256VerifyingKey::from_xy(x, y)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct P384VerifyingKey {
+    x: [u8; 48],
+    y: [u8; 48],
+    ghost valid: { specs.p384_valid_pubkey x y ≡ true },
+}
+
+impl P384VerifyingKey {
+    pub fn from_xy(x: [u8; 48], y: [u8; 48]) -> Option<P384VerifyingKey>
+        ensures {
+            elim result [
+              | Some vk ↦ (specs.p384_valid_pubkey x y ≡ true) × (vk.x ≡ x) × (vk.y ≡ y)
+              | None ↦ specs.p384_valid_pubkey x y ≡ false
+            ]
+        }
+    {
+        let xu = U384::from_be_bytes(&x);
+        let yu = U384::from_be_bytes(&y);
+        if is_on_p384(xu, yu) {
+            Some(P384VerifyingKey { x, y })
+        } else {
+            None
+        }
+    }
+
+    pub const fn x_bytes(&self) -> &[u8; 48]
+        ensures { result.now ≡ self.now.x }
+    {
+        &self.x
+    }
+
+    pub const fn y_bytes(&self) -> &[u8; 48]
+        ensures { result.now ≡ self.now.y }
+    {
+        &self.y
+    }
+
+    pub fn to_uncompressed_sec1(&self) -> [u8; 97]
+        ensures layout { result ≡ specs.p384_encode_sec1 self.now.x self.now.y }
+        ensures roundtrip { specs.p384_decode_sec1 result ≡ Some (self.now.x, self.now.y) }
+    {
+        let mut out = [0u8; 97];
+        out[0] = 0x04;
+        out[1..49].copy_from_slice(self.x.as_slice());
+        out[49..97].copy_from_slice(self.y.as_slice());
+        out
+    }
+
+    pub fn from_uncompressed_sec1(sec1: &[u8]) -> Option<P384VerifyingKey>
+        ensures {
+            elim (specs.p384_decode_sec1 sec1.now) [
+              | Some xy ↦ (vk : _) × (result ≡ Some vk) × (vk.x ≡ xy.0) × (vk.y ≡ xy.1)
+              | None ↦ result ≡ None
+            ]
+        }
+    {
+        if sec1.len() != 97 || sec1[0] != 0x04 {
+            return None;
+        }
+        let x = copy_array::<48>(sec1, 1);
+        let y = copy_array::<48>(sec1, 49);
+        P384VerifyingKey::from_xy(x, y)
+    }
+
+    pub fn to_spki_der(&self) -> [u8; 120]
+        ensures layout { result ≡ specs.encode_p384_spki_der self.now.x self.now.y }
+        ensures roundtrip { specs.p384_from_spki_der result ≡ Some (self.now.x, self.now.y) }
+    {
+        encode_p384_spki_der(&self.x, &self.y)
+    }
+
+    pub fn from_spki_der(der: &[u8]) -> Option<P384VerifyingKey>
+        ensures {
+            elim (specs.p384_from_spki_der der.now) [
+              | Some xy ↦ (vk : _) × (result ≡ Some vk) × (vk.x ≡ xy.0) × (vk.y ≡ xy.1)
+              | None ↦ result ≡ None
+            ]
+        }
+    {
+        let Some((x, y)) = decode_p384_spki_der(der) else {
+            return None;
+        };
+        P384VerifyingKey::from_xy(x, y)
+    }
+
+    pub fn to_spki_base64(&self) -> String
+        ensures layout { result ≡ specs.encode_p384_spki_base64 self.now.x self.now.y }
+        ensures roundtrip { specs.p384_from_spki_base64 result ≡ Some (self.now.x, self.now.y) }
+    {
+        encode_p384_spki_base64(&self.x, &self.y)
+    }
+
+    pub fn from_spki_base64(b64: &str) -> Option<P384VerifyingKey>
+        ensures {
+            elim (specs.p384_from_spki_base64 b64.now) [
+              | Some xy ↦ (vk : _) × (result ≡ Some vk) × (vk.x ≡ xy.0) × (vk.y ≡ xy.1)
+              | None ↦ result ≡ None
+            ]
+        }
+    {
+        let Some((x, y)) = decode_p384_spki_base64(b64) else {
+            return None;
+        };
+        P384VerifyingKey::from_xy(x, y)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct P384SigningKey {
+    secret: [u8; 48],
+    ghost valid: { specs.p384_valid_scalar secret ≡ true },
+}
+
+impl P384SigningKey {
+    pub fn from_bytes(secret: [u8; 48]) -> Option<P384SigningKey>
+        ensures {
+            elim result [
+              | Some sk ↦ (specs.p384_valid_scalar secret ≡ true) × (sk.secret ≡ secret)
+              | None ↦ specs.p384_valid_scalar secret ≡ false
+            ]
+        }
+    {
+        let d = U384::from_be_bytes(&secret);
+        if !d.is_zero() && d.lt(p384_n()) {
+            Some(P384SigningKey { secret })
+        } else {
+            None
+        }
+    }
+
+    pub const fn to_bytes(&self) -> &[u8; 48]
+        ensures { result.now ≡ self.now.secret }
+    {
+        &self.secret
+    }
+
+    pub fn public_xy(&self) -> ([u8; 48], [u8; 48])
+        ensures { result ≡ specs.p384_pubkey_of_secret self.now.secret }
+    {
+        let d = U384::from_be_bytes(&self.secret);
+        match p384_base_mul(d) {
+            Affine384::Inf => ([0u8; 48], [0u8; 48]),
+            Affine384::Point { x, y } => (x.to_be_bytes(), y.to_be_bytes()),
+        }
+    }
+
+    pub fn verifying_key(&self) -> Option<P384VerifyingKey>
+        ensures {
+            let xy = specs.p384_pubkey_of_secret self.now.secret in
+            elim result [
+              | Some vk ↦ (specs.p384_valid_pubkey xy.0 xy.1 ≡ true) × (vk.x ≡ xy.0) × (vk.y ≡ xy.1)
+              | None ↦ specs.p384_valid_pubkey xy.0 xy.1 ≡ false
+            ]
+        }
+    {
+        let (x, y) = self.public_xy();
+        P384VerifyingKey::from_xy(x, y)
+    }
+}
+
+fn verify_es256_rs(vk: &P256VerifyingKey, msg: &[u8], rb: &[u8; 32], sb: &[u8; 32]) -> bool
+    ensures { result ≡ specs.verify_es256_rs vk.now.x vk.now.y msg.now rb.now sb.now }
+{
+    let n = p256_n();
+    let r = U256::from_be_bytes(rb);
+    let s = U256::from_be_bytes(sb);
+    if r.is_zero() || !r.lt(n) || s.is_zero() || !s.lt(n) {
+        return false;
+    }
+    let digest = sha256(msg);
+    let e = U256::from_be_bytes(&digest).reduce_once(n);
+    let w = s.pow_mod(p256_n_minus_2(), n);
+    let u1 = e.mul_mod(w, n);
+    let u2 = r.mul_mod(w, n);
+    let qx = U256::from_be_bytes(&vk.x);
+    let qy = U256::from_be_bytes(&vk.y);
+    match p256_double_scalar_mul(u1, u2, qx, qy) {
+        Affine256::Inf => false,
+        Affine256::Point { x, .. } => x.reduce_once(n).eq_val(r),
+    }
+}
+
+pub fn verify_es256(vk: &P256VerifyingKey, msg: &[u8], sig_raw: &[u8]) -> bool
+    ensures { result ≡ specs.verify_es256 vk.now.x vk.now.y msg.now sig_raw.now }
+{
+    if sig_raw.len() != 64 {
+        return false;
+    }
+    let rb = copy_array::<32>(sig_raw, 0);
+    let sb = copy_array::<32>(sig_raw, 32);
+    verify_es256_rs(vk, msg, &rb, &sb)
+}
+
+pub fn verify_es256_der(vk: &P256VerifyingKey, msg: &[u8], sig_der: &[u8]) -> bool
+    ensures { result ≡ specs.verify_es256_der vk.now.x vk.now.y msg.now sig_der.now }
+{
+    let Some((rb, sb)) = ecdsa_p256_der_to_raw(sig_der) else {
+        return false;
+    };
+    verify_es256_rs(vk, msg, &rb, &sb)
+}
+
+fn verify_es384_rs(vk: &P384VerifyingKey, msg: &[u8], rb: &[u8; 48], sb: &[u8; 48]) -> bool
+    ensures { result ≡ specs.verify_es384_rs vk.now.x vk.now.y msg.now rb.now sb.now }
+{
+    let n = p384_n();
+    let r = U384::from_be_bytes(rb);
+    let s = U384::from_be_bytes(sb);
+    if r.is_zero() || !r.lt(n) || s.is_zero() || !s.lt(n) {
+        return false;
+    }
+    let digest = sha384(msg);
+    let e = U384::from_be_bytes(&digest).reduce_once(n);
+    let w = s.pow_mod(p384_n_minus_2(), n);
+    let u1 = e.mul_mod(w, n);
+    let u2 = r.mul_mod(w, n);
+    let qx = U384::from_be_bytes(&vk.x);
+    let qy = U384::from_be_bytes(&vk.y);
+    match p384_double_scalar_mul(u1, u2, qx, qy) {
+        Affine384::Inf => false,
+        Affine384::Point { x, .. } => x.reduce_once(n).eq_val(r),
+    }
+}
+
+pub fn verify_es384(vk: &P384VerifyingKey, msg: &[u8], sig_raw: &[u8]) -> bool
+    ensures { result ≡ specs.verify_es384 vk.now.x vk.now.y msg.now sig_raw.now }
+{
+    if sig_raw.len() != 96 {
+        return false;
+    }
+    let rb = copy_array::<48>(sig_raw, 0);
+    let sb = copy_array::<48>(sig_raw, 48);
+    verify_es384_rs(vk, msg, &rb, &sb)
+}
+
+pub fn verify_es384_der(vk: &P384VerifyingKey, msg: &[u8], sig_der: &[u8]) -> bool
+    ensures { result ≡ specs.verify_es384_der vk.now.x vk.now.y msg.now sig_der.now }
+{
+    let Some((rb, sb)) = ecdsa_p384_der_to_raw(sig_der) else {
+        return false;
+    };
+    verify_es384_rs(vk, msg, &rb, &sb)
+}
+
+pub fn sign_es256_with_nonce(
+    sk: &P256SigningKey,
+    msg: &[u8],
+    k_bytes: &[u8; 32],
+) -> Option<[u8; 64]>
+    ensures { result ≡ specs.sign_es256_with_nonce sk.now.secret msg.now k_bytes.now }
+{
+    let n = p256_n();
+    let d = U256::from_be_bytes(&sk.secret);
+    let k = U256::from_be_bytes(k_bytes);
+    if k.is_zero() || !k.lt(n) {
+        return None;
+    }
+    match p256_base_mul(k) {
+        Affine256::Inf => None,
+        Affine256::Point { x, .. } => {
+            let r = x.reduce_once(n);
+            let digest = sha256(msg);
+            let e = U256::from_be_bytes(&digest).reduce_once(n);
+            let kinv = k.pow_mod(p256_n_minus_2(), n);
+            let rd = r.mul_mod(d, n);
+            let s = kinv.mul_mod(e.add_mod(rd, n), n);
+            if r.is_zero() || s.is_zero() {
+                None
+            } else {
+                let rb = r.to_be_bytes();
+                let sb = s.to_be_bytes();
+                Some(concat_arrays::<32, 32, 64>(&rb, &sb))
+            }
+        }
+    }
+}
+
+pub fn sign_es384_with_nonce(
+    sk: &P384SigningKey,
+    msg: &[u8],
+    k_bytes: &[u8; 48],
+) -> Option<[u8; 96]>
+    ensures { result ≡ specs.sign_es384_with_nonce sk.now.secret msg.now k_bytes.now }
+{
+    let n = p384_n();
+    let d = U384::from_be_bytes(&sk.secret);
+    let k = U384::from_be_bytes(k_bytes);
+    if k.is_zero() || !k.lt(n) {
+        return None;
+    }
+    match p384_base_mul(k) {
+        Affine384::Inf => None,
+        Affine384::Point { x, .. } => {
+            let r = x.reduce_once(n);
+            let digest = sha384(msg);
+            let e = U384::from_be_bytes(&digest).reduce_once(n);
+            let kinv = k.pow_mod(p384_n_minus_2(), n);
+            let rd = r.mul_mod(d, n);
+            let s = kinv.mul_mod(e.add_mod(rd, n), n);
+            if r.is_zero() || s.is_zero() {
+                None
+            } else {
+                let rb = r.to_be_bytes();
+                let sb = s.to_be_bytes();
+                Some(concat_arrays::<48, 48, 96>(&rb, &sb))
+            }
+        }
+    }
+}
+
+fn rfc6979_p256_try(
+    sk: &P256SigningKey,
+    msg: &[u8],
+    kmac: [u8; 32],
+    v: [u8; 32],
+    rem: usize,
+) -> Option<[u8; 64]>
+    ensures { result ≡ specs.rfc6979_p256_loop sk.now.secret msg.now kmac v rem }
+{
+    if rem == 0 {
+        return None;
+    }
+    let v1 = hmac_sha256(kmac.as_slice(), v.as_slice());
+    match sign_es256_with_nonce(sk, msg, &v1) {
+        Some(sig) => Some(sig),
+        None => {
+            let mut buf = Vec::with_capacity(33);
+            buf.extend_from_copies(v1.as_slice());
+            buf.push(0x00);
+            let kmac2 = hmac_sha256(kmac.as_slice(), buf.as_slice());
+            let v2 = hmac_sha256(kmac2.as_slice(), v1.as_slice());
+            rfc6979_p256_try(sk, msg, kmac2, v2, rem - 1)
+        }
+    }
+}
+
+pub fn sign_es256(sk: &P256SigningKey, msg: &[u8]) -> Option<[u8; 64]>
+    ensures { result ≡ specs.sign_es256 sk.now.secret msg.now }
+{
+    let h1 = sha256(msg);
+    let bh = U256::from_be_bytes(&h1).reduce_once(p256_n()).to_be_bytes();
+    let v0 = [0x01u8; 32];
+    let k0 = [0x00u8; 32];
+    let mut m1 = Vec::with_capacity(97);
+    m1.extend_from_copies(v0.as_slice());
+    m1.push(0x00);
+    m1.extend_from_copies(sk.secret.as_slice());
+    m1.extend_from_copies(bh.as_slice());
+    let k1 = hmac_sha256(k0.as_slice(), m1.as_slice());
+    let v1 = hmac_sha256(k1.as_slice(), v0.as_slice());
+    let mut m2 = Vec::with_capacity(97);
+    m2.extend_from_copies(v1.as_slice());
+    m2.push(0x01);
+    m2.extend_from_copies(sk.secret.as_slice());
+    m2.extend_from_copies(bh.as_slice());
+    let k2 = hmac_sha256(k1.as_slice(), m2.as_slice());
+    let v2 = hmac_sha256(k2.as_slice(), v1.as_slice());
+    rfc6979_p256_try(sk, msg, k2, v2, 32)
+}
+
+fn rfc6979_p384_try(
+    sk: &P384SigningKey,
+    msg: &[u8],
+    kmac: [u8; 48],
+    v: [u8; 48],
+    rem: usize,
+) -> Option<[u8; 96]>
+    ensures { result ≡ specs.rfc6979_p384_loop sk.now.secret msg.now kmac v rem }
+{
+    if rem == 0 {
+        return None;
+    }
+    let v1 = hmac_sha384(kmac.as_slice(), v.as_slice());
+    match sign_es384_with_nonce(sk, msg, &v1) {
+        Some(sig) => Some(sig),
+        None => {
+            let mut buf = Vec::with_capacity(49);
+            buf.extend_from_copies(v1.as_slice());
+            buf.push(0x00);
+            let kmac2 = hmac_sha384(kmac.as_slice(), buf.as_slice());
+            let v2 = hmac_sha384(kmac2.as_slice(), v1.as_slice());
+            rfc6979_p384_try(sk, msg, kmac2, v2, rem - 1)
+        }
+    }
+}
+
+pub fn sign_es384(sk: &P384SigningKey, msg: &[u8]) -> Option<[u8; 96]>
+    ensures { result ≡ specs.sign_es384 sk.now.secret msg.now }
+{
+    let h1 = sha384(msg);
+    let bh = U384::from_be_bytes(&h1).reduce_once(p384_n()).to_be_bytes();
+    let v0 = [0x01u8; 48];
+    let k0 = [0x00u8; 48];
+    let mut m1 = Vec::with_capacity(145);
+    m1.extend_from_copies(v0.as_slice());
+    m1.push(0x00);
+    m1.extend_from_copies(sk.secret.as_slice());
+    m1.extend_from_copies(bh.as_slice());
+    let k1 = hmac_sha384(k0.as_slice(), m1.as_slice());
+    let v1 = hmac_sha384(k1.as_slice(), v0.as_slice());
+    let mut m2 = Vec::with_capacity(145);
+    m2.extend_from_copies(v1.as_slice());
+    m2.push(0x01);
+    m2.extend_from_copies(sk.secret.as_slice());
+    m2.extend_from_copies(bh.as_slice());
+    let k2 = hmac_sha384(k1.as_slice(), m2.as_slice());
+    let v2 = hmac_sha384(k2.as_slice(), v1.as_slice());
+    rfc6979_p384_try(sk, msg, k2, v2, 32)
+}

@@ -1,0 +1,263 @@
+use crate::{Bytes, ErrorKind, MAX_NBT_DEPTH, Reader, Result, Wire, Writer};
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct RawNbt {
+    pub raw: Bytes,
+}
+
+impl RawNbt {
+    pub fn empty() -> RawNbt {
+        let bytes: [u8; 3] = [0x0a, 0x00, 0x00];
+        RawNbt {
+            raw: Bytes::copy_from_slice(&bytes),
+        }
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        self.raw.as_slice()
+    }
+}
+
+fn skip_nbt(r: &mut Reader<'_>, tag: u8, depth: u32) -> Result<()>
+    ensures {
+        (r.new.buf ≡ r.old.buf)
+        × (r.old.pos ≤ r.new.pos)
+        × (r.new.pos ≤ length r.old.buf.now)
+    }
+{
+    if depth > MAX_NBT_DEPTH {
+        return Err(r.error(ErrorKind::BadNbt));
+    }
+    match tag {
+        1 => {
+            let _ = r.u8()?;
+        }
+        2 => {
+            let _ = r.i16()?;
+        }
+        3 => {
+            let _ = r.varint32()?;
+        }
+        4 => {
+            let _ = r.varint64()?;
+        }
+        5 => {
+            let _ = r.f32()?;
+        }
+        6 => {
+            let _ = r.f64()?;
+        }
+        7 => {
+            let len_i32 = r.varint32()?;
+            let len = r.fit_i32_to_usize(len_i32)?;
+            let _ = r.slice(len)?;
+        }
+        8 => {
+            let _ = r.bytes()?;
+        }
+        9 => {
+            let element = r.u8()?;
+            let count_i32 = r.varint32()?;
+            let count_u64 = r.fit_i32_to_u64(count_i32)?;
+            let count = r.count(count_u64, 1)?;
+            if element > 11 || (count > 0 && element == 0) {
+                return Err(r.error(ErrorKind::BadNbt));
+            }
+            let mut idx: usize = 0;
+            'list_items: while idx < count {
+                skip_nbt(r, element, depth + 1)?;
+                idx += 1;
+            }
+        }
+        10 => {
+            'compound: while r.remaining() > 0 {
+                let child = r.u8()?;
+                if child == 0 {
+                    return Ok(());
+                }
+                if child > 11 {
+                    return Err(r.error(ErrorKind::BadNbt));
+                }
+                let _ = r.bytes()?;
+                skip_nbt(r, child, depth + 1)?;
+            }
+            return Err(r.error(ErrorKind::UnexpectedEnd));
+        }
+        11 => {
+            let count_i32 = r.varint32()?;
+            let count_u64 = r.fit_i32_to_u64(count_i32)?;
+            let count = r.count(count_u64, 1)?;
+            let mut idx: usize = 0;
+            'int_array: while idx < count {
+                let _ = r.varint32()?;
+                idx += 1;
+            }
+        }
+        _ => return Err(r.error(ErrorKind::BadNbt)),
+    }
+    Ok(())
+}
+
+pub fn skip_raw_nbt(r: &mut Reader<'_>) -> Result<()>
+    ensures {
+        (r.new.buf ≡ r.old.buf)
+        × (r.old.pos ≤ r.new.pos)
+        × (r.new.pos ≤ length r.old.buf.now)
+    }
+{
+    if r.u8()? != 10 {
+        return Err(r.error(ErrorKind::BadNbt));
+    }
+    r.skip_bytes()?;
+    skip_nbt(r, 10, 0)
+}
+
+pub fn skip_raw_nbt_data(r: &mut Reader<'_>) -> Result<()>
+    ensures {
+        (r.new.buf ≡ r.old.buf)
+        × (r.old.pos ≤ r.new.pos)
+        × (r.new.pos ≤ length r.old.buf.now)
+    }
+{
+    skip_nbt(r, 10, 0)
+}
+
+pub fn skip_raw_dynamic(r: &mut Reader<'_>) -> Result<()>
+    ensures {
+        (r.new.buf ≡ r.old.buf)
+        × (r.old.pos ≤ r.new.pos)
+        × (r.new.pos ≤ length r.old.buf.now)
+    }
+{
+    skip_dynamic(r, 0)
+}
+
+impl Wire for RawNbt {
+    fn write(&self, w: &mut Writer) {
+        w.put_slice(self.raw.as_slice());
+    }
+
+    fn read(r: &mut Reader<'_>) -> Result<RawNbt> {
+        let start = r.position();
+        if r.u8()? != 10 {
+            return Err(r.error(ErrorKind::BadNbt));
+        }
+        let _ = r.bytes()?;
+        skip_nbt(r, 10, 0)?;
+        Ok(RawNbt {
+            raw: r.rest_from(start),
+        })
+    }
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct RawNbtData {
+    pub raw: Bytes,
+}
+
+impl RawNbtData {
+    pub fn empty() -> RawNbtData {
+        let bytes: [u8; 1] = [0x00];
+        RawNbtData {
+            raw: Bytes::copy_from_slice(&bytes),
+        }
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        self.raw.as_slice()
+    }
+}
+
+impl Wire for RawNbtData {
+    fn write(&self, w: &mut Writer) {
+        w.put_slice(self.raw.as_slice());
+    }
+
+    fn read(r: &mut Reader<'_>) -> Result<RawNbtData> {
+        let start = r.position();
+        skip_nbt(r, 10, 0)?;
+        Ok(RawNbtData {
+            raw: r.rest_from(start),
+        })
+    }
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct RawDynamicValue {
+    pub raw: Bytes,
+}
+
+impl RawDynamicValue {
+    pub fn empty() -> RawDynamicValue {
+        let bytes: [u8; 4] = [0, 0, 0, 0];
+        RawDynamicValue {
+            raw: Bytes::copy_from_slice(&bytes),
+        }
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        self.raw.as_slice()
+    }
+}
+
+fn skip_dynamic(r: &mut Reader<'_>, depth: u32) -> Result<()>
+    ensures {
+        (r.new.buf ≡ r.old.buf)
+        × (r.old.pos ≤ r.new.pos)
+        × (r.new.pos ≤ length r.old.buf.now)
+    }
+{
+    if depth > MAX_NBT_DEPTH {
+        return Err(r.error(ErrorKind::BadDynamicValue));
+    }
+    match r.u32()? {
+        0 => {}
+        1 => {
+            let _ = r.u8()?;
+        }
+        2 => {
+            let _ = r.i64()?;
+        }
+        3 => {
+            let _ = r.f64()?;
+        }
+        4 => {
+            let _ = r.bytes()?;
+        }
+        5 => {
+            let raw_count = r.uvarint32()?;
+            let count = r.count(raw_count as u64, 4)?;
+            let mut idx: usize = 0;
+            'dyn_list: while idx < count {
+                skip_dynamic(r, depth + 1)?;
+                idx += 1;
+            }
+        }
+        6 => {
+            let raw_count = r.uvarint32()?;
+            let count = r.count(raw_count as u64, 5)?;
+            let mut idx: usize = 0;
+            'dyn_map: while idx < count {
+                let _ = r.bytes()?;
+                skip_dynamic(r, depth + 1)?;
+                idx += 1;
+            }
+        }
+        _ => return Err(r.error(ErrorKind::BadDynamicValue)),
+    }
+    Ok(())
+}
+
+impl Wire for RawDynamicValue {
+    fn write(&self, w: &mut Writer) {
+        w.put_slice(self.raw.as_slice());
+    }
+
+    fn read(r: &mut Reader<'_>) -> Result<RawDynamicValue> {
+        let start = r.position();
+        skip_dynamic(r, 0)?;
+        Ok(RawDynamicValue {
+            raw: r.rest_from(start),
+        })
+    }
+}

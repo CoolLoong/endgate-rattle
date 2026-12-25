@@ -1,0 +1,203 @@
+from Prim.Native.Nat use bit_and, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.core.specs.Numbers.Bits use big_endian, of_big_endian, rotate_right
+from native.List use get_or, length, replicate
+from std.List use List, [], ◌++◌, ◌∷◌
+
+pub record Sha512Regs : Type 0 where
+  pub a : ℕ
+  pub b : ℕ
+  pub c : ℕ
+  pub d : ℕ
+  pub e : ℕ
+  pub f : ℕ
+  pub g : ℕ
+  pub h : ℕ
+
+abbrev pub sha512_init : Sha512Regs
+sha512_init = record {
+  a = 0x6a09e667f3bcc908;
+  b = 0xbb67ae8584caa73b;
+  c = 0x3c6ef372fe94f82b;
+  d = 0xa54ff53a5f1d36f1;
+  e = 0x510e527fade682d1;
+  f = 0x9b05688c2b3e6c1f;
+  g = 0x1f83d9abfb41bd6b;
+  h = 0x5be0cd19137e2179;
+}
+
+abbrev pub sha384_init : Sha512Regs
+sha384_init = record {
+  a = 0xcbbb9d5dc1059ed8;
+  b = 0x629a292a367cd507;
+  c = 0x9159015a3070dd17;
+  d = 0x152fecd8f70e5939;
+  e = 0x67332667ffc00b31;
+  f = 0x8eb44a8768581511;
+  g = 0xdb0c2e0d64f98fa7;
+  h = 0x47b5481dbefa4fa4;
+}
+
+abbrev pub sha512_k : List ℕ
+sha512_k = [
+  0x428a2f98d728ae22, 0x7137449123ef65cd, 0xb5c0fbcfec4d3b2f, 0xe9b5dba58189dbbc,
+  0x3956c25bf348b538, 0x59f111f1b605d019, 0x923f82a4af194f9b, 0xab1c5ed5da6d8118,
+  0xd807aa98a3030242, 0x12835b0145706fbe, 0x243185be4ee4b28c, 0x550c7dc3d5ffb4e2,
+  0x72be5d74f27b896f, 0x80deb1fe3b1696b1, 0x9bdc06a725c71235, 0xc19bf174cf692694,
+  0xe49b69c19ef14ad2, 0xefbe4786384f25e3, 0x0fc19dc68b8cd5b5, 0x240ca1cc77ac9c65,
+  0x2de92c6f592b0275, 0x4a7484aa6ea6e483, 0x5cb0a9dcbd41fbd4, 0x76f988da831153b5,
+  0x983e5152ee66dfab, 0xa831c66d2db43210, 0xb00327c898fb213f, 0xbf597fc7beef0ee4,
+  0xc6e00bf33da88fc2, 0xd5a79147930aa725, 0x06ca6351e003826f, 0x142929670a0e6e70,
+  0x27b70a8546d22ffc, 0x2e1b21385c26c926, 0x4d2c6dfc5ac42aed, 0x53380d139d95b3df,
+  0x650a73548baf63de, 0x766a0abb3c77b2a8, 0x81c2c92e47edaee6, 0x92722c851482353b,
+  0xa2bfe8a14cf10364, 0xa81a664bbc423001, 0xc24b8b70d0f89791, 0xc76c51a30654be30,
+  0xd192e819d6ef5218, 0xd69906245565a910, 0xf40e35855771202a, 0x106aa07032bbd1b8,
+  0x19a4c116b8d2d0c8, 0x1e376c085141ab53, 0x2748774cdf8eeb99, 0x34b0bcb5e19b48a8,
+  0x391c0cb3c5c95a63, 0x4ed8aa4ae3418acb, 0x5b9cca4f7763e373, 0x682e6ff3d6b2b8a3,
+  0x748f82ee5defb2fc, 0x78a5636f43172f60, 0x84c87814a1f0ab72, 0x8cc702081a6439ec,
+  0x90befffa23631e28, 0xa4506cebde82bde9, 0xbef9a3f7b2c67915, 0xc67178f2e372532b,
+  0xca273eceea26619c, 0xd186b8c721c0c207, 0xeada7dd6cde0eb1e, 0xf57d4f7fee6ed178,
+  0x06f067aa72176fba, 0x0a637dc5a2c898a6, 0x113f9804bef90dae, 0x1b710b35131c471b,
+  0x28db77f523047d84, 0x32caab7b40c72493, 0x3c9ebe0a15c9bebc, 0x431d67c49c100d4c,
+  0x4cc5d4becb3e42b6, 0x597f299cfc657e2a, 0x5fcb6fab3ad6faec, 0x6c44198c4a475817
+]
+
+abbrev pub sha512_small_sigma0 : ℕ → ℕ
+sha512_small_sigma0 x =
+    bit_xor (bit_xor (rotate_right 64 x 1) (rotate_right 64 x 8)) (x / 2 ^ 7)
+
+abbrev pub sha512_small_sigma1 : ℕ → ℕ
+sha512_small_sigma1 x =
+    bit_xor (bit_xor (rotate_right 64 x 19) (rotate_right 64 x 61)) (x / 2 ^ 6)
+
+abbrev pub sha512_big_sigma0 : ℕ → ℕ
+sha512_big_sigma0 x =
+    bit_xor (bit_xor (rotate_right 64 x 28) (rotate_right 64 x 34)) (rotate_right 64 x 39)
+
+abbrev pub sha512_big_sigma1 : ℕ → ℕ
+sha512_big_sigma1 x =
+    bit_xor (bit_xor (rotate_right 64 x 14) (rotate_right 64 x 18)) (rotate_right 64 x 41)
+
+abbrev pub sha512_ch : ℕ → ℕ → ℕ → ℕ
+sha512_ch x y z = bit_xor (bit_and x y) (bit_and (bit_xor x 0xffffffffffffffff) z)
+
+abbrev pub sha512_maj : ℕ → ℕ → ℕ → ℕ
+sha512_maj x y z = bit_xor (bit_xor (bit_and x y) (bit_and x z)) (bit_and y z)
+
+abbrev pub sha512_load_be_u64 : List ℕ → ℕ → ℕ
+sha512_load_be_u64 bytes base =
+    of_big_endian [
+      get_or bytes base 0,
+      get_or bytes (base + 1) 0,
+      get_or bytes (base + 2) 0,
+      get_or bytes (base + 3) 0,
+      get_or bytes (base + 4) 0,
+      get_or bytes (base + 5) 0,
+      get_or bytes (base + 6) 0,
+      get_or bytes (base + 7) 0
+    ]
+
+abbrev pub sha512_initial_words : List ℕ → ℕ → List ℕ
+sha512_initial_words bytes offset = [
+  sha512_load_be_u64 bytes offset,
+  sha512_load_be_u64 bytes (offset + 8),
+  sha512_load_be_u64 bytes (offset + 16),
+  sha512_load_be_u64 bytes (offset + 24),
+  sha512_load_be_u64 bytes (offset + 32),
+  sha512_load_be_u64 bytes (offset + 40),
+  sha512_load_be_u64 bytes (offset + 48),
+  sha512_load_be_u64 bytes (offset + 56),
+  sha512_load_be_u64 bytes (offset + 64),
+  sha512_load_be_u64 bytes (offset + 72),
+  sha512_load_be_u64 bytes (offset + 80),
+  sha512_load_be_u64 bytes (offset + 88),
+  sha512_load_be_u64 bytes (offset + 96),
+  sha512_load_be_u64 bytes (offset + 104),
+  sha512_load_be_u64 bytes (offset + 112),
+  sha512_load_be_u64 bytes (offset + 120)
+]
+
+abbrev pub sha512_next_word : List ℕ → ℕ → ℕ
+sha512_next_word w t =
+    (((sha512_small_sigma1 (get_or w (t - 2) 0) + get_or w (t - 7) 0) % 2 ^ 64
+      + sha512_small_sigma0 (get_or w (t - 15) 0)) % 2 ^ 64
+      + get_or w (t - 16) 0) % 2 ^ 64
+
+unfoldable pub sha512_expand_from : ℕ → ℕ → List ℕ → List ℕ
+sha512_expand_from _ zero w = w
+sha512_expand_from t (suc rem) w =
+    sha512_expand_from (t + 1) rem (w ++ [ sha512_next_word w t ])
+
+abbrev pub sha512_schedule : List ℕ → ℕ → List ℕ
+sha512_schedule bytes offset =
+    sha512_expand_from 16 64 (sha512_initial_words bytes offset)
+
+abbrev pub sha512_step : List ℕ → ℕ → Sha512Regs → Sha512Regs
+sha512_step w t st =
+    let k_t = get_or sha512_k t 0 in
+    let w_t = get_or w t 0 in
+    let t1 =
+      ((((st.h + sha512_big_sigma1 st.e) % 2 ^ 64 + sha512_ch st.e st.f st.g) % 2 ^ 64 + k_t) % 2 ^ 64
+        + w_t) % 2 ^ 64 in
+    let t2 = (sha512_big_sigma0 st.a + sha512_maj st.a st.b st.c) % 2 ^ 64 in
+    record {
+      a = (t1 + t2) % 2 ^ 64;
+      b = st.a;
+      c = st.b;
+      d = st.c;
+      e = (st.d + t1) % 2 ^ 64;
+      f = st.e;
+      g = st.f;
+      h = st.g;
+    }
+
+unfoldable pub sha512_rounds_from : List ℕ → ℕ → ℕ → Sha512Regs → Sha512Regs
+sha512_rounds_from _ _ zero st = st
+sha512_rounds_from w t (suc rem) st =
+    sha512_rounds_from w (t + 1) rem (sha512_step w t st)
+
+abbrev pub sha512_compress_block : Sha512Regs → List ℕ → ℕ → Sha512Regs
+sha512_compress_block st bytes offset =
+    let r = sha512_rounds_from (sha512_schedule bytes offset) 0 80 st in
+    record {
+      a = (st.a + r.a) % 2 ^ 64;
+      b = (st.b + r.b) % 2 ^ 64;
+      c = (st.c + r.c) % 2 ^ 64;
+      d = (st.d + r.d) % 2 ^ 64;
+      e = (st.e + r.e) % 2 ^ 64;
+      f = (st.f + r.f) % 2 ^ 64;
+      g = (st.g + r.g) % 2 ^ 64;
+      h = (st.h + r.h) % 2 ^ 64;
+    }
+
+unfoldable pub sha512_blocks_from : List ℕ → ℕ → ℕ → Sha512Regs → Sha512Regs
+sha512_blocks_from _ _ zero st = st
+sha512_blocks_from padded offset (suc rem_blocks) st =
+    sha512_blocks_from padded (offset + 128) rem_blocks (sha512_compress_block st padded offset)
+
+abbrev pub sha512_zero_pad_len : ℕ → ℕ
+sha512_zero_pad_len len = (239 - len % 128) % 128
+
+abbrev pub sha512_pad : List ℕ → List ℕ
+sha512_pad bytes =
+    let len = length bytes in
+    ((bytes ++ [ 0x80 ]) ++ replicate (sha512_zero_pad_len len) 0) ++ big_endian 16 ((len * 8) % 2 ^ 128)
+
+abbrev pub sha512_encode_state : Sha512Regs → List ℕ
+sha512_encode_state st =
+    big_endian 8 st.a ++ big_endian 8 st.b ++ big_endian 8 st.c ++ big_endian 8 st.d
+      ++ big_endian 8 st.e ++ big_endian 8 st.f ++ big_endian 8 st.g ++ big_endian 8 st.h
+
+abbrev pub sha384_encode_state : Sha512Regs → List ℕ
+sha384_encode_state st =
+    big_endian 8 st.a ++ big_endian 8 st.b ++ big_endian 8 st.c ++ big_endian 8 st.d
+      ++ big_endian 8 st.e ++ big_endian 8 st.f
+
+abbrev pub sha512 : List ℕ → List ℕ
+sha512 bytes =
+    let padded = sha512_pad bytes in
+    sha512_encode_state (sha512_blocks_from padded 0 (length padded / 128) sha512_init)
+
+abbrev pub sha384 : List ℕ → List ℕ
+sha384 bytes =
+    let padded = sha512_pad bytes in
+    sha384_encode_state (sha512_blocks_from padded 0 (length padded / 128) sha384_init)

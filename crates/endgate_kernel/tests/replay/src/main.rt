@@ -1,0 +1,60 @@
+#![targets("x86_64-linux")]
+#![never_panics]
+
+mod fixtures;
+mod harness;
+mod scenarios_a;
+mod scenarios_b;
+
+use std::os::linux;
+
+#[unconfined]
+fn report(ok: bool, name: &[u8]) -> u8 {
+    if ok {
+        let _ = linux::write(1, b"PASS ");
+        let _ = linux::write(1, name);
+        let _ = linux::write(1, b"\n");
+        0
+    } else {
+        let _ = linux::write(1, b"FAIL ");
+        let _ = linux::write(1, name);
+        let _ = linux::write(1, b"\n");
+        1
+    }
+}
+
+#[unconfined]
+#[never_panics]
+fn main() {
+    let mut fails: u8 = 0;
+    fails = fails.saturating_add(report(scenarios_a::r1_offline_login_all_versions(), b"R1_offline_login_all_versions"));
+    fails = fails.saturating_add(report(scenarios_a::r2_unsupported_protocol_2170(), b"R2_unsupported_protocol_2170"));
+    fails = fails.saturating_add(report(scenarios_a::r3_offer_key_mismatch(), b"R3_offer_key_mismatch"));
+    fails = fails.saturating_add(report(scenarios_a::r4_online_unknown_kid_single_flight(), b"R4_online_unknown_kid_single_flight"));
+    fails = fails.saturating_add(report(scenarios_a::r5_awaiting_keys_timeout(), b"R5_awaiting_keys_timeout"));
+    fails = fails.saturating_add(report(scenarios_a::r6_initial_connect_and_start_game_patch(), b"R6_initial_connect_and_start_game_patch"));
+    fails = fails.saturating_add(report(scenarios_a::r7_switch_with_fade(), b"R7_switch_with_fade"));
+    fails = fails.saturating_add(report(scenarios_a::r8_mid_batch_start_game(), b"R8_mid_batch_start_game"));
+    fails = fails.saturating_add(report(scenarios_a::r9_post_switch_passthrough(), b"R9_post_switch_passthrough"));
+    fails = fails.saturating_add(report(scenarios_a::r10_post_switch_patched_batch(), b"R10_post_switch_patched_batch"));
+    fails = fails.saturating_add(report(scenarios_a::r11_spawn_timeout(), b"R11_spawn_timeout"));
+    fails = fails.saturating_add(report(scenarios_a::r12_resource_pack_mismatch_on_switch(), b"R12_resource_pack_mismatch_on_switch"));
+    fails = fails.saturating_add(report(scenarios_b::r13_registry_difference(), b"R13_registry_difference"));
+    fails = fails.saturating_add(report(scenarios_b::r14_transfer_known_and_unknown(), b"R14_transfer_known_and_unknown"));
+    fails = fails.saturating_add(report(scenarios_b::r15_backend_disconnect_failover(), b"R15_backend_disconnect_failover"));
+    fails = fails.saturating_add(report(scenarios_b::r16_backend_disconnect_no_fallback(), b"R16_backend_disconnect_no_fallback"));
+    fails = fails.saturating_add(report(scenarios_b::r17_duplicate_login_kick_allowed(), b"R17_duplicate_login_kick_allowed"));
+    fails = fails.saturating_add(report(scenarios_b::r18_duplicate_login_kick_denied(), b"R18_duplicate_login_kick_denied"));
+    fails = fails.saturating_add(report(scenarios_b::r20_malformed_id_packet_from_backend(), b"R20_malformed_id_packet_from_backend"));
+    fails = fails.saturating_add(report(scenarios_b::r21_command_rate_limit(), b"R21_command_rate_limit"));
+    fails = fails.saturating_add(report(scenarios_b::r22_console_reload_success_and_failure(), b"R22_console_reload_success_and_failure"));
+    fails = fails.saturating_add(report(scenarios_b::r23_shutdown_every_link_state(), b"R23_shutdown_every_link_state"));
+    fails = fails.saturating_add(report(scenarios_b::r24_stale_events_ignored(), b"R24_stale_events_ignored"));
+    fails = fails.saturating_add(report(scenarios_b::r25_determinism(), b"R25_determinism"));
+    if fails == 0 {
+        let _ = linux::write(1, b"ALL_PASSED 24/24\n");
+        linux::exit_group(0);
+    } else {
+        linux::exit_group(fails);
+    }
+}

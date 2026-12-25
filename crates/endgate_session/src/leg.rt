@@ -1,0 +1,118 @@
+use crate::types::{Effect, LegId, PlayerId, ServerTarget};
+use endgate_formats::Compression;
+use endgate_protocol::{EntityMap, ProtocolVersion};
+
+ghost { from Rattle.endgate_session.types use types-Effect as EffectSpec };
+
+pub struct LegRef {
+    id: LegId,
+    server: String,
+}
+
+impl LegRef {
+    pub const fn id(&self) -> LegId
+        ensures { result ≡ self.now.id }
+    {
+        self.id
+    }
+
+    pub fn server(&self) -> &str
+        ensures { result.now ≡ self.now.server }
+    {
+        self.server.as_str()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloseMode {
+    Graceful,
+    Abort,
+}
+
+pub fn open_leg(
+    player: PlayerId,
+    id: LegId,
+    target: ServerTarget,
+    protocol: ProtocolVersion,
+    connect_timeout_ms: u64,
+    fx: &mut Vec<Effect>,
+) -> LegRef
+    ensures {
+        (result.id ≡ id)
+        × (let leg = id in fx.new ≡ fx.old ++ [ EffectSpec.OpenLeg player leg target protocol connect_timeout_ms ])
+    }
+{
+    let server = target.name.clone();
+    fx.push(Effect::OpenLeg {
+        player,
+        leg: id,
+        target,
+        protocol,
+        connect_timeout_ms,
+    });
+    LegRef { id, server }
+}
+
+pub fn close_leg(leg: LegRef, mode: CloseMode, fx: &mut Vec<Effect>)
+    ensures {
+        let leg = leg.id in
+        let graceful = specs.is_graceful mode in
+        fx.new ≡ fx.old ++ [ EffectSpec.CloseLeg leg graceful ]
+    }
+{
+    let LegRef { id, server: _ } = leg;
+    let graceful = match mode {
+        CloseMode::Graceful => true,
+        CloseMode::Abort => false,
+    };
+    fx.push(Effect::CloseLeg { leg: id, graceful });
+}
+
+pub fn ack_leg_down(leg: LegRef) {
+    let LegRef { id: _, server: _ } = leg;
+}
+
+pub struct Pending {
+    pub leg: LegRef,
+    pub opened: bool,
+    pub compression: Option<Compression>,
+    pub login_sent: bool,
+    pub computing_job: Option<u64>,
+    pub deadline_ms: u64,
+}
+
+pub struct Transition {
+    pub leg: LegRef,
+    pub compression: Option<Compression>,
+}
+
+pub struct Active {
+    pub leg: LegRef,
+    pub compression: Option<Compression>,
+    pub emap: EntityMap,
+    pub joined_by_switch: bool,
+    pub plugin_msg_ready: bool,
+}
+
+pub fn to_transition(p: Pending) -> Transition {
+    let Pending {
+        leg,
+        opened: _,
+        compression,
+        login_sent: _,
+        computing_job: _,
+        deadline_ms: _,
+    } = p;
+    Transition { leg, compression }
+}
+
+pub fn to_active(t: Transition, emap: EntityMap, joined_by_switch: bool) -> Active {
+    let Transition { leg, compression } = t;
+    Active {
+        leg,
+        compression,
+        emap,
+        joined_by_switch,
+        plugin_msg_ready: false,
+    }
+}

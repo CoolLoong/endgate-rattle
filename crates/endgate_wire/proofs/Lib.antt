@@ -1,0 +1,162 @@
+from RattleGenerated.Prelude use ThisTarget, inl, inr
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_exact_clones, with_lists
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_take, drop_next, take_next
+from Rattle.endgate_wire.crate.needs use
+    bytes-impl-Bytes-slice-returns-goal,
+    patch-splice_into-index-requires-goal,
+    patch-splice_into-overflow_add-cursor-goal,
+    patch-splice_into-splice-preserved-goal,
+    read_uvarint32_step-returns-clause-hit-goal,
+    read_uvarint32_step-returns-in_err-hi-clause-miss-goal,
+    read_uvarint32_step-returns-then-byte-lt128-clause-hit-goal,
+    read_uvarint64_step-overflow_add-result-2-goal,
+    read_uvarint64_step-overflow_mul-result-goal,
+    read_uvarint64_step-returns-clause-hit-goal,
+    read_uvarint64_step-returns-in_err-hi-clause-miss-goal,
+    read_uvarint64_step-returns-then-byte-lt128-clause-hit-goal,
+    scan-push_patch_opt-returns-goal,
+    writer-push_uvarint32-returns-goal,
+    writer-push_uvarint64-returns-goal
+from Rattle.endgate_wire.specs use
+    OrderedFrom, decode_uvarint_eof, decode_uvarint_hit, decode_uvarint_last_overflow,
+    decode_uvarint_more, encode_uvarint_low, encode_uvarint_step, eqb_int_iff, mask_id_1024,
+    ordered_from_le, ordered_head_bounds, ordered_mono, ordered_push, ordered_tail,
+    splice_spec, splice_spec_cons, splice_spec_nil, swap_id_involution, swap_unique_involution
+from native.List use drop, drop-take, elements, ext_get_or, length, lengths, take-length
+from std.List use append-nil, append_assoc
+from std.Logic use ◌≢◌
+from std.Path use ap, refl, subst, ◌≡◌
+
+pub ruleset default_tactic = (
+    auto, with_elements, with_exact_clones, with_lists, elements, lengths,
+    at_take, take_next, drop_next, take-length, drop-take, append-nil, append_assoc,
+    encode_uvarint_low, encode_uvarint_step, decode_uvarint_eof,
+    eqb_int_iff, mask_id_1024, swap_id_involution, swap_unique_involution,
+    ordered_mono)
+
+cap32_facts : (s : ℕ) → s < 5 → (s ≢ 4 → 256 ≤ 2 ^ (32 - 7 * s) × (2 ^ (32 - 7 * s) / 128 ≡ 2 ^ (32 - 7 * (s + 1))) × (2 ^ (32 - 7 * (s + 1)) * 128 ≡ 2 ^ (32 - 7 * s))) × (2 ^ (32 - 7 * s) ≤ 2 ^ 32)
+cap32_facts zero _ = (λ _. (omega, refl, refl), omega)
+cap32_facts (suc zero) _ = (λ _. (omega, refl, refl), omega)
+cap32_facts (suc (suc zero)) _ = (λ _. (omega, refl, refl), omega)
+cap32_facts (suc (suc (suc zero))) _ = (λ _. (omega, refl, refl), omega)
+cap32_facts (suc (suc (suc (suc zero)))) _ = (λ ne. absurd (ne refl), omega)
+cap32_facts (suc (suc (suc (suc (suc _))))) h = absurd (omega only h)
+
+cap64_facts : (s : ℕ) → s < 10 → (s ≢ 9 → 256 ≤ 2 ^ (64 - 7 * s) × (2 ^ (64 - 7 * s) / 128 ≡ 2 ^ (64 - 7 * (s + 1))) × (2 ^ (64 - 7 * (s + 1)) * 128 ≡ 2 ^ (64 - 7 * s))) × (2 ^ (64 - 7 * s) ≤ 2 ^ 64)
+cap64_facts zero _ = (λ _. (omega, refl, refl), omega)
+cap64_facts (suc zero) _ = (λ _. (omega, refl, refl), omega)
+cap64_facts (suc (suc zero)) _ = (λ _. (omega, refl, refl), omega)
+cap64_facts (suc (suc (suc zero))) _ = (λ _. (omega, refl, refl), omega)
+cap64_facts (suc (suc (suc (suc zero)))) _ = (λ _. (omega, refl, refl), omega)
+cap64_facts (suc (suc (suc (suc (suc zero))))) _ = (λ _. (omega, refl, refl), omega)
+cap64_facts (suc (suc (suc (suc (suc (suc zero)))))) _ = (λ _. (omega, refl, refl), omega)
+cap64_facts (suc (suc (suc (suc (suc (suc (suc zero))))))) _ = (λ _. (omega, refl, refl), omega)
+cap64_facts (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))) _ = (λ _. (omega, refl, refl), omega)
+cap64_facts (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))) _ = (λ ne. absurd (ne refl), omega)
+cap64_facts (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc _)))))))))) h = absurd (omega only h)
+
+pub bytes-impl-Bytes-slice-returns {𝓁} : bytes-impl-Bytes-slice-returns-goal {𝓁}
+bytes-impl-Bytes-slice-returns known =
+    ext_get_or 0 _ _ (grind (with_exact_clones, lengths)) λ i p. grind (with_exact_clones, lengths, elements)
+
+pub writer-push_uvarint32-returns {𝓁} : writer-push_uvarint32-returns-goal {𝓁}
+writer-push_uvarint32-returns known =
+    grind (append_assoc, encode_uvarint_low, encode_uvarint_step)
+
+pub writer-push_uvarint64-returns {𝓁} : writer-push_uvarint64-returns-goal {𝓁}
+writer-push_uvarint64-returns known =
+    grind (append_assoc, encode_uvarint_low, encode_uvarint_step)
+
+pub read_uvarint32_step-returns-then-byte-lt128-clause-hit {𝓁} : read_uvarint32_step-returns-then-byte-lt128-clause-hit-goal {𝓁}
+read_uvarint32_step-returns-then-byte-lt128-clause-hit known =
+    let cf = cap32_facts known.args.step known.requires.1 in
+    let dh = decode_uvarint_hit (5 - known.args.step) (2 ^ (32 - 7 * known.args.step)) known.args.at known.element-buf.value known.args.buf.now omega known.element-buf.is known.if-byte-lt128.is in
+    grind (cf, dh)
+
+pub read_uvarint32_step-returns-in_err-hi-clause-miss {𝓁} : read_uvarint32_step-returns-in_err-hi-clause-miss-goal {𝓁}
+read_uvarint32_step-returns-in_err-hi-clause-miss known =
+    let cf = (cap32_facts known.args.step known.requires.1).0 known.if-step-eq4-2.is in
+    let dm = decode_uvarint_more (5 - known.args.step) (2 ^ (32 - 7 * known.args.step)) known.args.at known.element-buf.value known.args.buf.now omega known.element-buf.is known.if-byte-lt128.is in
+    let sub_eq : 5 - known.args.step - 1 ≡ 5 - (known.args.step + 1) = omega in
+    grind (cf, dm, sub_eq)
+
+pub read_uvarint32_step-returns-clause-hit {𝓁} : read_uvarint32_step-returns-clause-hit-goal {𝓁}
+read_uvarint32_step-returns-clause-hit known =
+    let cf = cap32_facts known.args.step known.requires.1 in
+    let cstep = cf.0 known.if-step-eq4-2.is in
+    let dm = decode_uvarint_more (5 - known.args.step) (2 ^ (32 - 7 * known.args.step)) known.args.at known.element-buf.value known.args.buf.now omega known.element-buf.is known.if-byte-lt128.is in
+    let sub_eq : 5 - known.args.step - 1 ≡ 5 - (known.args.step + 1) = omega in
+    grind (cf, cstep, dm, sub_eq)
+
+pub read_uvarint64_step-returns-then-byte-lt128-clause-hit {𝓁} : read_uvarint64_step-returns-then-byte-lt128-clause-hit-goal {𝓁}
+read_uvarint64_step-returns-then-byte-lt128-clause-hit known =
+    let cf = cap64_facts known.args.step known.requires.1 in
+    let dh = decode_uvarint_hit (10 - known.args.step) (2 ^ (64 - 7 * known.args.step)) known.args.at known.element-buf.value known.args.buf.now omega known.element-buf.is known.if-byte-lt128.is in
+    grind (cf, dh)
+
+pub read_uvarint64_step-returns-in_err-hi-clause-miss {𝓁} : read_uvarint64_step-returns-in_err-hi-clause-miss-goal {𝓁}
+read_uvarint64_step-returns-in_err-hi-clause-miss known =
+    let cf = (cap64_facts known.args.step known.requires.1).0 known.if-step-eq9-2.is in
+    let dm = decode_uvarint_more (10 - known.args.step) (2 ^ (64 - 7 * known.args.step)) known.args.at known.element-buf.value known.args.buf.now omega known.element-buf.is known.if-byte-lt128.is in
+    let sub_eq : 10 - known.args.step - 1 ≡ 10 - (known.args.step + 1) = omega in
+    grind (cf, dm, sub_eq)
+
+pub read_uvarint64_step-overflow_mul-result {𝓁} : read_uvarint64_step-overflow_mul-result-goal {𝓁}
+read_uvarint64_step-overflow_mul-result known =
+    let cf = cap64_facts known.args.step known.requires.1 in
+    let cstep = cf.0 known.if-step-eq9-2.is in
+    grind (cf, cstep)
+
+pub read_uvarint64_step-overflow_add-result-2 {𝓁} : read_uvarint64_step-overflow_add-result-2-goal {𝓁}
+read_uvarint64_step-overflow_add-result-2 known =
+    let cf = cap64_facts known.args.step known.requires.1 in
+    let cstep = cf.0 known.if-step-eq9-2.is in
+    grind (cf, cstep)
+
+pub read_uvarint64_step-returns-clause-hit {𝓁} : read_uvarint64_step-returns-clause-hit-goal {𝓁}
+read_uvarint64_step-returns-clause-hit known =
+    let cf = cap64_facts known.args.step known.requires.1 in
+    let cstep = cf.0 known.if-step-eq9-2.is in
+    let dm = decode_uvarint_more (10 - known.args.step) (2 ^ (64 - 7 * known.args.step)) known.args.at known.element-buf.value known.args.buf.now omega known.element-buf.is known.if-byte-lt128.is in
+    let sub_eq : 10 - known.args.step - 1 ≡ 10 - (known.args.step + 1) = omega in
+    grind (cf, cstep, dm, sub_eq)
+
+pub scan-push_patch_opt-returns {𝓁} : scan-push_patch_opt-returns-goal {𝓁}
+scan-push_patch_opt-returns known =
+    elim known.after-match-edit.branch [
+      | inl w ↦
+          let p = ordered_push 0 known.args.at known.args.at (known.args.end - known.args.at) w.in-Some.field-0 known.args.out.old known.requires.0 omega omega in
+          let eq_end : known.args.at + (known.args.end - known.args.at) ≡ known.args.end = omega only known.requires.1 in
+          subst (OrderedFrom 0 known.args.out.new) eq_end (grind (w, p))
+      | inr w ↦
+          let m = ordered_mono 0 known.args.at known.args.end known.args.out.old known.requires.0 omega in
+          grind (w, m)
+    ]
+
+pub patch-splice_into-index-requires {𝓁} : patch-splice_into-index-requires-goal {𝓁}
+patch-splice_into-index-requires known =
+    let dn = drop_next known.args.patches.now known.splice.i known.element-patches.is in
+    let ord = subst (λ xs. OrderedFrom known.splice.cursor xs (length known.args.body.now)) dn known.splice.invariant.2 in
+    let b = ordered_head_bounds known.splice.cursor known.element-patches.value (drop (known.splice.i + 1) known.args.patches.now) (length known.args.body.now) ord in
+    grind (default_tactic, b)
+
+pub patch-splice_into-overflow_add-cursor {𝓁} : patch-splice_into-overflow_add-cursor-goal {𝓁}
+patch-splice_into-overflow_add-cursor known =
+    let dn = drop_next known.args.patches.now known.splice.i known.element-patches.is in
+    let ord = subst (λ xs. OrderedFrom known.splice.cursor xs (length known.args.body.now)) dn known.splice.invariant.2 in
+    let b = ordered_head_bounds known.splice.cursor known.element-patches.value (drop (known.splice.i + 1) known.args.patches.now) (length known.args.body.now) ord in
+    grind (default_tactic, b)
+
+pub patch-splice_into-splice-preserved {𝓁} : patch-splice_into-splice-preserved-goal {𝓁}
+patch-splice_into-splice-preserved known =
+    let dn = drop_next known.args.patches.now known.splice.i known.element-patches.is in
+    let ord = subst (λ xs. OrderedFrom known.splice.cursor xs (length known.args.body.now)) dn known.splice.invariant.2 in
+    let b = ordered_head_bounds known.splice.cursor known.element-patches.value (drop (known.splice.i + 1) known.args.patches.now) (length known.args.body.now) ord in
+    let tail_ord = ordered_tail known.splice.cursor known.element-patches.value (drop (known.splice.i + 1) known.args.patches.now) (length known.args.body.now) ord in
+    let sp = ap (splice_spec known.args.body.now known.splice.cursor) dn in
+    let step = splice_spec_cons known.args.body.now known.splice.cursor known.element-patches.value (drop (known.splice.i + 1) known.args.patches.now) in
+    grind (default_tactic, b, tail_ord, sp, step)

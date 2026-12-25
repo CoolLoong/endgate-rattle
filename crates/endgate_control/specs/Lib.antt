@@ -1,0 +1,11 @@
+from Prim.Native.Nat use ℕ
+from Rattle.endgate_control.types use auth-AuthState as AuthState
+from native.Bool use ltb
+from std.Bool use Bool, false, not, true
+
+abbrev pub is_business_msg : ℕ → Bool
+is_business_msg m = not (ltb m 256)
+
+abbrev pub auth_state_is_authed : AuthState → Bool
+auth_state_is_authed (AuthState.Authenticated _ _ _) = true
+auth_state_is_authed _ = false

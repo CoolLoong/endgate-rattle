@@ -1,0 +1,617 @@
+use core::str;
+use endgate_crypto::{
+    P384SigningKey, P384VerifyingKey, decode_standard, decode_url_safe, encode_standard,
+    encode_url_safe_no_pad, sign_es384, verify_es384,
+};
+use endgate_formats::{JsonValue, parse_json, to_json_string};
+
+ghost { from native.List use get_elem? };
+
+pub const AUTH_DOMAIN: &str = "https://authorization.franchise.minecraft-services.net/";
+pub const FINGERPRINT_PREFIX: &str = "a=fingerprint:";
+pub const IDENTITY_PREFIX: &str = "a=identity:";
+const TOKEN_LIFETIME: i64 = 60;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IdentityError {
+    MissingIdentity,
+    InvalidBase64,
+    InvalidJson,
+    MissingField,
+    InvalidJwt,
+    InvalidCpk,
+    InvalidAlgorithm,
+    BadSignature,
+    Expired,
+    InvalidFingerprintJws,
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct Identity {
+    pub key: P384SigningKey,
+    pub token: String,
+    pub domain: String,
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct RawOfferIdentity {
+    pub key: P384VerifyingKey,
+    pub cpk_is_der: bool,
+    pub token: String,
+    pub domain: String,
+    pub self_signed: bool,
+}
+
+pub type OfferIdentity = RawOfferIdentity;
+
+impl Identity {
+    pub fn multiplayer(key: P384SigningKey, token: String) -> Identity {
+        Identity {
+            key,
+            token,
+            domain: String::from(AUTH_DOMAIN),
+        }
+    }
+
+    pub fn self_signed(key: P384SigningKey, now_unix: i64) -> Option<Identity> {
+        server_identity(&key, now_unix)
+    }
+
+    pub fn offline(key: &P384SigningKey, now_unix: i64) -> Option<Identity> {
+        offline_identity(key, now_unix)
+    }
+}
+
+fn find_byte(b: &[u8], needle: u8) -> Option<usize>
+    ensures {
+        elim result [
+          | Some idx ↦ (idx < length b.now) × (get_elem? b.now idx ≡ Some needle)
+          | None ↦ ⊤
+        ]
+    }
+{
+    let mut i: usize = 0;
+    'fb_id: while i < b.len() {
+        if b[i] == needle {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn rfind_byte(b: &[u8], needle: u8) -> Option<usize>
+    ensures {
+        elim result [
+          | Some idx ↦ (idx < length b.now) × (get_elem? b.now idx ≡ Some needle)
+          | None ↦ ⊤
+        ]
+    }
+{
+    let mut i = b.len();
+    'rfb_id: while i > 0 {
+        i -= 1;
+        if b[i] == needle {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn split_once_ascii<'a>(s: &'a str, idx: usize) -> Option<(&'a str, &'a str)> {
+    if !s.is_char_boundary(idx) {
+        return None;
+    }
+    let (a, b_incl) = s.split_at(idx);
+    if !b_incl.is_char_boundary(1) {
+        return None;
+    }
+    let (_, b) = b_incl.split_at(1);
+    Some((a, b))
+}
+
+fn strip_prefix_str<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let sb = s.as_bytes();
+    let pb = prefix.as_bytes();
+    if sb.len() < pb.len() {
+        return None;
+    }
+    let mut i: usize = 0;
+    'sp_id: while i < pb.len() {
+        if sb[i] != pb[i] {
+            return None;
+        }
+        i += 1;
+    }
+    if !s.is_char_boundary(pb.len()) {
+        return None;
+    }
+    let (_, rest) = s.split_at(pb.len());
+    Some(rest)
+}
+
+fn trim_ws_str<'a>(s: &'a str) -> &'a str {
+    let _ = s.is_char_boundary(0);
+    let b = s.as_bytes();
+    let mut lo: usize = 0;
+    'id_tl: while lo < b.len() && (b[lo] == 32 || b[lo] == 9 || b[lo] == 13 || b[lo] == 10) {
+        lo += 1;
+    }
+    let mut hi: usize = b.len();
+    'id_tr: while hi > lo && (b[hi - 1] == 32 || b[hi - 1] == 9 || b[hi - 1] == 13 || b[hi - 1] == 10) {
+        hi -= 1;
+    }
+    let (p, _) = s.split_at(hi);
+    let (_, out) = p.split_at(lo);
+    out
+}
+
+fn trim_trailing_eq<'a>(s: &'a str) -> &'a str {
+    let _ = s.is_char_boundary(0);
+    let b = s.as_bytes();
+    let mut end = b.len();
+    'id_teq: while end > 0 && b[end - 1] == 61 {
+        end -= 1;
+    }
+    let (p, _) = s.split_at(end);
+    p
+}
+
+fn to_ascii_upper_string(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i: usize = 0;
+    'up_s: while i < b.len() {
+        let c = b[i];
+        if c >= 97 && c <= 122 {
+            out.push(c - 32);
+        } else {
+            out.push(c);
+        }
+        i += 1;
+    }
+    match str::from_utf8(out.as_slice()) {
+        Ok(u) => String::from(u),
+        Err(_) => String::from(s),
+    }
+}
+
+pub fn fingerprint_payload(sdp: &str) -> String {
+    let mut entries: Vec<JsonValue> = Vec::new();
+    let b = sdp.as_bytes();
+    let mut pos: usize = 0;
+    'fp_lines: while pos < b.len() {
+        let rem = &b[pos..b.len()];
+        let (line_end, next_pos) = match find_byte(rem, 10) {
+            Some(lf) => (pos + lf, pos + lf + 1),
+            None => (b.len(), b.len()),
+        };
+        if sdp.is_char_boundary(pos) && sdp.is_char_boundary(line_end) {
+            let (pref, _) = sdp.split_at(line_end);
+            let (_, raw_line) = pref.split_at(pos);
+            let line = trim_ws_str(raw_line);
+            if let Some(fp) = strip_prefix_str(line, FINGERPRINT_PREFIX) {
+                if let Some(sp) = find_byte(fp.as_bytes(), 32) {
+                    if let Some((alg, dig)) = split_once_ascii(fp, sp) {
+                        let mut obj = Vec::with_capacity(2);
+                        obj.push((String::from("algorithm"), JsonValue::Str(String::from(alg))));
+                        obj.push((
+                            String::from("digest"),
+                            JsonValue::Str(to_ascii_upper_string(trim_ws_str(dig))),
+                        ));
+                        entries.push(JsonValue::Object(obj));
+                    }
+                }
+            }
+        }
+        pos = next_pos;
+    }
+    let mut root = Vec::with_capacity(1);
+    root.push((String::from("fingerprint"), JsonValue::Array(entries)));
+    to_json_string(&JsonValue::Object(root))
+}
+
+pub fn identity_line(sdp: &str, identity: &Identity) -> Option<String> {
+    let payload = fingerprint_payload(sdp);
+    let header_b64 = encode_url_safe_no_pad(b"{\"alg\":\"ES384\"}");
+    let payload_b64 = encode_url_safe_no_pad(payload.as_bytes());
+    let mut sign_in = String::from(header_b64.as_str());
+    sign_in.push_str(".");
+    sign_in.push_str(payload_b64.as_str());
+    let sig = sign_es384(&identity.key, sign_in.as_bytes())?;
+    let sig_b64 = encode_url_safe_no_pad(&sig);
+    let mut detached = header_b64;
+    detached.push_str("..");
+    detached.push_str(sig_b64.as_str());
+
+    let mut assertion_fields = Vec::with_capacity(2);
+    assertion_fields.push((String::from("fingerprints"), JsonValue::Str(detached)));
+    assertion_fields.push((
+        String::from("token"),
+        JsonValue::Str(identity.token.clone()),
+    ));
+    let assertion_str = to_json_string(&JsonValue::Object(assertion_fields));
+
+    let mut idp_fields = Vec::with_capacity(2);
+    idp_fields.push((String::from("domain"), JsonValue::Str(identity.domain.clone())));
+    idp_fields.push((String::from("protocol"), JsonValue::Str(String::from("default"))));
+
+    let mut env_fields = Vec::with_capacity(2);
+    env_fields.push((String::from("assertion"), JsonValue::Str(assertion_str)));
+    env_fields.push((String::from("idp"), JsonValue::Object(idp_fields)));
+    let env_str = to_json_string(&JsonValue::Object(env_fields));
+
+    let mut out = String::from(IDENTITY_PREFIX);
+    out.push_str(encode_standard(env_str.as_bytes()).as_str());
+    Some(out)
+}
+
+pub fn insert_session_line(sdp: &str, line: &str) -> String {
+    let b = sdp.as_bytes();
+    let mut split_at_pos = b.len();
+    let mut pos: usize = 0;
+    'ins_m: while pos < b.len() {
+        let is_start = pos == 0 || b[pos - 1] == 10;
+        if is_start && pos + 1 < b.len() && b[pos] == b'm' && b[pos + 1] == b'=' {
+            split_at_pos = pos;
+            break;
+        }
+        pos += 1;
+    }
+    if sdp.is_char_boundary(split_at_pos) {
+        let (front, back) = sdp.split_at(split_at_pos);
+        let mut out = String::from(front);
+        out.push_str(line);
+        out.push_str("\r\n");
+        out.push_str(back);
+        out
+    } else {
+        let mut out = String::from(sdp);
+        out.push_str(line);
+        out.push_str("\r\n");
+        out
+    }
+}
+
+pub fn identity_line_for_fingerprint(fingerprint_line: &str, identity: &Identity) -> Option<String> {
+    let mut sdp = String::from(FINGERPRINT_PREFIX);
+    sdp.push_str(fingerprint_line);
+    identity_line(sdp.as_str(), identity)
+}
+
+fn self_signed_identity(
+    key: &P384SigningKey,
+    vk: &P384VerifyingKey,
+    cpk: JsonValue,
+    now_unix: i64,
+) -> Option<Identity> {
+    let spki_b64 = vk.to_spki_base64();
+    let mut hdr_fields = Vec::with_capacity(2);
+    hdr_fields.push((String::from("alg"), JsonValue::Str(String::from("ES384"))));
+    hdr_fields.push((String::from("x5u"), JsonValue::Str(spki_b64)));
+    let hdr_str = to_json_string(&JsonValue::Object(hdr_fields));
+
+    let mut clm_fields = Vec::with_capacity(3);
+    clm_fields.push((String::from("cpk"), cpk));
+    clm_fields.push((
+        String::from("exp"),
+        JsonValue::Int(now_unix.saturating_add(TOKEN_LIFETIME)),
+    ));
+    clm_fields.push((String::from("iat"), JsonValue::Int(now_unix)));
+    let clm_str = to_json_string(&JsonValue::Object(clm_fields));
+
+    let mut input = encode_url_safe_no_pad(hdr_str.as_bytes());
+    input.push_str(".");
+    input.push_str(encode_url_safe_no_pad(clm_str.as_bytes()).as_str());
+    let sig = sign_es384(key, input.as_bytes())?;
+    input.push_str(".");
+    input.push_str(encode_url_safe_no_pad(&sig).as_str());
+    Some(Identity {
+        key: *key,
+        token: input,
+        domain: String::from("self"),
+    })
+}
+
+pub fn server_identity(key: &P384SigningKey, now_unix: i64) -> Option<Identity> {
+    let vk = key.verifying_key()?;
+    let mut cpk_fields = Vec::with_capacity(4);
+    cpk_fields.push((String::from("crv"), JsonValue::Str(String::from("P-384"))));
+    cpk_fields.push((String::from("kty"), JsonValue::Str(String::from("EC"))));
+    cpk_fields.push((
+        String::from("x"),
+        JsonValue::Str(encode_url_safe_no_pad(vk.x_bytes())),
+    ));
+    cpk_fields.push((
+        String::from("y"),
+        JsonValue::Str(encode_url_safe_no_pad(vk.y_bytes())),
+    ));
+    self_signed_identity(key, &vk, JsonValue::Object(cpk_fields), now_unix)
+}
+
+pub fn offline_identity(key: &P384SigningKey, now_unix: i64) -> Option<Identity> {
+    let vk = key.verifying_key()?;
+    let spki = vk.to_spki_base64();
+    self_signed_identity(key, &vk, JsonValue::Str(spki), now_unix)
+}
+
+pub fn sign_answer(sdp: &str, key: &P384SigningKey, now_unix: i64) -> Option<String> {
+    let id = server_identity(key, now_unix)?;
+    let line = identity_line(sdp, &id)?;
+    Some(insert_session_line(sdp, line.as_str()))
+}
+
+#[derive(Drop)]
+struct ParsedAssertion {
+    domain: String,
+    token: String,
+    fingerprints: String,
+}
+
+fn read_assertion(sdp: &str) -> Result<Option<ParsedAssertion>, IdentityError> {
+    let b = sdp.as_bytes();
+    let mut pos: usize = 0;
+    let mut raw_val: Option<&str> = None;
+    'find_id: while pos < b.len() {
+        let rem = &b[pos..b.len()];
+        let (line_end, next_pos) = match find_byte(rem, 10) {
+            Some(lf) => (pos + lf, pos + lf + 1),
+            None => (b.len(), b.len()),
+        };
+        if sdp.is_char_boundary(pos) && sdp.is_char_boundary(line_end) {
+            let (pref, _) = sdp.split_at(line_end);
+            let (_, line) = pref.split_at(pos);
+            let lt = trim_ws_str(line);
+            if let Some(val) = strip_prefix_str(lt, IDENTITY_PREFIX) {
+                raw_val = Some(trim_ws_str(val));
+                break;
+            }
+        }
+        pos = next_pos;
+    }
+    let Some(b64_env) = raw_val else {
+        return Ok(None);
+    };
+    let Some(env_bytes) = decode_standard(b64_env) else {
+        return Err(IdentityError::InvalidBase64);
+    };
+    let Ok(env_text) = str::from_utf8(env_bytes.as_slice()) else {
+        return Err(IdentityError::InvalidJson);
+    };
+    let Ok(env_json) = parse_json(env_text) else {
+        return Err(IdentityError::InvalidJson);
+    };
+    let Some(assertion_str) = env_json.get("assertion").and_then(|v| v.as_str()) else {
+        return Err(IdentityError::MissingField);
+    };
+    let Ok(assertion_json) = parse_json(assertion_str) else {
+        return Err(IdentityError::InvalidJson);
+    };
+    let Some(token) = assertion_json.get("token").and_then(|v| v.as_str()) else {
+        return Err(IdentityError::MissingField);
+    };
+    let Some(fingerprints) = assertion_json.get("fingerprints").and_then(|v| v.as_str()) else {
+        return Err(IdentityError::MissingField);
+    };
+    let domain = match env_json
+        .get("idp")
+        .and_then(|v| v.get("domain"))
+        .and_then(|v| v.as_str())
+    {
+        Some(d) => String::from(d),
+        None => String::new(),
+    };
+    Ok(Some(ParsedAssertion {
+        domain,
+        token: String::from(token),
+        fingerprints: String::from(fingerprints),
+    }))
+}
+
+#[derive(Drop)]
+struct ParsedJwt<'a> {
+    alg: String,
+    claims: JsonValue,
+    signing_input: &'a str,
+    signature: Vec<u8>,
+}
+
+fn split_jwt<'a>(token: &'a str) -> Result<ParsedJwt<'a>, IdentityError> {
+    let Some(dot2) = rfind_byte(token.as_bytes(), 46) else {
+        return Err(IdentityError::InvalidJwt);
+    };
+    let Some((signing_input, sig_b64)) = split_once_ascii(token, dot2) else {
+        return Err(IdentityError::InvalidJwt);
+    };
+    let Some(dot1) = find_byte(signing_input.as_bytes(), 46) else {
+        return Err(IdentityError::InvalidJwt);
+    };
+    let Some((hdr_b64, clm_b64)) = split_once_ascii(signing_input, dot1) else {
+        return Err(IdentityError::InvalidJwt);
+    };
+    let Some(hdr_bytes) = decode_url_safe(trim_trailing_eq(hdr_b64)) else {
+        return Err(IdentityError::InvalidBase64);
+    };
+    let Some(clm_bytes) = decode_url_safe(trim_trailing_eq(clm_b64)) else {
+        return Err(IdentityError::InvalidBase64);
+    };
+    let Some(signature) = decode_url_safe(trim_trailing_eq(sig_b64)) else {
+        return Err(IdentityError::InvalidBase64);
+    };
+    let Ok(hdr_text) = str::from_utf8(hdr_bytes.as_slice()) else {
+        return Err(IdentityError::InvalidJson);
+    };
+    let Ok(clm_text) = str::from_utf8(clm_bytes.as_slice()) else {
+        return Err(IdentityError::InvalidJson);
+    };
+    let Ok(hdr_json) = parse_json(hdr_text) else {
+        return Err(IdentityError::InvalidJson);
+    };
+    let Ok(clm_json) = parse_json(clm_text) else {
+        return Err(IdentityError::InvalidJson);
+    };
+    let alg = match hdr_json.get("alg").and_then(|v| v.as_str()) {
+        Some(a) => String::from(a),
+        None => String::new(),
+    };
+    Ok(ParsedJwt {
+        alg,
+        claims: clm_json,
+        signing_input,
+        signature,
+    })
+}
+
+fn parse_cpk(cpk: &JsonValue) -> Result<(P384VerifyingKey, bool), IdentityError> {
+    if let Some(der_b64) = cpk.as_str() {
+        let Some(vk) = P384VerifyingKey::from_spki_base64(der_b64) else {
+            return Err(IdentityError::InvalidCpk);
+        };
+        return Ok((vk, true));
+    }
+    let Some(kty) = cpk.get("kty").and_then(|v| v.as_str()) else {
+        return Err(IdentityError::InvalidCpk);
+    };
+    let Some(crv) = cpk.get("crv").and_then(|v| v.as_str()) else {
+        return Err(IdentityError::InvalidCpk);
+    };
+    if kty != "EC" || crv != "P-384" {
+        return Err(IdentityError::InvalidCpk);
+    }
+    let Some(x_s) = cpk.get("x").and_then(|v| v.as_str()) else {
+        return Err(IdentityError::InvalidCpk);
+    };
+    let Some(y_s) = cpk.get("y").and_then(|v| v.as_str()) else {
+        return Err(IdentityError::InvalidCpk);
+    };
+    let Some(xv) = decode_url_safe(trim_trailing_eq(x_s)) else {
+        return Err(IdentityError::InvalidCpk);
+    };
+    let Some(yv) = decode_url_safe(trim_trailing_eq(y_s)) else {
+        return Err(IdentityError::InvalidCpk);
+    };
+    if xv.len() != 48 || yv.len() != 48 {
+        return Err(IdentityError::InvalidCpk);
+    }
+    let mut xb = [0u8; 48];
+    let mut yb = [0u8; 48];
+    xb.copy_from_slice(xv.as_slice());
+    yb.copy_from_slice(yv.as_slice());
+    let Some(vk) = P384VerifyingKey::from_xy(xb, yb) else {
+        return Err(IdentityError::InvalidCpk);
+    };
+    Ok((vk, false))
+}
+
+fn find_double_dot(b: &[u8]) -> Option<usize>
+    ensures {
+        elim result [
+          | Some idx ↦ idx + 2 ≤ length b.now
+          | None ↦ ⊤
+        ]
+    }
+{
+    if b.len() < 2 {
+        return None;
+    }
+    let lim = b.len() - 1;
+    let mut i: usize = 0;
+    'fdd: while i < lim {
+        if b[i] == 46 && b[i + 1] == 46 {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn verify_fingerprints(
+    sdp: &str,
+    key: &P384VerifyingKey,
+    detached: &str,
+) -> Result<(), IdentityError>
+    ensures signed { result ≡ Ok tt → specs.FingerprintsSignedBy sdp.now key.now }
+{
+    let Some(dd) = find_double_dot(detached.as_bytes()) else {
+        return Err(IdentityError::InvalidFingerprintJws);
+    };
+    if !detached.is_char_boundary(dd) || !detached.is_char_boundary(dd + 2) {
+        return Err(IdentityError::InvalidFingerprintJws);
+    }
+    let (header, rest_incl) = detached.split_at(dd);
+    if !rest_incl.is_char_boundary(2) {
+        return Err(IdentityError::InvalidFingerprintJws);
+    }
+    let (_, sig_b64) = rest_incl.split_at(2);
+    let Some(sig) = decode_url_safe(trim_trailing_eq(sig_b64)) else {
+        return Err(IdentityError::InvalidBase64);
+    };
+    let payload_b64 = encode_url_safe_no_pad(fingerprint_payload(sdp).as_bytes());
+    let mut sign_in = String::from(header);
+    sign_in.push_str(".");
+    sign_in.push_str(payload_b64.as_str());
+    if verify_es384(key, sign_in.as_bytes(), sig.as_slice()) {
+        Ok(())
+    } else {
+        Err(IdentityError::BadSignature)
+    }
+}
+
+pub fn check_answer_exp(claims: &JsonValue, now_unix: i64) -> Result<(), IdentityError>
+    ensures fresh { result ≡ Ok tt → specs.ClaimsNotExpired claims.now now_unix }
+{
+    if let Some(exp_v) = claims.get("exp") {
+        if let Some(exp) = exp_v.as_i64() {
+            if exp < now_unix {
+                return Err(IdentityError::Expired);
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn verify_offer(offer: &str) -> Result<Option<RawOfferIdentity>, IdentityError>
+    ensures signed { (o : _) → result ≡ Ok (Some o) → specs.FingerprintsSignedBy offer.now o.key }
+{
+    let Some(assertion) = read_assertion(offer)? else {
+        return Ok(None);
+    };
+    let jwt = split_jwt(assertion.token.as_str())?;
+    let Some(cpk_val) = jwt.claims.get("cpk") else {
+        return Err(IdentityError::InvalidCpk);
+    };
+    let (key, cpk_is_der) = parse_cpk(cpk_val)?;
+    verify_fingerprints(offer, &key, assertion.fingerprints.as_str())?;
+    let self_signed = jwt.alg.as_str() == "ES384"
+        && verify_es384(&key, jwt.signing_input.as_bytes(), jwt.signature.as_slice());
+    Ok(Some(RawOfferIdentity {
+        key,
+        cpk_is_der,
+        token: assertion.token,
+        domain: assertion.domain,
+        self_signed,
+    }))
+}
+
+pub fn verify_answer(sdp: &str, now_unix: i64) -> Result<P384VerifyingKey, IdentityError>
+    ensures signed { (k : _) → result ≡ Ok k → specs.FingerprintsSignedBy sdp.now k }
+    ensures fresh { (k : _) → result ≡ Ok k → specs.NotExpiredOrNoExp sdp.now now_unix }
+{
+    let Some(assertion) = read_assertion(sdp)? else {
+        return Err(IdentityError::MissingIdentity);
+    };
+    let jwt = split_jwt(assertion.token.as_str())?;
+    if jwt.alg.as_str() != "ES384" {
+        return Err(IdentityError::InvalidAlgorithm);
+    }
+    let Some(cpk_val) = jwt.claims.get("cpk") else {
+        return Err(IdentityError::InvalidCpk);
+    };
+    let (key, _) = parse_cpk(cpk_val)?;
+    if !verify_es384(&key, jwt.signing_input.as_bytes(), jwt.signature.as_slice()) {
+        return Err(IdentityError::BadSignature);
+    }
+    check_answer_exp(&jwt.claims, now_unix)?;
+    verify_fingerprints(sdp, &key, assertion.fingerprints.as_str())?;
+    Ok(key)
+}

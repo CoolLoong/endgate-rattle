@@ -1,0 +1,120 @@
+name: CI
+
+on:
+  workflow_dispatch:
+  pull_request:
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - ready_for_review
+    paths-ignore: &ignored-paths
+      - '**/*.md'
+      - '.claude/**'
+      - '.agents/**'
+      - '.vscode/**'
+      - 'docs/**'
+      - 'LICENSE'
+  push:
+    branches:
+      - main
+    paths-ignore: *ignored-paths
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Verify and Build (linux-x86_64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -y -qq
+          sudo apt-get install -y -qq --no-install-recommends binutils build-essential python3 zstd
+          curl -fsSL "https://github.com/bazelbuild/bazelisk/releases/download/v1.26.0/bazelisk-linux-amd64" \
+            -o /tmp/bazel
+          sudo install -m 0755 /tmp/bazel /usr/local/bin/bazel
+          rm -f /tmp/bazel
+
+      - name: Cache Rattle toolchain and Bazel repository
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/rattle-bazel-disk-cache
+            ~/.cache/bazel-repo
+            ~/.cache/bazelisk
+          key: linux-x86_64-rattle-${{ hashFiles('MODULE.bazel', '.bazelversion', 'bazel/rattle_compiler.bzl', 'bazel/rattle_ds.bzl') }}
+          restore-keys: |
+            linux-x86_64-rattle-
+
+      - name: Configure isolated Rattle disk cache
+        run: |
+          mkdir -p "$HOME/.cache/rattle-bazel-disk-cache" "$HOME/.cache/bazel-repo"
+          printf 'build --disk_cache=%s/.cache/rattle-bazel-disk-cache\nbuild --repository_cache=%s/.cache/bazel-repo\n' \
+            "$HOME" "$HOME" > user.bazelrc
+
+      - name: Enforce zero axioms
+        run: |
+          AXIOMS=$(find crates test -name '*.axioms')
+          if [ -n "$AXIOMS" ]; then
+            echo "::error::Found .axioms files: $AXIOMS"
+            exit 1
+          fi
+
+      - name: Run full test suite
+        run: bazel test :all --nocache_test_results
+
+      - name: Build proved release binary
+        run: bazel build :endgate
+
+      - name: Smoke check release binary
+        run: |
+          file target/bazel-bin/crates/endgate_bin/endgate.o3
+          ldd target/bazel-bin/crates/endgate_bin/endgate.o3
+
+      - name: Package binary artifact
+        run: |
+          mkdir -p stage
+          install -m 0755 target/bazel-bin/crates/endgate_bin/endgate.o3 stage/endgate
+          if [ -f LICENSE ]; then cp LICENSE stage/; fi
+          tar -C stage -czf endgate-linux-x86_64.tar.gz .
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: endgate-linux-x86_64
+          path: endgate-linux-x86_64.tar.gz
+          retention-days: 7
+
+  docker:
+    name: Docker Build Check
+    runs-on: ubuntu-24.04
+    needs: [ verify ]
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          platforms: linux/amd64
+          push: false
+          cache-from: type=gha,scope=endgate-rattle
+          cache-to: type=gha,scope=endgate-rattle,mode=max

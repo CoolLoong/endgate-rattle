@@ -1,0 +1,408 @@
+from RattleGenerated.Prelude use ThisTarget, inl, inr
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_exact_clones, with_lists
+from Rattle.core.specs.Lemmas.Text.Str use after_ascii, before_ascii, before_suffix, between, boundary_in_front
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_take, drop_next, is_nil, take_next
+from Rattle.core.specs.Text.Str use IsBoundary
+from Rattle.endgate_auth.crate.needs use
+    request-all_ascii_digits-dig_scan-preserved-goal,
+    request-all_ascii_digits-returns-then-bytes-gt57-goal,
+    request-build_server_handshake_jwt-returns-goal,
+    request-clean_vhost-returns-goal,
+    request-clean_vhost-split_at-h-allowed-goal,
+    request-clean_vhost-split_at_ascii-h-requires-goal,
+    request-find_byte-find_b-preserved-goal,
+    request-find_byte-returns-then-bytes-target-clause-exact-goal,
+    request-trim_ascii-returns-goal,
+    request-trim_ascii-split_at-trimmed-allowed-goal,
+    request-trim_ascii-trim_l-init-goal,
+    request-trim_ascii-trim_l-preserved-goal,
+    request-trim_ascii-trim_r-init-goal,
+    request-trim_ascii-trim_r-preserved-goal,
+    verify-verify_connection_request-returns-clause-accepted-goal,
+    jwt-find_dot-dot_scan-preserved-goal,
+    jwt-find_dot-returns-then-bytes-eq46-clause-exact-goal,
+    jwt-impl-JsonWebToken-sign-returns-else-sign_es384-goal,
+    jwt-impl-JsonWebToken-sign-returns-goal,
+    jwt-strip_trailing_eq-eq_trim-init-goal,
+    jwt-strip_trailing_eq-eq_trim-preserved-goal,
+    jwt-strip_trailing_eq-returns-goal
+use Rattle.endgate_auth.specs as specs
+from Rattle.endgate_auth.types use token-AuthType as AuthType
+from Rattle.endgate_crypto.specs.Base64 use encode_standard
+from Rattle.endgate_crypto.specs.Ecdsa use list_eq_nat_true, p384_pubkey_of_secret, p384_valid_pubkey
+from Rattle.endgate_formats.specs.Json use encode_json
+from Rattle.endgate_formats.types use
+    json-JsonValue as JsonValue,
+    json-JsonValue-Object-pair as JsonPair,
+    json-JsonValue-Object-pair-list as JsonPairList,
+    json-JsonValue-Object-pair-list-back as pair_list_back
+from native.Bool use eqb
+from native.List use drop, get_or, length, elements, lengths, take, take-length, drop-take
+from std.Bool use cond, false, not, true, ◌&&◌
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, sym, ◌∙◌, ◌≡◌
+
+pub ruleset default_tactic = (
+    auto, with_elements, with_exact_clones, with_lists, elements, lengths,
+    at_take, take_next, drop_next, take-length, drop-take, is_nil, append_assoc,
+    before_ascii, after_ascii, specs.binding_ok_implies_key)
+
+pub jwt-find_dot-returns-then-bytes-eq46-clause-exact {𝓁} :
+    jwt-find_dot-returns-then-bytes-eq46-clause-exact-goal {𝓁}
+jwt-find_dot-returns-then-bytes-eq46-clause-exact known =
+    let n = length known.args.bytes.now in
+    let i = known.dot_scan.i in
+    let step : n - i ≡ suc (n - (i + 1)) = grind default_tactic in
+    let h = ap (specs.find_byte_rem known.args.bytes.now 46 i) step in
+    grind (default_tactic, h)
+
+pub jwt-find_dot-dot_scan-preserved {𝓁} : jwt-find_dot-dot_scan-preserved-goal {𝓁}
+jwt-find_dot-dot_scan-preserved known =
+    let n = length known.args.bytes.now in
+    let i = known.dot_scan.i in
+    let step : n - i ≡ suc (n - (i + 1)) = grind default_tactic in
+    let h = ap (specs.find_byte_rem known.args.bytes.now 46 i) step in
+    grind (default_tactic, h)
+
+pub jwt-strip_trailing_eq-eq_trim-init {𝓁} : jwt-strip_trailing_eq-eq_trim-init-goal {𝓁}
+jwt-strip_trailing_eq-eq_trim-init known =
+    let n = length known.args.s.now in
+    let drop_nil : drop n known.args.s.now ≡ [] = is_nil (drop n known.args.s.now) (grind default_tactic) in
+    let b_end : IsBoundary known.args.s.now n =
+        before_suffix known.args.s.now n omega (grind only drop_nil) in
+    grind (default_tactic, b_end)
+
+pub jwt-strip_trailing_eq-eq_trim-preserved {𝓁} : jwt-strip_trailing_eq-eq_trim-preserved-goal {𝓁}
+jwt-strip_trailing_eq-eq_trim-preserved known =
+    let b_prev = before_ascii known.args.s.now (known.eq_trim.end - 1) known.element-bytes.value
+        (grind only (known.as_bytes-bytes.ensures.same, known.element-bytes.is))
+        (grind default_tactic) in
+    grind (default_tactic, b_prev)
+
+pub request-find_byte-returns-then-bytes-target-clause-exact {𝓁} :
+    request-find_byte-returns-then-bytes-target-clause-exact-goal {𝓁}
+request-find_byte-returns-then-bytes-target-clause-exact known =
+    let n = length known.args.bytes.now in
+    let i = known.find_b.i in
+    let step : n - i ≡ suc (n - (i + 1)) = grind default_tactic in
+    let h = ap (specs.find_byte_rem known.args.bytes.now known.args.target i) step in
+    grind (default_tactic, h)
+
+pub request-find_byte-find_b-preserved {𝓁} : request-find_byte-find_b-preserved-goal {𝓁}
+request-find_byte-find_b-preserved known =
+    let n = length known.args.bytes.now in
+    let i = known.find_b.i in
+    let step : n - i ≡ suc (n - (i + 1)) = grind default_tactic in
+    let h = ap (specs.find_byte_rem known.args.bytes.now known.args.target i) step in
+    grind (default_tactic, h)
+
+pub request-all_ascii_digits-returns-then-bytes-gt57 {𝓁} :
+    request-all_ascii_digits-returns-then-bytes-gt57-goal {𝓁}
+request-all_ascii_digits-returns-then-bytes-gt57 known =
+    let n = length known.args.bytes.now in
+    let i = known.dig_scan.i in
+    let step : n - i ≡ suc (n - (i + 1)) = grind default_tactic in
+    let h = ap (specs.all_digits_from known.args.bytes.now i) step in
+    grind (default_tactic, h)
+
+pub request-all_ascii_digits-dig_scan-preserved {𝓁} :
+    request-all_ascii_digits-dig_scan-preserved-goal {𝓁}
+request-all_ascii_digits-dig_scan-preserved known =
+    let n = length known.args.bytes.now in
+    let i = known.dig_scan.i in
+    let step : n - i ≡ suc (n - (i + 1)) = grind default_tactic in
+    let h = ap (specs.all_digits_from known.args.bytes.now i) step in
+    grind (default_tactic, h)
+
+pub request-trim_ascii-trim_l-init {𝓁} : request-trim_ascii-trim_l-init-goal {𝓁}
+request-trim_ascii-trim_l-init known =
+    let b0 : IsBoundary known.args.s.now 0 =
+        between [] known.args.s.now known.is_char_boundary.ensures.is_utf8 in
+    grind (default_tactic, b0)
+
+pub request-trim_ascii-trim_l-preserved {𝓁} : request-trim_ascii-trim_l-preserved-goal {𝓁}
+request-trim_ascii-trim_l-preserved known =
+    let step : known.len-len.result - known.trim_l.start ≡ suc (known.len-len.result - (known.trim_l.start + 1)) =
+        omega only known.if-start-len.is in
+    let h = ap (specs.trim_left_idx known.args.s.now known.trim_l.start) step in
+    let b_next = after_ascii known.args.s.now known.trim_l.start known.element-bytes.value
+        known.is_char_boundary.ensures.is_utf8
+        (grind only (known.as_bytes-bytes.ensures.same, known.element-bytes.is))
+        (grind default_tactic) in
+    grind (default_tactic, h, b_next)
+
+pub request-trim_ascii-trim_r-init {𝓁} : request-trim_ascii-trim_r-init-goal {𝓁}
+request-trim_ascii-trim_r-init known =
+    let drop_nil : drop known.len-len.result known.args.s.now ≡ [] =
+        is_nil (drop known.len-len.result known.args.s.now) (grind default_tactic) in
+    let b_end : IsBoundary known.args.s.now known.len-len.result =
+        before_suffix known.args.s.now known.len-len.result (grind default_tactic) (grind only drop_nil) in
+    grind (default_tactic, b_end)
+
+pub request-trim_ascii-trim_r-preserved {𝓁} : request-trim_ascii-trim_r-preserved-goal {𝓁}
+request-trim_ascii-trim_r-preserved known =
+    let step : known.trim_r.end - known.trim_l.start ≡ suc (known.trim_r.end - 1 - known.trim_l.start) =
+        omega only known.if-end-start.is in
+    let h = ap (specs.trim_right_idx known.args.s.now known.trim_l.start) step in
+    let b_prev = before_ascii known.args.s.now (known.trim_r.end - 1) known.element-bytes.value
+        (grind only (known.as_bytes-bytes.ensures.same, known.element-bytes.is))
+        (grind default_tactic) in
+    grind (default_tactic, h, b_prev)
+
+pub request-trim_ascii-split_at-trimmed-allowed {𝓁} :
+    request-trim_ascii-split_at-trimmed-allowed-goal {𝓁}
+request-trim_ascii-split_at-trimmed-allowed known not_b =
+    let b = boundary_in_front known.args.s.now known.trim_l.start known.trim_r.end
+        (known.trim_r.invariant.0, known.trim_l.invariant.1, known.trim_r.invariant.2) in
+    absurd (not_b (grind only (known.split_at-prefix.ensures.front, b)))
+
+pub request-trim_ascii-returns {𝓁} : request-trim_ascii-returns-goal {𝓁}
+request-trim_ascii-returns known =
+    let s = known.args.s.now in
+    let n = known.len-len.result in
+    let st = known.trim_l.start in
+    let en = known.trim_r.end in
+    let st_eq : specs.trim_left_idx s 0 (length s) ≡ st =
+        elim known.not-then-start-len.branch [
+          | inl w ↦ grind (default_tactic, w.if-start-len.is)
+          | inr w ↦
+              let step : n - st ≡ suc (n - (st + 1)) = omega only w.if-start-len.is in
+              let h = ap (specs.trim_left_idx s st) step in
+              grind (default_tactic, h, w.if-start-len.is, w.element-bytes.is, w.is_ascii_ws.ensures.value, w.if-is_ascii_ws.is)
+        ] in
+    let en_eq : specs.trim_right_idx s st (length s - st) ≡ en =
+        elim known.not-then-end-start.branch [
+          | inl w ↦ grind (default_tactic, w.if-end-start.is)
+          | inr w ↦
+              let step : en - st ≡ suc (en - 1 - st) = omega only w.if-end-start.is in
+              let h = ap (specs.trim_right_idx s st) step in
+              grind (default_tactic, h, w.if-end-start.is, w.element-bytes.is, w.is_ascii_ws-then-end-start.ensures.value, w.if-is_ascii_ws-then-end-start.is)
+        ] in
+    grind only (st_eq, en_eq, known.split_at-prefix.ensures.front, known.split_at-trimmed.ensures.rest)
+
+pub jwt-strip_trailing_eq-returns {𝓁} : jwt-strip_trailing_eq-returns-goal {𝓁}
+jwt-strip_trailing_eq-returns known =
+    let s = known.args.s.now in
+    let en = known.eq_trim.end in
+    let end_eq : specs.strip_trailing_eq_end s en ≡ en =
+        elim known.not-then-end-gt0.branch [
+          | inl w ↦ grind (default_tactic, w.if-end-gt0.is)
+          | inr w ↦
+              let step : en ≡ suc (en - 1) = omega only w.if-end-gt0.is in
+              let h = ap (specs.strip_trailing_eq_end s) step in
+              grind (default_tactic, h, w.if-end-gt0.is, w.element-bytes.is, w.if-bytes-eq61.is)
+        ] in
+    grind only (end_eq, known.eq_trim.invariant.2, known.split_at-prefix.ensures.front)
+
+pub jwt-impl-JsonWebToken-sign-returns-else-sign_es384 {𝓁} :
+    jwt-impl-JsonWebToken-sign-returns-else-sign_es384-goal {𝓁}
+jwt-impl-JsonWebToken-sign-returns-else-sign_es384 known =
+    let h_eq : known.encode_url_safe_no_pad-h_b64.result ≡ specs.encode_url_safe_no_pad (encode_json known.args.header.now) =
+        grind only (known.to_json_string-h_json.ensures.value, known.as_bytes.ensures.same, known.encode_url_safe_no_pad-h_b64.ensures.exact) in
+    let c_eq : known.encode_url_safe_no_pad-c_b64.result ≡ specs.encode_url_safe_no_pad (encode_json known.args.claims.now) =
+        grind only (known.to_json_string-c_json.ensures.value, known.as_bytes-2.ensures.same, known.encode_url_safe_no_pad-c_b64.ensures.exact) in
+    let i1 : known.borrow-push_str.new ≡ known.encode_url_safe_no_pad-h_b64.result =
+        grind only (with_lists, known.with_capacity-input.ensures.value, known.as_str.ensures.value, known.push_str.ensures.value) in
+    let i2 : known.borrow-push_str-2.new ≡ known.encode_url_safe_no_pad-h_b64.result ++ [ 46 ] =
+        grind only (i1, known.push_str-2.ensures.value) in
+    let i3 : known.as_bytes-3.result.now ≡ (specs.encode_url_safe_no_pad (encode_json known.args.header.now) ++ [ 46 ]) ++ specs.encode_url_safe_no_pad (encode_json known.args.claims.now) =
+        grind only (i2, h_eq, c_eq, known.as_str-2.ensures.value, known.push_str-3.ensures.value, known.as_bytes-3.ensures.same) in
+    grind only (i3, known.sign_es384-sig.ensures.value, known.in-None.is)
+
+pub jwt-impl-JsonWebToken-sign-returns {𝓁} :
+    jwt-impl-JsonWebToken-sign-returns-goal {𝓁}
+jwt-impl-JsonWebToken-sign-returns known =
+    let h_eq : known.encode_url_safe_no_pad-h_b64.result ≡ specs.encode_url_safe_no_pad (encode_json known.args.header.now) =
+        grind only (known.to_json_string-h_json.ensures.value, known.as_bytes.ensures.same, known.encode_url_safe_no_pad-h_b64.ensures.exact) in
+    let c_eq : known.encode_url_safe_no_pad-c_b64.result ≡ specs.encode_url_safe_no_pad (encode_json known.args.claims.now) =
+        grind only (known.to_json_string-c_json.ensures.value, known.as_bytes-2.ensures.same, known.encode_url_safe_no_pad-c_b64.ensures.exact) in
+    let i1 : known.borrow-push_str.new ≡ known.encode_url_safe_no_pad-h_b64.result =
+        grind only (with_lists, known.with_capacity-input.ensures.value, known.as_str.ensures.value, known.push_str.ensures.value) in
+    let i2 : known.borrow-push_str-2.new ≡ known.encode_url_safe_no_pad-h_b64.result ++ [ 46 ] =
+        grind only (i1, known.push_str-2.ensures.value) in
+    let i3 : known.borrow-push_str-3.new ≡ (specs.encode_url_safe_no_pad (encode_json known.args.header.now) ++ [ 46 ]) ++ specs.encode_url_safe_no_pad (encode_json known.args.claims.now) =
+        grind only (i2, h_eq, c_eq, known.as_str-2.ensures.value, known.push_str-3.ensures.value) in
+    let inp_eq : known.as_bytes-3.result.now ≡ (specs.encode_url_safe_no_pad (encode_json known.args.header.now) ++ [ 46 ]) ++ specs.encode_url_safe_no_pad (encode_json known.args.claims.now) =
+        grind only (i3, known.as_bytes-3.ensures.same) in
+    let o1 : known.borrow-push_str-4.new ≡ known.borrow-push_str-3.new =
+        grind only (with_lists, known.with_capacity-out.ensures.value, known.as_str-3.ensures.value, known.push_str-4.ensures.value) in
+    let o2 : known.borrow-push_str-5.new ≡ known.borrow-push_str-3.new ++ [ 46 ] =
+        grind only (o1, known.push_str-5.ensures.value) in
+    let o3 : known.borrow-push_str-6.new ≡ (known.borrow-push_str-3.new ++ [ 46 ]) ++ known.encode_url_safe_no_pad-sig_b64.result =
+        grind only (o2, known.as_str-4.ensures.value, known.push_str-6.ensures.value) in
+    grind only (i3, inp_eq, o3, known.sign_es384-sig.ensures.value, known.in-Some.is, known.encode_url_safe_no_pad-sig_b64.ensures.exact)
+
+pub request-build_server_handshake_jwt-returns {𝓁} :
+    request-build_server_handshake_jwt-returns-goal {𝓁}
+request-build_server_handshake_jwt-returns known =
+    let secret = known.args.key.now.secret in
+    let salt = known.args.salt.now in
+    let xy = p384_pubkey_of_secret secret in
+    let p_valid : p384_valid_pubkey xy.0 xy.1 ≡ true =
+        grind only (known.verifying_key-vk.ensures.value, known.in-Some.is) in
+    let x5u_eq : known.encode_subject_public_key_info-x5u.result ≡ specs.encode_p384_spki_base64 xy.0 xy.1 =
+        grind only (known.verifying_key-vk.ensures.value, known.in-Some.is, known.encode_subject_public_key_info-x5u.ensures.layout) in
+    let h1 : known.borrow-push.new ≡ [ (specs.k_alg, JsonValue.Str specs.s_es384) ] =
+        grind only (with_lists, known.with_capacity-hdr_entries.ensures.value, known.from.ensures.value, known.from-2.ensures.value, known.push.ensures.value) in
+    let h2 : known.borrow-push-2.new ≡ [ (specs.k_alg, JsonValue.Str specs.s_es384), (specs.k_x5u, JsonValue.Str (specs.encode_p384_spki_base64 xy.0 xy.1)) ] =
+        grind only (with_lists, h1, x5u_eq, known.from-3.ensures.value, known.push-2.ensures.value) in
+    let c1 : known.borrow-push-3.new ≡ [ (specs.k_salt, JsonValue.Str (encode_standard salt)) ] =
+        grind only (with_lists, known.with_capacity-clm_entries.ensures.value, known.from-4.ensures.value, known.encode_standard.ensures.exact, known.push-3.ensures.value) in
+    let hdr_spec : JsonValue = JsonValue.Object (
+        JsonPairList.json-JsonValue-Object-pair-list-cons
+          (JsonPair.json-JsonValue-Object-pair-make specs.k_alg (JsonValue.Str specs.s_es384))
+          (JsonPairList.json-JsonValue-Object-pair-list-cons
+            (JsonPair.json-JsonValue-Object-pair-make specs.k_x5u (JsonValue.Str (specs.encode_p384_spki_base64 xy.0 xy.1)))
+            JsonPairList.json-JsonValue-Object-pair-list-nil)) in
+    let clm_spec : JsonValue = JsonValue.Object (
+        JsonPairList.json-JsonValue-Object-pair-list-cons
+          (JsonPair.json-JsonValue-Object-pair-make specs.k_salt (JsonValue.Str (encode_standard salt)))
+          JsonPairList.json-JsonValue-Object-pair-list-nil) in
+    let hdr_eq : JsonValue.Object (pair_list_back known.borrow-push-2.new) ≡ hdr_spec =
+        ap (λ xs. JsonValue.Object (pair_list_back xs)) h2 in
+    let clm_eq : JsonValue.Object (pair_list_back known.borrow-push-3.new) ≡ clm_spec =
+        ap (λ xs. JsonValue.Object (pair_list_back xs)) c1 in
+    let step1 : known.sign.result ≡ specs.jwt_sign_es384 secret hdr_spec (JsonValue.Object (pair_list_back known.borrow-push-3.new)) =
+        known.sign.ensures.value ∙ ap (λ h. specs.jwt_sign_es384 secret h (JsonValue.Object (pair_list_back known.borrow-push-3.new))) hdr_eq in
+    let step2 : known.sign.result ≡ specs.jwt_sign_es384 secret hdr_spec clm_spec =
+        step1 ∙ ap (specs.jwt_sign_es384 secret hdr_spec) clm_eq in
+    let step3 : specs.build_server_handshake_spec secret salt ≡ specs.jwt_sign_es384 secret hdr_spec clm_spec =
+        ap (λ b. cond b (specs.jwt_sign_es384 secret hdr_spec clm_spec) none) p_valid in
+    step2 ∙ sym step3
+
+pub request-clean_vhost-split_at-h-allowed {𝓁} :
+    request-clean_vhost-split_at-h-allowed-goal {𝓁}
+request-clean_vhost-split_at-h-allowed known not_b =
+    let f = known.find_byte-then-trimmed_bytes-eq91.ensures.found known.in-Some-find_byte.field-0 known.in-Some-find_byte.is in
+    let b = before_ascii known.split_at-bracketed.result.1.now known.in-Some-find_byte.field-0 93
+        (grind (default_tactic, f, known.as_bytes-then-trimmed_bytes-eq91.ensures.same))
+        (grind default_tactic) in
+    absurd (not_b b)
+
+pub request-clean_vhost-split_at_ascii-h-requires {𝓁} :
+    request-clean_vhost-split_at_ascii-h-requires-goal {𝓁}
+request-clean_vhost-split_at_ascii-h-requires known =
+    let f = known.rfind_byte.ensures.found known.in-Some-rfind_byte.field-0 known.in-Some-rfind_byte.is in
+    grind (default_tactic, f, known.as_bytes-trimmed_bytes.ensures.same)
+
+pub request-clean_vhost-returns {𝓁} :
+    request-clean_vhost-returns-goal {𝓁}
+request-clean_vhost-returns known =
+    let addr = known.args.address.now in
+    let before_nul_spec : List ℕ =
+        elim (specs.find_byte_in addr 0 0) [
+          | none ↦ addr
+          | some idx ↦ take idx addr
+        ] in
+    let before_nul_eq : known.match-find_byte.before_nul.now ≡ before_nul_spec =
+        elim known.match-find_byte.branch [
+          | inl w ↦ grind only (known.as_bytes.ensures.same, known.find_byte.ensures.exact, w.in-Some.is, w.split_at-front.ensures.front, w.before_nul-is)
+          | inr w ↦ grind only (known.as_bytes.ensures.same, known.find_byte.ensures.exact, w.in-None.is, w.before_nul-is)
+        ] in
+    let trimmed = known.trim_ascii-trimmed.result.now in
+    let trimmed_eq : trimmed ≡ specs.trim_ws before_nul_spec =
+        grind only (before_nul_eq, known.trim_ascii-trimmed.ensures.value) in
+    let host_spec : List ℕ =
+        cond (not (eqb (length trimmed) 0) && eqb (get_or trimmed 0 0) 91)
+          (let bracketed = drop 1 trimmed in
+           elim (specs.find_byte_in bracketed 93 0) [
+             | none ↦ bracketed
+             | some close_idx ↦ take close_idx bracketed
+           ])
+          (elim (specs.rfind_byte_prefix trimmed 58 (length trimmed)) [
+            | none ↦ trimmed
+            | some colon_idx ↦
+                let h = take colon_idx trimmed in
+                let p = drop (colon_idx + 1) trimmed in
+                cond (elim (specs.find_byte_in h 58 0) [ | none ↦ true | some _ ↦ false ] && specs.all_digits_from p 0 (length p))
+                  h
+                  trimmed
+          ]) in
+    let host_eq : known.after-if-not-is_empty.host.now ≡ host_spec =
+        elim known.after-if-not-is_empty.branch [
+          | inl w ↦
+              let c_true : (not (eqb (length trimmed) 0) && eqb (get_or trimmed 0 0) 91) ≡ true =
+                  grind (default_tactic, known.as_bytes-trimmed_bytes.ensures.same, known.is_empty.ensures.value, w.if-not-is_empty.is, w.element-trimmed_bytes.is, w.if-trimmed_bytes-eq91.is) in
+              elim w.match-find_byte-then-trimmed_bytes-eq91.branch [
+                | inl w2 ↦ grind only (c_true, w.split_at-bracketed.ensures.rest, w.as_bytes-then-trimmed_bytes-eq91.ensures.same, w.find_byte-then-trimmed_bytes-eq91.ensures.exact, w2.in-Some-find_byte.is, w2.split_at-h.ensures.front, w2.host-is, w.host-is)
+                | inr w2 ↦ grind only (c_true, w.split_at-bracketed.ensures.rest, w.as_bytes-then-trimmed_bytes-eq91.ensures.same, w.find_byte-then-trimmed_bytes-eq91.ensures.exact, w2.in-None-find_byte.is, w2.host-is, w.host-is)
+              ]
+          | inr w ↦
+              let c_false : (not (eqb (length trimmed) 0) && eqb (get_or trimmed 0 0) 91) ≡ false =
+                  elim w.not-then-not-is_empty.branch [
+                    | inl w0 ↦ grind (default_tactic, known.as_bytes-trimmed_bytes.ensures.same, known.is_empty.ensures.value, w0.if-not-is_empty.is)
+                    | inr w0 ↦ grind (default_tactic, known.as_bytes-trimmed_bytes.ensures.same, known.is_empty.ensures.value, w0.if-not-is_empty.is, w0.element-trimmed_bytes.is, w0.if-trimmed_bytes-eq91.is)
+                  ] in
+              elim w.match-rfind_byte.branch [
+                | inl w2 ↦
+                    elim w2.after-if-is_none.branch [
+                      | inl w3 ↦ grind (default_tactic, c_false, known.as_bytes-trimmed_bytes.ensures.same, w.rfind_byte.ensures.exact, w2.in-Some-rfind_byte.is, w2.split_at_ascii-h.ensures.value, w2.as_bytes-in-Some.ensures.same, w2.find_byte-in-Some.ensures.exact, w2.is_none.ensures.value, w3.if-is_none.is, w3.as_bytes-then-is_none.ensures.same, w3.all_ascii_digits.ensures.value, w3.if-all_ascii_digits.is, w3.host-is, w2.host-is, w.host-is)
+                      | inr w3 ↦
+                          elim w3.not-then-is_none.branch [
+                            | inl w4 ↦ grind (default_tactic, c_false, known.as_bytes-trimmed_bytes.ensures.same, w.rfind_byte.ensures.exact, w2.in-Some-rfind_byte.is, w2.split_at_ascii-h.ensures.value, w2.as_bytes-in-Some.ensures.same, w2.find_byte-in-Some.ensures.exact, w2.is_none.ensures.value, w4.if-is_none.is, w3.host-is, w2.host-is, w.host-is)
+                            | inr w4 ↦ grind (default_tactic, c_false, known.as_bytes-trimmed_bytes.ensures.same, w.rfind_byte.ensures.exact, w2.in-Some-rfind_byte.is, w2.split_at_ascii-h.ensures.value, w2.as_bytes-in-Some.ensures.same, w2.find_byte-in-Some.ensures.exact, w2.is_none.ensures.value, w4.if-is_none.is, w4.as_bytes-then-is_none.ensures.same, w4.all_ascii_digits.ensures.value, w4.if-all_ascii_digits.is, w3.host-is, w2.host-is, w.host-is)
+                          ]
+                    ]
+                | inr w2 ↦ grind only (c_false, known.as_bytes-trimmed_bytes.ensures.same, w.rfind_byte.ensures.exact, w2.in-None-rfind_byte.is, w2.host-is, w.host-is)
+              ]
+        ] in
+    let host = known.after-if-not-is_empty.host.now in
+    let no_dot_spec : List ℕ =
+        cond (not (eqb (length host) 0) && eqb (get_or host (length host - 1) 0) 46)
+          (take (length host - 1) host)
+          host in
+    let no_dot_eq : known.after-if-not-is_empty-2.no_dot.now ≡ no_dot_spec =
+        elim known.after-if-not-is_empty-2.branch [
+          | inl w ↦ grind (default_tactic, known.as_bytes-host_bytes.ensures.same, known.is_empty-2.ensures.value, w.if-not-is_empty-2.is, w.len.ensures.value, w.element-host_bytes.is, w.if-host_bytes-eq46.is, w.len-then-host_bytes-eq46.ensures.value, w.split_at-h-then-host_bytes-eq46.ensures.front, w.no_dot-is)
+          | inr w ↦
+              elim w.not-then-not-is_empty-2.branch [
+                | inl w0 ↦ grind (default_tactic, known.as_bytes-host_bytes.ensures.same, known.is_empty-2.ensures.value, w0.if-not-is_empty-2.is, w.no_dot-is)
+                | inr w0 ↦ grind (default_tactic, known.as_bytes-host_bytes.ensures.same, known.is_empty-2.ensures.value, w0.if-not-is_empty-2.is, w0.len.ensures.value, w0.element-host_bytes.is, w0.if-host_bytes-eq46.is, w.no_dot-is)
+              ]
+        ] in
+    grind only (trimmed_eq, host_eq, no_dot_eq, known.to_ascii_lowercase.ensures.value)
+
+pub verify-verify_connection_request-returns-clause-accepted {𝓁} :
+    verify-verify_connection_request-returns-clause-accepted-goal {𝓁}
+verify-verify_connection_request-returns-clause-accepted k v ok_eq =
+    let spki_h : specs.p384_from_spki_base64 k.from-cpk.result
+        ≡ some (k.in-Some-decode_subject_public_key_info.field-0.x,
+                k.in-Some-decode_subject_public_key_info.field-0.y) =
+        grind (default_tactic,
+            k.from-cpk.ensures.value,
+            k.decode_subject_public_key_info-client_key.ensures.value,
+            k.in-Some-decode_subject_public_key_info.is) in
+    let ss_h : k.if-authentication_type-eq0.auth_type ≡ AuthType.SelfSigned
+        → specs.jwt_verify_es384 k.in-Some-token.field-0
+            k.in-Some-decode_subject_public_key_info.field-0.x
+            k.in-Some-decode_subject_public_key_info.field-0.y ≡ true =
+        λ hss. elim k.not-then-eq.branch [
+          | inl w ↦ absurd (grind (default_tactic, hss, k.eq.ensures.value, w.if-eq.is))
+          | inr w ↦ sym w.verify.ensures.value ∙ w.if-not-verify.is
+        ] in
+    let x5u_h : specs.jwt_str_field k.in-Some.field-0.client_data.header specs.k_x5u ≡ k.from-cpk.result =
+        let eq_b : specs.bytes_eq k.x5u.result.now k.get_client_public_key-cpk_str.result.now ≡ true =
+            grind (default_tactic, k.eq-2.ensures.value, k.if-not-eq.is) in
+        sym k.x5u.ensures.value ∙ list_eq_nat_true _ _ eq_b ∙ sym k.from-cpk.ensures.value in
+    let cd_ver : specs.jwt_verify_es384 k.in-Some.field-0.client_data
+            k.in-Some-decode_subject_public_key_info.field-0.x
+            k.in-Some-decode_subject_public_key_info.field-0.y ≡ true =
+        sym k.verify-else-not-eq.ensures.value ∙ k.if-not-verify-else-not-eq.is in
+    let name_ne : (length k.if-is_empty.name ≡ 0) → ⊥ =
+        λ z. absurd (grind only (z, k.is_empty-2.ensures.value, k.if-is_empty-2.is)) in
+    let v_eq : v ≡ record {
+        id = k.if-is_empty-3.id;
+        xuid = k.from-xuid.result;
+        name = k.if-is_empty.name;
+        client_key = k.in-Some-decode_subject_public_key_info.field-0;
+        cpk = k.from-cpk.result;
+        auth_type = k.if-authentication_type-eq0.auth_type;
+        client_data = k.clone_client_data_object-client_data.result;
+        token = k.in-Some-token.field-0;
+      } = sym (grind only ok_eq) in
+    rw v_eq ((spki_h, ss_h, (k.in-Some.field-0.client_data, x5u_h, cd_ver)), name_ne)

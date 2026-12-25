@@ -1,0 +1,417 @@
+use core::marker::Model;
+use crate::md5::md5;
+
+ghost { from Rattle.core.specs.Traits.Cmp use is_eq, list_eq, nat_cmp };
+ghost { from native.List use get_or };
+
+#[derive(Clone, Copy, Debug)]
+pub struct Uuid {
+    pub bytes: [u8; 16],
+}
+
+impl Model for Uuid {
+    ghost Value = { List ℕ };
+    ghost Uuid = { λ bytes. bytes };
+}
+
+impl PartialEq for Uuid {
+    ghost eq = { λ x y. list_eq (λ a b. is_eq (nat_cmp a b)) x y };
+
+    fn eq(&self, other: &Uuid) -> bool {
+        self.bytes == other.bytes
+    }
+}
+
+impl Eq for Uuid {}
+
+#[inline]
+fn push_hex_nibble(out: &mut String, nibble: u8)
+    requires { nibble < 16 }
+    ensures { out.new ≡ out.old ++ [ specs.hex_encode_nibble nibble ] }
+{
+    let code: u8 = if nibble < 10 { 48 + nibble } else { 87 + nibble };
+    out.push(code as char);
+}
+
+#[inline]
+fn push_hex_byte(out: &mut String, byte: u8)
+    ensures {
+        out.new ≡ out.old ++ [
+            specs.hex_encode_nibble (byte / 16),
+            specs.hex_encode_nibble (byte % 16)
+        ]
+    }
+{
+    push_hex_nibble(out, byte >> 4);
+    push_hex_nibble(out, byte & 0x0f);
+}
+
+#[inline]
+fn decode_hex_nibble(ch: u8) -> Option<u8>
+    ensures exact { result ≡ specs.hex_decode_nibble ch }
+    ensures roundtrip {
+        (n : ℕ) → n < 16 → ch ≡ specs.hex_encode_nibble n → result ≡ Some n
+    }
+{
+    if ch >= 48 && ch <= 57 {
+        Some(ch - 48)
+    } else if ch >= 97 && ch <= 102 {
+        Some(ch - 97 + 10)
+    } else if ch >= 65 && ch <= 70 {
+        Some(ch - 65 + 10)
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn decode_hex_byte(hi_ch: u8, lo_ch: u8) -> Option<u8>
+    ensures exact { result ≡ specs.hex_decode_byte hi_ch lo_ch }
+    ensures roundtrip {
+        (b : ℕ) → b < 256
+        → hi_ch ≡ specs.hex_encode_nibble (b / 16)
+        → lo_ch ≡ specs.hex_encode_nibble (b % 16)
+        → result ≡ Some b
+    }
+{
+    match decode_hex_nibble(hi_ch) {
+        None => None,
+        Some(hi) => match decode_hex_nibble(lo_ch) {
+            None => None,
+            Some(lo) => Some(hi * 16 + lo),
+        },
+    }
+}
+
+#[inline]
+fn decode_hex_at(s: &[u8], pos: usize) -> Option<u8>
+    requires { pos + 2 ≤ length s.now }
+    ensures { result ≡ specs.hex_decode_at s.now pos }
+{
+    decode_hex_byte(s[pos], s[pos + 1])
+}
+
+fn assemble_uuid16(
+    b0: Option<u8>, b1: Option<u8>, b2: Option<u8>, b3: Option<u8>,
+    b4: Option<u8>, b5: Option<u8>, b6: Option<u8>, b7: Option<u8>,
+    b8: Option<u8>, b9: Option<u8>, b10: Option<u8>, b11: Option<u8>,
+    b12: Option<u8>, b13: Option<u8>, b14: Option<u8>, b15: Option<u8>,
+) -> Option<Uuid>
+    ensures {
+        result ≡ specs.collect_uuid16 b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 b10 b11 b12 b13 b14 b15
+    }
+{
+    let Some(v0) = b0 else { return None; };
+    let Some(v1) = b1 else { return None; };
+    let Some(v2) = b2 else { return None; };
+    let Some(v3) = b3 else { return None; };
+    let Some(v4) = b4 else { return None; };
+    let Some(v5) = b5 else { return None; };
+    let Some(v6) = b6 else { return None; };
+    let Some(v7) = b7 else { return None; };
+    let Some(v8) = b8 else { return None; };
+    let Some(v9) = b9 else { return None; };
+    let Some(v10) = b10 else { return None; };
+    let Some(v11) = b11 else { return None; };
+    let Some(v12) = b12 else { return None; };
+    let Some(v13) = b13 else { return None; };
+    let Some(v14) = b14 else { return None; };
+    let Some(v15) = b15 else { return None; };
+    Some(Uuid {
+        bytes: [v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15],
+    })
+}
+
+impl Uuid {
+    pub const fn from_bytes(bytes: [u8; 16]) -> Uuid
+        ensures { result ≡ bytes }
+    {
+        Uuid { bytes }
+    }
+
+    pub const fn as_bytes(&self) -> &[u8; 16]
+        ensures { result.now ≡ self.now }
+    {
+        &self.bytes
+    }
+
+    pub const fn version(self) -> u8
+        ensures { result ≡ get_or self 6 0 / 16 }
+    {
+        self.bytes[6] >> 4
+    }
+
+    pub const fn variant(self) -> u8
+        ensures { result ≡ get_or self 8 0 / 64 }
+    {
+        self.bytes[8] >> 6
+    }
+
+    pub const fn to_msb_lsb(self) -> (u64, u64)
+        ensures exact {
+            (result.0 ≡ specs.uuid_msb self)
+            × (result.1 ≡ specs.uuid_lsb self)
+        }
+        ensures roundtrip {
+            specs.uuid_from_msb_lsb result.0 result.1 ≡ self
+        }
+    {
+        let [b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15] = self.bytes;
+        let msb = u64::from_be_bytes([b0, b1, b2, b3, b4, b5, b6, b7]);
+        let lsb = u64::from_be_bytes([b8, b9, b10, b11, b12, b13, b14, b15]);
+        (msb, lsb)
+    }
+
+    pub const fn from_msb_lsb(msb: u64, lsb: u64) -> Uuid
+        ensures exact { result ≡ specs.uuid_from_msb_lsb msb lsb }
+        ensures roundtrip {
+            (specs.uuid_msb result ≡ msb)
+            × (specs.uuid_lsb result ≡ lsb)
+        }
+    {
+        let [b0, b1, b2, b3, b4, b5, b6, b7] = msb.to_be_bytes();
+        let [b8, b9, b10, b11, b12, b13, b14, b15] = lsb.to_be_bytes();
+        Uuid {
+            bytes: [b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15],
+        }
+    }
+
+    pub fn name_uuid_from_bytes(name: &[u8]) -> Uuid
+        ensures exact { result ≡ specs.name_uuid name.now }
+        ensures version_and_variant {
+            (get_or result 6 0 / 16 ≡ 3)
+            × (get_or result 8 0 / 64 ≡ 2)
+        }
+    {
+        let [d0, d1, d2, d3, d4, d5, d6, d7, d8, d9, d10, d11, d12, d13, d14, d15] = md5(name);
+        Uuid {
+            bytes: [
+                d0,
+                d1,
+                d2,
+                d3,
+                d4,
+                d5,
+                (d6 & 0x0f) | 0x30,
+                d7,
+                (d8 & 0x3f) | 0x80,
+                d9,
+                d10,
+                d11,
+                d12,
+                d13,
+                d14,
+                d15,
+            ],
+        }
+    }
+
+    pub fn generate_offline_player_uuid(username: &str) -> Uuid
+        ensures exact { result ≡ specs.offline_player_uuid username.now }
+        ensures version_and_variant {
+            (get_or result 6 0 / 16 ≡ 3)
+            × (get_or result 8 0 / 64 ≡ 2)
+        }
+    {
+        let prefix: [u8; 14] = [79, 102, 102, 108, 105, 110, 101, 80, 108, 97, 121, 101, 114, 58];
+        let mut buf: Vec<u8> = Vec::new();
+        buf.extend_from_copies(&prefix);
+        buf.extend_from_copies(username.as_bytes());
+        Uuid::name_uuid_from_bytes(buf.as_slice())
+    }
+
+    pub fn generate_xuid_player_uuid(xuid: &str) -> Uuid
+        ensures exact { result ≡ specs.xuid_player_uuid xuid.now }
+        ensures version_and_variant {
+            (get_or result 6 0 / 16 ≡ 3)
+            × (get_or result 8 0 / 64 ≡ 2)
+        }
+    {
+        let prefix: [u8; 19] = [
+            112, 111, 99, 107, 101, 116, 45, 97, 117, 116, 104, 45, 49, 45, 120, 117, 105, 100, 58,
+        ];
+        let mut buf: Vec<u8> = Vec::new();
+        buf.extend_from_copies(&prefix);
+        buf.extend_from_copies(xuid.as_bytes());
+        Uuid::name_uuid_from_bytes(buf.as_slice())
+    }
+
+    fn to_undashed_raw(self) -> String
+        ensures { result ≡ specs.uuid_to_undashed self }
+    {
+        let [b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15] = self.bytes;
+        let mut out = String::with_capacity(32);
+        push_hex_byte(&mut out, b0);
+        push_hex_byte(&mut out, b1);
+        push_hex_byte(&mut out, b2);
+        push_hex_byte(&mut out, b3);
+        push_hex_byte(&mut out, b4);
+        push_hex_byte(&mut out, b5);
+        push_hex_byte(&mut out, b6);
+        push_hex_byte(&mut out, b7);
+        push_hex_byte(&mut out, b8);
+        push_hex_byte(&mut out, b9);
+        push_hex_byte(&mut out, b10);
+        push_hex_byte(&mut out, b11);
+        push_hex_byte(&mut out, b12);
+        push_hex_byte(&mut out, b13);
+        push_hex_byte(&mut out, b14);
+        push_hex_byte(&mut out, b15);
+        out
+    }
+
+    pub fn to_undashed_string(self) -> String
+        ensures exact { result ≡ specs.uuid_to_undashed self }
+        ensures roundtrip { specs.parse_uuid result ≡ Some self }
+    {
+        let Uuid { bytes } = self;
+        (Uuid { bytes }).to_undashed_raw()
+    }
+
+    fn to_dashed_raw(self) -> String
+        ensures { result ≡ specs.uuid_to_dashed self }
+    {
+        let [b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15] = self.bytes;
+        let mut out = String::with_capacity(36);
+        push_hex_byte(&mut out, b0);
+        push_hex_byte(&mut out, b1);
+        push_hex_byte(&mut out, b2);
+        push_hex_byte(&mut out, b3);
+        out.push('-');
+        push_hex_byte(&mut out, b4);
+        push_hex_byte(&mut out, b5);
+        out.push('-');
+        push_hex_byte(&mut out, b6);
+        push_hex_byte(&mut out, b7);
+        out.push('-');
+        push_hex_byte(&mut out, b8);
+        push_hex_byte(&mut out, b9);
+        out.push('-');
+        push_hex_byte(&mut out, b10);
+        push_hex_byte(&mut out, b11);
+        push_hex_byte(&mut out, b12);
+        push_hex_byte(&mut out, b13);
+        push_hex_byte(&mut out, b14);
+        push_hex_byte(&mut out, b15);
+        out
+    }
+
+    pub fn to_dashed_string(self) -> String
+        ensures exact { result ≡ specs.uuid_to_dashed self }
+        ensures roundtrip { specs.parse_uuid result ≡ Some self }
+    {
+        let Uuid { bytes } = self;
+        (Uuid { bytes }).to_dashed_raw()
+    }
+
+    pub fn parse(text: &str) -> Option<Uuid>
+        ensures exact { result ≡ specs.parse_uuid text.now }
+        ensures roundtrip_dashed {
+            (u : List ℕ) → (length u ≡ 16) → specs.EachByte u
+            → text.now ≡ specs.uuid_to_dashed u → result ≡ Some u
+        }
+        ensures roundtrip_undashed {
+            (u : List ℕ) → (length u ≡ 16) → specs.EachByte u
+            → text.now ≡ specs.uuid_to_undashed u → result ≡ Some u
+        }
+    {
+        parse_uuid(text)
+    }
+}
+
+pub fn name_uuid_from_bytes(name: &[u8]) -> Uuid
+    ensures exact { result ≡ specs.name_uuid name.now }
+    ensures version_and_variant {
+        (get_or result 6 0 / 16 ≡ 3)
+        × (get_or result 8 0 / 64 ≡ 2)
+    }
+{
+    Uuid::name_uuid_from_bytes(name)
+}
+
+pub fn generate_offline_player_uuid(username: &str) -> Uuid
+    ensures exact { result ≡ specs.offline_player_uuid username.now }
+    ensures version_and_variant {
+        (get_or result 6 0 / 16 ≡ 3)
+        × (get_or result 8 0 / 64 ≡ 2)
+    }
+{
+    Uuid::generate_offline_player_uuid(username)
+}
+
+pub fn generate_xuid_player_uuid(xuid: &str) -> Uuid
+    ensures exact { result ≡ specs.xuid_player_uuid xuid.now }
+    ensures version_and_variant {
+        (get_or result 6 0 / 16 ≡ 3)
+        × (get_or result 8 0 / 64 ≡ 2)
+    }
+{
+    Uuid::generate_xuid_player_uuid(xuid)
+}
+
+fn parse_uuid_raw(text: &str) -> Option<Uuid>
+    ensures { result ≡ specs.parse_uuid text.now }
+{
+    let s = text.as_bytes();
+    if s.len() == 32 {
+        assemble_uuid16(
+            decode_hex_at(s, 0), decode_hex_at(s, 2), decode_hex_at(s, 4), decode_hex_at(s, 6),
+            decode_hex_at(s, 8), decode_hex_at(s, 10), decode_hex_at(s, 12), decode_hex_at(s, 14),
+            decode_hex_at(s, 16), decode_hex_at(s, 18), decode_hex_at(s, 20), decode_hex_at(s, 22),
+            decode_hex_at(s, 24), decode_hex_at(s, 26), decode_hex_at(s, 28), decode_hex_at(s, 30),
+        )
+    } else if s.len() == 36 {
+        if s[8] == 45 && s[13] == 45 && s[18] == 45 && s[23] == 45 {
+            assemble_uuid16(
+                decode_hex_at(s, 0), decode_hex_at(s, 2), decode_hex_at(s, 4), decode_hex_at(s, 6),
+                decode_hex_at(s, 9), decode_hex_at(s, 11),
+                decode_hex_at(s, 14), decode_hex_at(s, 16),
+                decode_hex_at(s, 19), decode_hex_at(s, 21),
+                decode_hex_at(s, 24), decode_hex_at(s, 26), decode_hex_at(s, 28), decode_hex_at(s, 30), decode_hex_at(s, 32), decode_hex_at(s, 34),
+            )
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+pub fn parse_uuid(text: &str) -> Option<Uuid>
+    ensures exact { result ≡ specs.parse_uuid text.now }
+    ensures roundtrip_dashed {
+        (u : List ℕ) → (length u ≡ 16) → specs.EachByte u
+        → text.now ≡ specs.uuid_to_dashed u → result ≡ Some u
+    }
+    ensures roundtrip_undashed {
+        (u : List ℕ) → (length u ≡ 16) → specs.EachByte u
+        → text.now ≡ specs.uuid_to_undashed u → result ≡ Some u
+    }
+{
+    parse_uuid_raw(text)
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct UuidUtils;
+
+impl UuidUtils {
+    pub fn generate_offline_player_uuid(username: &str) -> Uuid
+        ensures exact { result ≡ specs.offline_player_uuid username.now }
+        ensures version_and_variant {
+            (get_or result 6 0 / 16 ≡ 3)
+            × (get_or result 8 0 / 64 ≡ 2)
+        }
+    {
+        Uuid::generate_offline_player_uuid(username)
+    }
+
+    pub fn generate_xuid_player_uuid(xuid: &str) -> Uuid
+        ensures exact { result ≡ specs.xuid_player_uuid xuid.now }
+        ensures version_and_variant {
+            (get_or result 6 0 / 16 ≡ 3)
+            × (get_or result 8 0 / 64 ≡ 2)
+        }
+    {
+        Uuid::generate_xuid_player_uuid(xuid)
+    }
+}

@@ -1,0 +1,150 @@
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.core.specs.Numbers.Bits use little_endian, of_little_endian, rotate_left
+from native.Bool use ltb
+from native.List use get_or, length, replicate
+from std.Bool use cond
+from std.List use List, [], ◌++◌, ◌∷◌
+
+pub record Md5Regs : Type 0 where
+  pub a : ℕ
+  pub b : ℕ
+  pub c : ℕ
+  pub d : ℕ
+
+abbrev pub md5_init : Md5Regs
+md5_init = record {
+  a = 0x67452301;
+  b = 0xefcdab89;
+  c = 0x98badcfe;
+  d = 0x10325476;
+}
+
+abbrev pub md5_k : List ℕ
+md5_k = [
+  0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee,
+  0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
+  0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be,
+  0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
+  0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa,
+  0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
+  0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed,
+  0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
+  0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c,
+  0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+  0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05,
+  0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+  0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039,
+  0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+  0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1,
+  0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391
+]
+
+abbrev pub md5_s : List ℕ
+md5_s = [
+  7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+  5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+  4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+  6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21
+]
+
+abbrev pub md5_f : ℕ → ℕ → ℕ → ℕ → ℕ
+md5_f i b c d =
+    cond (ltb i 16)
+      (bit_or (bit_and b c) (bit_and (bit_xor b 0xffffffff) d))
+      (cond (ltb i 32)
+        (bit_or (bit_and d b) (bit_and (bit_xor d 0xffffffff) c))
+        (cond (ltb i 48)
+          (bit_xor (bit_xor b c) d)
+          (bit_xor c (bit_or b (bit_xor d 0xffffffff)))))
+
+abbrev pub md5_g : ℕ → ℕ
+md5_g i =
+    cond (ltb i 16)
+      i
+      (cond (ltb i 32)
+        ((5 * i + 1) % 16)
+        (cond (ltb i 48)
+          ((3 * i + 5) % 16)
+          ((7 * i) % 16)))
+
+abbrev pub md5_step : List ℕ → ℕ → Md5Regs → Md5Regs
+md5_step words i st =
+    let f = md5_f i st.b st.c st.d in
+    let g = md5_g i in
+    let k_i = get_or md5_k i 0 in
+    let s_i = get_or md5_s i 0 in
+    let m_g = get_or words g 0 in
+    let sum = (((st.a + f) % 2 ^ 32 + k_i) % 2 ^ 32 + m_g) % 2 ^ 32 in
+    let next_b = (st.b + rotate_left 32 sum s_i) % 2 ^ 32 in
+    record {
+      a = st.d;
+      b = next_b;
+      c = st.b;
+      d = st.c;
+    }
+
+abbrev pub md5_rounds_from : List ℕ → ℕ → ℕ → Md5Regs → Md5Regs
+md5_rounds_from _ _ zero st = st
+md5_rounds_from words i (suc rem) st =
+    md5_rounds_from words (i + 1) rem (md5_step words i st)
+
+abbrev pub md5_load_le_u32 : List ℕ → ℕ → ℕ
+md5_load_le_u32 bytes base =
+    of_little_endian [
+      get_or bytes base 0,
+      get_or bytes (base + 1) 0,
+      get_or bytes (base + 2) 0,
+      get_or bytes (base + 3) 0
+    ]
+
+abbrev pub md5_block_words : List ℕ → ℕ → List ℕ
+md5_block_words bytes offset = [
+  md5_load_le_u32 bytes offset,
+  md5_load_le_u32 bytes (offset + 4),
+  md5_load_le_u32 bytes (offset + 8),
+  md5_load_le_u32 bytes (offset + 12),
+  md5_load_le_u32 bytes (offset + 16),
+  md5_load_le_u32 bytes (offset + 20),
+  md5_load_le_u32 bytes (offset + 24),
+  md5_load_le_u32 bytes (offset + 28),
+  md5_load_le_u32 bytes (offset + 32),
+  md5_load_le_u32 bytes (offset + 36),
+  md5_load_le_u32 bytes (offset + 40),
+  md5_load_le_u32 bytes (offset + 44),
+  md5_load_le_u32 bytes (offset + 48),
+  md5_load_le_u32 bytes (offset + 52),
+  md5_load_le_u32 bytes (offset + 56),
+  md5_load_le_u32 bytes (offset + 60)
+]
+
+abbrev pub md5_compress_block : Md5Regs → List ℕ → ℕ → Md5Regs
+md5_compress_block st bytes offset =
+    let r = md5_rounds_from (md5_block_words bytes offset) 0 64 st in
+    record {
+      a = (st.a + r.a) % 2 ^ 32;
+      b = (st.b + r.b) % 2 ^ 32;
+      c = (st.c + r.c) % 2 ^ 32;
+      d = (st.d + r.d) % 2 ^ 32;
+    }
+
+abbrev pub md5_blocks_from : List ℕ → ℕ → ℕ → Md5Regs → Md5Regs
+md5_blocks_from _ _ zero st = st
+md5_blocks_from padded offset (suc rem_blocks) st =
+    md5_blocks_from padded (offset + 64) rem_blocks (md5_compress_block st padded offset)
+
+abbrev pub md5_zero_pad_len : ℕ → ℕ
+md5_zero_pad_len len = (119 - len % 64) % 64
+
+abbrev pub md5_pad : List ℕ → List ℕ
+md5_pad bytes =
+    let len = length bytes in
+    ((bytes ++ [ 0x80 ]) ++ replicate (md5_zero_pad_len len) 0) ++ little_endian 8 ((len * 8) % 2 ^ 64)
+
+abbrev pub md5_encode_state : Md5Regs → List ℕ
+md5_encode_state st =
+    little_endian 4 st.a ++ little_endian 4 st.b ++ little_endian 4 st.c ++ little_endian 4 st.d
+
+abbrev pub md5 : List ℕ → List ℕ
+md5 bytes =
+    let padded = md5_pad bytes in
+    md5_encode_state (md5_blocks_from padded 0 (length padded / 64) md5_init)

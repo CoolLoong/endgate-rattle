@@ -1,0 +1,747 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use bit_xor, ◌*◌, ◌^◌
+from Rattle.core.specs.Numbers.Bits use of_big_endian
+from Rattle.core.specs.Text.Str use IsBoundary
+use Rattle.endgate_crypto.crate.given as given
+use Rattle.endgate_crypto.specs as specs
+from Rattle.endgate_crypto.specs use
+    jac_win_limb_nat, p256_comb_loop_nat, p256_p, p256_shamir_limb_nat, p384_comb_loop_nat,
+    p384_p, p384_shamir_limb_nat, u256_val, u384_val
+from RattleGenerated.Prelude use drop, length, take, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≡◌, ◌≤◌, ◌↔◌, ◌⊎◌
+from native.Bool use eqb, ltb
+from native.List use get_or
+from std.Bool use cond, false, not, true, ◌&&◌
+from std.List use [], ◌++◌, ◌∷◌
+
+abbrev pub md5-compress_block {𝓁} : given.md5-compress_block-given {𝓁, _}
+md5-compress_block = record {
+  rounds = λ now.
+    (now.i ≤ 64)
+    × (now.words ≡ specs.md5_block_words now.bytes.now now.offset)
+    × (specs.md5_rounds_from now.words now.i (64 - now.i) now.cur
+      ≡ specs.md5_rounds_from now.words 0 64 now.st);
+  rounds-measure = λ now. 64 - now.i;
+}
+
+abbrev pub md5-md5 {𝓁} : given.md5-md5-given {𝓁, _}
+md5-md5 = record {
+  blocks = λ now.
+    (now.block_idx ≤ now.num_blocks)
+    × (now.padded ≡ specs.md5_pad now.input.now)
+    × (length now.padded % 64 ≡ 0)
+    × (now.num_blocks ≡ length now.padded / 64)
+    × (specs.md5_blocks_from now.padded (now.block_idx * 64) (now.num_blocks - now.block_idx) now.st
+      ≡ specs.md5_blocks_from now.padded 0 now.num_blocks specs.md5_init);
+  blocks-measure = λ now. now.num_blocks - now.block_idx;
+}
+
+abbrev pub base64-encode_unpadded {𝓁} : given.base64-encode_unpadded-given {𝓁, _}
+base64-encode_unpadded = record {
+  chunks = λ now.
+    (now.idx ≤ length now.input.now)
+    × (now.out ++ specs.b64_encode_unpadded now.url_safe (drop now.idx now.input.now)
+      ≡ specs.b64_encode_unpadded now.url_safe now.input.now);
+  chunks-measure = λ now. length now.input - now.idx;
+}
+
+abbrev pub base64-decode_unpadded_slice {𝓁} : given.base64-decode_unpadded_slice-given {𝓁, _}
+base64-decode_unpadded_slice = record {
+  quads = λ now.
+    (now.idx ≤ length now.chars.now)
+    × (specs.b64_prepend_opt now.out (specs.b64_decode_unpadded now.url_safe (drop now.idx now.chars.now))
+      ≡ specs.b64_decode_unpadded now.url_safe now.chars.now);
+  quads-measure = λ now. length now.chars - now.idx;
+}
+
+abbrev pub sha256-build_schedule {𝓁} : given.sha256-build_schedule-given {𝓁, _}
+sha256-build_schedule = record {
+  schedule = λ now.
+    (16 ≤ now.t)
+    × (now.t ≤ 64)
+    × (length now.w ≡ now.t)
+    × (specs.sha256_expand_from now.t (64 - now.t) now.w
+      ≡ specs.sha256_schedule now.bytes.now now.offset);
+  schedule-measure = λ now. 64 - now.t;
+}
+
+abbrev pub sha256-compress_block {𝓁} : given.sha256-compress_block-given {𝓁, _}
+sha256-compress_block = record {
+  rounds = λ now.
+    (now.t ≤ 64)
+    × (now.w ≡ specs.sha256_schedule now.bytes.now now.offset)
+    × (length now.w ≡ 64)
+    × (specs.sha256_rounds_from now.w now.t (64 - now.t) now.cur
+      ≡ specs.sha256_rounds_from now.w 0 64 now.st);
+  rounds-measure = λ now. 64 - now.t;
+}
+
+abbrev pub sha256-sha256 {𝓁} : given.sha256-sha256-given {𝓁, _}
+sha256-sha256 = record {
+  blocks = λ now.
+    (now.block_idx ≤ now.num_blocks)
+    × (now.padded ≡ specs.sha256_pad now.input.now)
+    × (length now.padded % 64 ≡ 0)
+    × (now.num_blocks ≡ length now.padded / 64)
+    × (specs.sha256_blocks_from now.padded (now.block_idx * 64) (now.num_blocks - now.block_idx) now.st
+      ≡ specs.sha256_blocks_from now.padded 0 now.num_blocks specs.sha256_init);
+  blocks-measure = λ now. now.num_blocks - now.block_idx;
+}
+
+abbrev pub sha512-build_schedule {𝓁} : given.sha512-build_schedule-given {𝓁, _}
+sha512-build_schedule = record {
+  schedule = λ now.
+    (16 ≤ now.t)
+    × (now.t ≤ 80)
+    × (length now.w ≡ now.t)
+    × (specs.sha512_expand_from now.t (80 - now.t) now.w
+      ≡ specs.sha512_schedule now.bytes.now now.offset);
+  schedule-measure = λ now. 80 - now.t;
+}
+
+abbrev pub sha512-compress_block {𝓁} : given.sha512-compress_block-given {𝓁, _}
+sha512-compress_block = record {
+  rounds = λ now.
+    (now.t ≤ 80)
+    × (now.w ≡ specs.sha512_schedule now.bytes.now now.offset)
+    × (length now.w ≡ 80)
+    × (specs.sha512_rounds_from now.w now.t (80 - now.t) now.cur
+      ≡ specs.sha512_rounds_from now.w 0 80 now.st);
+  rounds-measure = λ now. 80 - now.t;
+}
+
+abbrev pub sha512-compress_all_blocks {𝓁} : given.sha512-compress_all_blocks-given {𝓁, _}
+sha512-compress_all_blocks = record {
+  blocks = λ now.
+    (now.block_idx ≤ now.num_blocks)
+    × (now.padded ≡ specs.sha512_pad now.input.now)
+    × (length now.padded % 128 ≡ 0)
+    × (now.num_blocks ≡ length now.padded / 128)
+    × (specs.sha512_blocks_from now.padded (now.block_idx * 128) (now.num_blocks - now.block_idx) now.st
+      ≡ specs.sha512_blocks_from now.padded 0 now.num_blocks now.init);
+  blocks-measure = λ now. now.num_blocks - now.block_idx;
+}
+
+abbrev pub hmac-xor_pad_block {𝓁} : given.hmac-xor_pad_block-given {𝓁, _}
+hmac-xor_pad_block = record {
+  xor = λ now.
+    (now.idx ≤ length now.key_block.now)
+    × (now.out ++ specs.xor_bytes now.pad_byte (drop now.idx now.key_block.now)
+      ≡ specs.xor_bytes now.pad_byte now.key_block.now);
+  xor-measure = λ now. length now.key_block - now.idx;
+}
+
+abbrev pub hmac-hkdf_expand_sha256 {𝓁} : given.hmac-hkdf_expand_sha256-given {𝓁, _}
+hmac-hkdf_expand_sha256 = record {
+  expand = λ now.
+    (now.idx ≤ now.n)
+    × (now.n ≡ (now.out_len + 31) / 32)
+    × (now.out_len ≤ 8160)
+    × (length now.acc ≡ now.idx * 32)
+    × (specs.hkdf_expand_from now.prk.now now.info.now (now.idx + 1) (now.n - now.idx) now.prev now.acc
+      ≡ specs.hkdf_expand_from now.prk.now now.info.now 1 now.n [] []);
+  expand-measure = λ now. now.n - now.idx;
+}
+
+abbrev pub der-copy_array {𝓁} : (g : _) → given.der-copy_array-given {𝓁, _} g
+der-copy_array g = record {
+  copy = λ now.
+    (now.i ≤ g.N)
+    × (take now.i now.out ≡ take now.i (drop now.start now.src.now));
+  copy-measure = λ now. g.N - now.i;
+}
+
+abbrev pub der-strip_leading_zeros_slice {𝓁} : given.der-strip_leading_zeros_slice-given {𝓁, _}
+der-strip_leading_zeros_slice = record {
+  strip = λ now.
+    (now.idx < length now.raw.now)
+    × (specs.strip_leading_zeros (drop now.idx now.raw.now)
+      ≡ specs.strip_leading_zeros now.raw.now);
+  strip-measure = λ now. length now.raw - now.idx;
+}
+
+abbrev pub bigint-impl-U256-mul_mod_limb {𝓁} : given.bigint-impl-U256-mul_mod_limb-given {𝓁, _}
+bigint-impl-U256-mul_mod_limb = record {
+  bits = λ now.
+    (now.r ≤ 64)
+    × (u256_val now.acc.limbs < u256_val now.m.limbs)
+    × (u256_val now.acc.limbs
+       ≡ (u256_val now.args.acc.limbs * 2 ^ (64 - now.r)
+          + (now.limb / 2 ^ now.r) * u256_val now.b.limbs)
+         % u256_val now.m.limbs);
+  bits-measure = λ now. now.r;
+}
+
+abbrev pub bigint-impl-U256-pow_mod_limb {𝓁} : given.bigint-impl-U256-pow_mod_limb-given {𝓁, _}
+bigint-impl-U256-pow_mod_limb = record {
+  bits = λ now.
+    (now.r ≤ 64)
+    × (u256_val now.acc.limbs < u256_val now.m.limbs)
+    × (u256_val now.acc.limbs
+       ≡ (u256_val now.args.acc.limbs ^ (2 ^ (64 - now.r))
+          * u256_val now.base.limbs ^ (now.limb / 2 ^ now.r))
+         % u256_val now.m.limbs);
+  bits-measure = λ now. now.r;
+}
+
+abbrev pub bigint-impl-U256-mont_pow_limb {𝓁} : given.bigint-impl-U256-mont_pow_limb-given {𝓁, _}
+bigint-impl-U256-mont_pow_limb = record {
+  nibbles = λ now.
+    let m = u256_val now.m.limbs in
+    let ri = specs.mont_rinv_256 m in
+    let base = specs.mont_val m ri (u256_val (get_or now.args.tbl.now 1 [])) in
+    (now.r ≤ 16)
+    × (u256_val now.acc.limbs < m)
+    × (specs.mont_val m ri (u256_val now.acc.limbs)
+       ≡ ((specs.mont_val m ri (u256_val now.args.acc.limbs)) ^ (2 ^ (4 * (16 - now.r)))
+          * base ^ (now.limb / 2 ^ (4 * now.r)))
+         % m);
+  nibbles-measure = λ now. now.r;
+}
+
+abbrev pub bigint-impl-Fe256-sqr_n {𝓁} : given.bigint-impl-Fe256-sqr_n-given {𝓁, _}
+bigint-impl-Fe256-sqr_n = record {
+  sq = λ now.
+    (1 ≤ now.i)
+    × (now.i ≤ now.args.n)
+    × (now.acc ≡ (now.args.self ^ (2 ^ now.i)) % specs.p256_p_nat)
+    × (now.acc < specs.p256_p_nat);
+  sq-measure = λ now. now.args.n - now.i;
+}
+
+abbrev pub bigint-impl-U384-mul_mod_limb {𝓁} : given.bigint-impl-U384-mul_mod_limb-given {𝓁, _}
+bigint-impl-U384-mul_mod_limb = record {
+  bits = λ now.
+    (now.r ≤ 64)
+    × (u384_val now.acc.limbs < u384_val now.m.limbs)
+    × (u384_val now.acc.limbs
+       ≡ (u384_val now.args.acc.limbs * 2 ^ (64 - now.r)
+          + (now.limb / 2 ^ now.r) * u384_val now.b.limbs)
+         % u384_val now.m.limbs);
+  bits-measure = λ now. now.r;
+}
+
+abbrev pub bigint-impl-U384-pow_mod_limb {𝓁} : given.bigint-impl-U384-pow_mod_limb-given {𝓁, _}
+bigint-impl-U384-pow_mod_limb = record {
+  bits = λ now.
+    (now.r ≤ 64)
+    × (u384_val now.acc.limbs < u384_val now.m.limbs)
+    × (u384_val now.acc.limbs
+       ≡ (u384_val now.args.acc.limbs ^ (2 ^ (64 - now.r))
+          * u384_val now.base.limbs ^ (now.limb / 2 ^ now.r))
+         % u384_val now.m.limbs);
+  bits-measure = λ now. now.r;
+}
+
+abbrev pub bigint-impl-U384-mont_pow_limb {𝓁} : given.bigint-impl-U384-mont_pow_limb-given {𝓁, _}
+bigint-impl-U384-mont_pow_limb = record {
+  nibbles = λ now.
+    let m = u384_val now.m.limbs in
+    let ri = specs.mont_rinv_384 m in
+    let base = specs.mont_val m ri (u384_val (get_or now.args.tbl.now 1 [])) in
+    (now.r ≤ 16)
+    × (u384_val now.acc.limbs < m)
+    × (specs.mont_val m ri (u384_val now.acc.limbs)
+       ≡ ((specs.mont_val m ri (u384_val now.args.acc.limbs)) ^ (2 ^ (4 * (16 - now.r)))
+          * base ^ (now.limb / 2 ^ (4 * now.r)))
+         % m);
+  nibbles-measure = λ now. now.r;
+}
+
+abbrev pub bigint-impl-Fe384-sqr_n {𝓁} : given.bigint-impl-Fe384-sqr_n-given {𝓁, _}
+bigint-impl-Fe384-sqr_n = record {
+  sq = λ now.
+    (1 ≤ now.i)
+    × (now.i ≤ now.args.n)
+    × (now.acc ≡ (now.args.self ^ (2 ^ now.i)) % specs.p384_p_nat)
+    × (now.acc < specs.p384_p_nat);
+  sq-measure = λ now. now.args.n - now.i;
+}
+
+abbrev pub curve-p256_win15_select {𝓁} : given.curve-p256_win15_select-given {𝓁, _}
+curve-p256_win15_select = record {
+  sel = λ now.
+    (now.j ≤ 15)
+    × (now.acc ≡ cond (ltb 0 now.args.idx && ltb (now.args.idx - 1) now.j)
+         (get_or now.args.tbl.now (now.args.idx - 1) specs.jac_inf_nat)
+         specs.jac_inf_nat);
+  sel-measure = λ now. 15 - now.j;
+}
+
+abbrev pub curve-jac256_win_limb {𝓁} : given.curve-jac256_win_limb-given {𝓁, _}
+curve-jac256_win_limb = record {
+  nibbles = λ now.
+    (now.r ≤ 16)
+    × (jac_win_limb_nat p256_p now.r now.limb now.args.tbl.now now.acc
+       ≡ jac_win_limb_nat p256_p 16 now.limb now.args.tbl.now now.args.acc);
+  nibbles-measure = λ now. now.r;
+}
+
+abbrev pub curve-p256_comb_select {𝓁} : given.curve-p256_comb_select-given {𝓁, _}
+curve-p256_comb_select = record {
+  sel = λ now.
+    (now.j ≤ 15)
+    × (now.rx ≡ cond (ltb 0 now.args.idx && ltb (now.args.idx - 1) now.j)
+         (specs.fe256_val (get_or specs.p256_comb_x (now.args.t * 15 + (now.args.idx - 1)) [])) 0)
+    × (now.ry ≡ cond (ltb 0 now.args.idx && ltb (now.args.idx - 1) now.j)
+         (specs.fe256_val (get_or specs.p256_comb_y (now.args.t * 15 + (now.args.idx - 1)) [])) 0)
+    × (now.rx < p256_p)
+    × (now.ry < p256_p);
+  sel-measure = λ now. 15 - now.j;
+}
+
+abbrev pub curve-jac256_shamir_limb {𝓁} : given.curve-jac256_shamir_limb-given {𝓁, _}
+curve-jac256_shamir_limb = record {
+  nibbles = λ now.
+    (now.r ≤ 16)
+    × (p256_shamir_limb_nat now.r now.limb1 now.limb2 now.args.q_tbl.now now.acc
+       ≡ p256_shamir_limb_nat 16 now.limb1 now.limb2 now.args.q_tbl.now now.args.acc);
+  nibbles-measure = λ now. now.r;
+}
+
+abbrev pub curve-p256_base_mul {𝓁} : given.curve-p256_base_mul-given {𝓁, _}
+curve-p256_base_mul = record {
+  comb = λ now.
+    (now.r ≤ 16)
+    × (p256_comb_loop_nat now.r now.args.scalar.limbs now.acc
+       ≡ p256_comb_loop_nat 16 now.args.scalar.limbs specs.jac_inf_nat);
+  comb-measure = λ now. now.r;
+}
+
+abbrev pub curve-p384_win15_select {𝓁} : given.curve-p384_win15_select-given {𝓁, _}
+curve-p384_win15_select = record {
+  sel = λ now.
+    (now.j ≤ 15)
+    × (now.acc ≡ cond (ltb 0 now.args.idx && ltb (now.args.idx - 1) now.j)
+         (get_or now.args.tbl.now (now.args.idx - 1) specs.jac_inf_nat)
+         specs.jac_inf_nat);
+  sel-measure = λ now. 15 - now.j;
+}
+
+abbrev pub curve-jac384_win_limb {𝓁} : given.curve-jac384_win_limb-given {𝓁, _}
+curve-jac384_win_limb = record {
+  nibbles = λ now.
+    (now.r ≤ 16)
+    × (jac_win_limb_nat p384_p now.r now.limb now.args.tbl.now now.acc
+       ≡ jac_win_limb_nat p384_p 16 now.limb now.args.tbl.now now.args.acc);
+  nibbles-measure = λ now. now.r;
+}
+
+abbrev pub curve-p384_comb_select {𝓁} : given.curve-p384_comb_select-given {𝓁, _}
+curve-p384_comb_select = record {
+  sel = λ now.
+    (now.j ≤ 15)
+    × (now.rx ≡ cond (ltb 0 now.args.idx && ltb (now.args.idx - 1) now.j)
+         (specs.fe384_val (get_or specs.p384_comb_x (now.args.t * 15 + (now.args.idx - 1)) [])) 0)
+    × (now.ry ≡ cond (ltb 0 now.args.idx && ltb (now.args.idx - 1) now.j)
+         (specs.fe384_val (get_or specs.p384_comb_y (now.args.t * 15 + (now.args.idx - 1)) [])) 0)
+    × (now.rx < p384_p)
+    × (now.ry < p384_p);
+  sel-measure = λ now. 15 - now.j;
+}
+
+abbrev pub curve-jac384_shamir_limb {𝓁} : given.curve-jac384_shamir_limb-given {𝓁, _}
+curve-jac384_shamir_limb = record {
+  nibbles = λ now.
+    (now.r ≤ 16)
+    × (p384_shamir_limb_nat now.r now.limb1 now.limb2 now.args.q_tbl.now now.acc
+       ≡ p384_shamir_limb_nat 16 now.limb1 now.limb2 now.args.q_tbl.now now.args.acc);
+  nibbles-measure = λ now. now.r;
+}
+
+abbrev pub curve-p384_base_mul {𝓁} : given.curve-p384_base_mul-given {𝓁, _}
+curve-p384_base_mul = record {
+  comb = λ now.
+    (now.r ≤ 24)
+    × (p384_comb_loop_nat now.r now.args.scalar.limbs now.acc
+       ≡ p384_comb_loop_nat 24 now.args.scalar.limbs specs.jac_inf_nat);
+  comb-measure = λ now. now.r;
+}
+
+abbrev pub ecdsa-rfc6979_p256_try-size {𝓁} : given.ecdsa-rfc6979_p256_try-size-type {𝓁}
+ecdsa-rfc6979_p256_try-size _ _ _ _ rem = rem
+
+abbrev pub ecdsa-rfc6979_p384_try-size {𝓁} : given.ecdsa-rfc6979_p384_try-size-type {𝓁}
+ecdsa-rfc6979_p384_try-size _ _ _ _ rem = rem
+
+abbrev pub rsa-impl-BigUint-is_zero {𝓁} : given.rsa-impl-BigUint-is_zero-given {𝓁, _}
+rsa-impl-BigUint-is_zero = record {
+  zero_scan = λ now.
+    (now.i ≤ 64)
+    × (specs.big_val_n now.args.self.now.limbs now.i ≡ 0);
+  zero_scan-measure = λ now. 64 - now.i;
+}
+
+abbrev pub rsa-impl-BigUint-active_limbs {𝓁} : given.rsa-impl-BigUint-active_limbs-given {𝓁, _}
+rsa-impl-BigUint-active_limbs = record {
+  act_scan = λ now.
+    (now.n ≤ 64)
+    × (specs.big_val_n now.args.self.now.limbs now.n ≡ specs.big_val now.args.self.now.limbs);
+  act_scan-measure = λ now. now.n;
+}
+
+abbrev pub rsa-impl-BigUint-lt {𝓁} : given.rsa-impl-BigUint-lt-given {𝓁, _}
+rsa-impl-BigUint-lt = record {
+  lt_scan = λ now.
+    (now.i ≤ 64)
+    × (specs.big_val now.args.self.now.limbs - specs.big_val_n now.args.self.now.limbs now.i
+       ≡ specs.big_val now.args.other.now.limbs - specs.big_val_n now.args.other.now.limbs now.i);
+  lt_scan-measure = λ now. now.i;
+}
+
+abbrev pub rsa-impl-BigUint-add_with_carry {𝓁} : given.rsa-impl-BigUint-add_with_carry-given {𝓁, _}
+rsa-impl-BigUint-add_with_carry = record {
+  add_loop = λ now.
+    (now.i ≤ 64)
+    × (now.carry ≤ 1)
+    × (specs.big_val_n now.out now.i + now.carry * (2 ^ (64 * now.i))
+       ≡ specs.big_val_n now.args.self.now.limbs now.i + specs.big_val_n now.args.other.now.limbs now.i);
+  add_loop-measure = λ now. 64 - now.i;
+}
+
+abbrev pub rsa-impl-BigUint-sub_with_borrow {𝓁} : given.rsa-impl-BigUint-sub_with_borrow-given {𝓁, _}
+rsa-impl-BigUint-sub_with_borrow = record {
+  sub_loop = λ now.
+    (now.i ≤ 64)
+    × (now.borrow ≤ 1)
+    × (specs.big_val_n now.out now.i + specs.big_val_n now.args.other.now.limbs now.i
+       ≡ specs.big_val_n now.args.self.now.limbs now.i + now.borrow * (2 ^ (64 * now.i)));
+  sub_loop-measure = λ now. 64 - now.i;
+}
+
+abbrev pub rsa-impl-BigUint-mul_mod_limb_step {𝓁} : given.rsa-impl-BigUint-mul_mod_limb_step-given {𝓁, _}
+rsa-impl-BigUint-mul_mod_limb_step = record {
+  ml_bits = λ now.
+    (now.bit ≤ 64)
+    × (specs.big_val now.cur.limbs < specs.big_val now.args.m.now.limbs)
+    × (specs.big_val now.cur.limbs
+       ≡ (specs.big_val now.args.acc.limbs * (2 ^ (64 - now.bit))
+          + specs.big_val now.args.a.now.limbs * (now.args.limb / (2 ^ now.bit)))
+         % specs.big_val now.args.m.now.limbs);
+  ml_bits-measure = λ now. now.bit;
+}
+
+abbrev pub rsa-impl-BigUint-mul_mod {𝓁} : given.rsa-impl-BigUint-mul_mod-given {𝓁, _}
+rsa-impl-BigUint-mul_mod = record {
+  mul_limbs = λ now.
+    (now.idx ≤ 64)
+    × (specs.big_val now.acc.limbs < specs.big_val now.args.m.now.limbs)
+    × ((specs.big_val now.acc.limbs * (2 ^ (64 * now.idx))
+        + specs.big_val now.args.self.now.limbs * specs.big_val_n now.args.other.now.limbs now.idx)
+       % specs.big_val now.args.m.now.limbs
+       ≡ (specs.big_val now.args.self.now.limbs * specs.big_val now.args.other.now.limbs)
+         % specs.big_val now.args.m.now.limbs);
+  mul_limbs-measure = λ now. now.idx;
+}
+
+abbrev pub rsa-impl-BigUint-pow_mod_limb_step {𝓁} : given.rsa-impl-BigUint-pow_mod_limb_step-given {𝓁, _}
+rsa-impl-BigUint-pow_mod_limb_step = record {
+  pm_bits = λ now.
+    (now.bit ≤ 64)
+    × (specs.big_val now.cur.limbs < specs.big_val now.args.m.now.limbs)
+    × (specs.big_val now.cur.limbs
+       ≡ ((specs.big_val now.args.acc.limbs ^ (2 ^ (64 - now.bit)))
+          * (specs.big_val now.args.base.now.limbs ^ (now.args.limb / (2 ^ now.bit))))
+         % specs.big_val now.args.m.now.limbs);
+  pm_bits-measure = λ now. now.bit;
+}
+
+abbrev pub rsa-impl-BigUint-pow_mod {𝓁} : given.rsa-impl-BigUint-pow_mod-given {𝓁, _}
+rsa-impl-BigUint-pow_mod = record {
+  pow_limbs = λ now.
+    (now.idx ≤ 64)
+    × (specs.big_val now.acc.limbs < specs.big_val now.args.m.now.limbs)
+    × (((specs.big_val now.acc.limbs ^ (2 ^ (64 * now.idx)))
+        * (specs.big_val now.args.self.now.limbs ^ specs.big_val_n now.args.exp.now.limbs now.idx))
+       % specs.big_val now.args.m.now.limbs
+       ≡ (specs.big_val now.args.self.now.limbs ^ specs.big_val now.args.exp.now.limbs)
+         % specs.big_val now.args.m.now.limbs);
+  pow_limbs-measure = λ now. now.idx;
+}
+
+abbrev pub rsa-impl-BigUint-from_be_bytes_slice {𝓁} : given.rsa-impl-BigUint-from_be_bytes_slice-given {𝓁, _}
+rsa-impl-BigUint-from_be_bytes_slice = record {
+  from_limbs = λ now.
+    (now.limb ≤ 64)
+    × (specs.big_val now.limbs ≡ specs.big_val_n now.limbs now.limb)
+    × (specs.big_val_n now.limbs now.limb ≡ of_big_endian (drop (now.len - now.limb * 8) now.args.bytes.now));
+  from_limbs-measure = λ now. 64 - now.limb;
+  limb_b = λ now.
+    (now.start ≤ now.p)
+    × (now.p ≤ now.end)
+    × (now.v < 2 ^ (8 * (now.p - now.start)))
+    × (now.v ≡ of_big_endian (take (now.p - now.start) (drop now.start now.args.bytes.now)));
+  limb_b-measure = λ now. now.end - now.p;
+}
+
+abbrev pub rsa-impl-BigUint-to_be_bytes_vec {𝓁} : given.rsa-impl-BigUint-to_be_bytes_vec-given {𝓁, _}
+rsa-impl-BigUint-to_be_bytes_vec = record {
+  to_be = λ now. (now.i ≤ now.args.out_len) × (length now.out ≡ now.i);
+  to_be-measure = λ now. now.args.out_len - now.i;
+}
+
+abbrev pub rsa-strip_leading_zeros {𝓁} : given.rsa-strip_leading_zeros-given {𝓁, _}
+rsa-strip_leading_zeros = record {
+  strip_z = λ now.
+    (now.i ≤ length now.args.bytes.now)
+    × (specs.strip_zeros_from now.args.bytes.now now.i (length now.args.bytes.now - now.i)
+       ≡ specs.strip_zeros_from now.args.bytes.now 0 (length now.args.bytes.now));
+  strip_z-measure = λ now. length now.args.bytes - now.i;
+}
+
+abbrev pub rsa-bit_len_be {𝓁} : given.rsa-bit_len_be-given {𝓁, _}
+rsa-bit_len_be = record {
+  top_b = λ now. now.top_bits ≤ 8;
+  top_b-measure = λ now. 8 - now.top_bits;
+}
+
+abbrev pub rsa-rsa_verify_pkcs1_v15 {𝓁} : given.rsa-rsa_verify_pkcs1_v15-given {𝓁, _}
+rsa-rsa_verify_pkcs1_v15 = record {
+  ps_check = λ now. now.i ≤ now.ps_end;
+  ps_check-measure = λ now. now.ps_end - now.i;
+}
+
+abbrev pub rsa-mgf1 {𝓁} : given.rsa-mgf1-given {𝓁, _}
+rsa-mgf1 = record {
+  mgf_loop = λ now.
+    (length now.out ≤ now.args.out_len)
+    × (length now.buf ≡ now.base_len + 4);
+  mgf_loop-measure = λ now. now.args.out_len - length now.out;
+}
+
+abbrev pub rsa-rsa_verify_pss {𝓁} : given.rsa-rsa_verify_pss-given {𝓁, _}
+rsa-rsa_verify_pss = record {
+  unmask = λ now. (now.i ≤ now.db_len) × (length now.db ≡ now.i);
+  unmask-measure = λ now. now.db_len - now.i;
+  zero_db = λ now. now.j ≤ now.zero_len;
+  zero_db-measure = λ now. now.zero_len - now.j;
+}
+
+abbrev pub x25519-impl-Fe25519-sq_n {𝓁} : given.x25519-impl-Fe25519-sq_n-given {𝓁, _}
+x25519-impl-Fe25519-sq_n = record {
+  sq_loop = λ now. (now.i ≤ now.args.count) × specs.fe_limbs_bounded now.r.limbs;
+  sq_loop-measure = λ now. now.args.count - now.i;
+}
+
+abbrev pub x25519-impl-Fe25519-to_bytes {𝓁} : given.x25519-impl-Fe25519-to_bytes-given {𝓁, _}
+x25519-impl-Fe25519-to_bytes = record {
+  pack_b = λ now. now.bit ≤ 32;
+  pack_b-measure = λ now. 32 - now.bit;
+}
+
+abbrev pub x25519-x25519 {𝓁} : given.x25519-x25519-given {𝓁, _}
+x25519-x25519 = record {
+  ladder = λ now.
+    (now.t ≤ 255)
+    × specs.fe_limbs_bounded now.x_2.limbs
+    × specs.fe_limbs_bounded now.z_2.limbs
+    × specs.fe_limbs_bounded now.x_3.limbs
+    × specs.fe_limbs_bounded now.z_3.limbs;
+  ladder-measure = λ now. now.t;
+}
+
+abbrev pub x25519-x25519_is_zero {𝓁} : given.x25519-x25519_is_zero-given {𝓁, _}
+x25519-x25519_is_zero = record {
+  z_check = λ now. now.i ≤ 32;
+  z_check-measure = λ now. 32 - now.i;
+}
+
+abbrev pub aes_gcm-ghash_mul_fast {𝓁} : given.aes_gcm-ghash_mul_fast-given {𝓁, _}
+aes_gcm-ghash_mul_fast = record {
+  gm_fast = λ now.
+    (now.k ≤ 16)
+    × (now.cur ≡ now.args.x / 2 ^ (8 * now.k))
+    × ((h : _) → specs.ghash_table_valid h now.args.h_hi.now now.args.h_lo.now →
+        now.z ≡ specs.ghash_mul_spec ((now.args.x % 2 ^ (8 * now.k)) * 2 ^ (128 - 8 * now.k)) h);
+  gm_fast-measure = λ now. 16 - now.k;
+}
+
+abbrev pub aes_gcm-ghash_mul4_slice {𝓁} : given.aes_gcm-ghash_mul4_slice-given {𝓁, _}
+aes_gcm-ghash_mul4_slice = record {
+  gm4 = λ now.
+    let blk = now.args.blk.now in
+    let x0 = bit_xor now.args.acc (of_big_endian (take 16 blk)) in
+    let x1 = of_big_endian (take 16 (drop 16 blk)) in
+    let x2 = of_big_endian (take 16 (drop 32 blk)) in
+    let x3 = of_big_endian (take 16 (drop 48 blk)) in
+    (now.k ≤ 16)
+    × ((h : _) → specs.ghash_tables4_valid h
+        now.args.key.now.h_hi now.args.key.now.h_lo
+        now.args.key.now.h2_hi now.args.key.now.h2_lo
+        now.args.key.now.h3_hi now.args.key.now.h3_lo
+        now.args.key.now.h4_hi now.args.key.now.h4_lo →
+        let h2 = specs.ghash_mul_spec h h in
+        let h3 = specs.ghash_mul_spec h2 h in
+        let h4 = specs.ghash_mul_spec h3 h in
+        now.z ≡ bit_xor
+          (bit_xor
+            (bit_xor
+              (specs.ghash_mul_spec ((x0 % 2 ^ (8 * now.k)) * 2 ^ (128 - 8 * now.k)) h4)
+              (specs.ghash_mul_spec ((x1 % 2 ^ (8 * now.k)) * 2 ^ (128 - 8 * now.k)) h3))
+            (specs.ghash_mul_spec ((x2 % 2 ^ (8 * now.k)) * 2 ^ (128 - 8 * now.k)) h2))
+          (specs.ghash_mul_spec ((x3 % 2 ^ (8 * now.k)) * 2 ^ (128 - 8 * now.k)) h));
+  gm4-measure = λ now. 16 - now.k;
+}
+
+abbrev pub aes_gcm-ghash_update_slice_fast4 {𝓁} : given.aes_gcm-ghash_update_slice_fast4-given {𝓁, _}
+aes_gcm-ghash_update_slice_fast4 = record {
+  gh4 = λ now.
+    (now.off ≤ now.len)
+    × ((h : _) → specs.ghash_tables4_valid h
+        now.args.key.now.h_hi now.args.key.now.h_lo
+        now.args.key.now.h2_hi now.args.key.now.h2_lo
+        now.args.key.now.h3_hi now.args.key.now.h3_lo
+        now.args.key.now.h4_hi now.args.key.now.h4_lo →
+        specs.ghash_blocks_fuel now.acc h now.args.data.now now.off (now.len - now.off)
+        ≡ specs.ghash_blocks_fuel now.args.acc h now.args.data.now 0 now.len);
+  gh4-measure = λ now. now.len - now.off;
+}
+
+abbrev pub aes_gcm-ghash_update_slice_fast {𝓁} : given.aes_gcm-ghash_update_slice_fast-given {𝓁, _}
+aes_gcm-ghash_update_slice_fast = record {
+  gh_full = λ now.
+    (now.off ≤ now.len)
+    × ((h : _) → specs.ghash_table_valid h now.args.h_hi.now now.args.h_lo.now →
+        specs.ghash_blocks_fuel now.acc h now.args.data.now now.off (now.len - now.off)
+        ≡ specs.ghash_blocks_fuel now.args.acc h now.args.data.now 0 now.len);
+  gh_full-measure = λ now. now.len - now.off;
+  gh_cp = λ now.
+    (now.j ≤ now.rem)
+    × (take now.j now.blk ≡ take now.j (drop now.off now.args.data.now))
+    × (drop now.j now.blk ≡ drop now.j [ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 ]);
+  gh_cp-measure = λ now. now.rem - now.j;
+}
+
+abbrev pub aes_gcm-ctr_xor_in_place {𝓁} : given.aes_gcm-ctr_xor_in_place-given {𝓁, _}
+aes_gcm-ctr_xor_in_place = record {
+  ctr2 = λ now.
+    (now.off ≤ now.len)
+    × (length now.buf.old ≡ now.len)
+    × (drop now.off now.buf.old ≡ drop now.off now.args.buf.old)
+    × (take now.off now.buf.old ++ specs.xor_bytes_list (drop now.off now.args.buf.old)
+         (specs.ctr_keystream_fuel now.args.rk.now now.args.nonce.now now.counter (now.len - now.off) (now.len - now.off))
+       ≡ specs.xor_bytes_list now.args.buf.old
+         (specs.ctr_keystream_fuel now.args.rk.now now.args.nonce.now 2 now.len now.len));
+  ctr2-measure = λ now. now.len - now.off;
+  ctr_tail = λ now.
+    (now.j ≤ now.rem)
+    × (length now.buf.old ≡ now.len)
+    × (take now.off now.buf.old ≡ take now.off now.buf.old)
+    × (drop (now.off + now.j) now.buf.old ≡ drop (now.off + now.j) now.args.buf.old)
+    × (take (now.off + now.j) now.buf.old ++ specs.xor_bytes_list (drop (now.off + now.j) now.args.buf.old) (drop now.j now.ks)
+       ≡ specs.xor_bytes_list now.args.buf.old
+         (specs.ctr_keystream_fuel now.args.rk.now now.args.nonce.now 2 now.len now.len));
+  ctr_tail-measure = λ now. now.rem - now.j;
+}
+
+abbrev pub aes_gcm-ct_eq_16 {𝓁} : given.aes_gcm-ct_eq_16-given {𝓁, _}
+aes_gcm-ct_eq_16 = record {
+  eq16 = λ now.
+    (now.i ≤ 16)
+    × ((now.ok ≡ true) ↔ (take now.i now.args.a.now ≡ take now.i now.args.b.now));
+  eq16-measure = λ now. 16 - now.i;
+}
+
+abbrev pub x509-parse_common_names {𝓁} : given.x509-parse_common_names-given {𝓁, _}
+x509-parse_common_names = record {
+  rdn_loop = λ now. now.pos ≤ length now.body.now;
+  rdn_loop-measure = λ now. length now.body - now.pos;
+  ava_loop = λ now. now.apos ≤ length now.set_body.now;
+  ava_loop-measure = λ now. length now.set_body - now.apos;
+}
+
+abbrev pub x509-parse_extensions {𝓁} : given.x509-parse_extensions-given {𝓁, _}
+x509-parse_extensions = record {
+  ext_loop = λ now. now.pos ≤ length now.body.now;
+  ext_loop-measure = λ now. length now.body - now.pos;
+  san_loop = λ now. now.spos ≤ length now.san_body.now;
+  san_loop-measure = λ now. length now.san_body - now.spos;
+}
+
+abbrev pub x509-parse_x509_der {𝓁} : given.x509-parse_x509_der-given {𝓁, _}
+x509-parse_x509_der = record {
+  opt_tbs = λ now. now.pos ≤ length now.tbs.now;
+  opt_tbs-measure = λ now. length now.tbs - now.pos;
+}
+
+abbrev pub x509-eq_ascii_ci_bytes {𝓁} : given.x509-eq_ascii_ci_bytes-given {𝓁, _}
+x509-eq_ascii_ci_bytes = record {
+  ci_b = λ now. now.i ≤ length now.args.a.now;
+  ci_b-measure = λ now. length now.args.a - now.i;
+}
+
+abbrev pub x509-find_dot_bytes {𝓁} : given.x509-find_dot_bytes-given {𝓁, _}
+x509-find_dot_bytes = record {
+  fd = λ now. now.i ≤ length now.args.s.now;
+  fd-measure = λ now. length now.args.s - now.i;
+}
+
+abbrev pub x509-cert_matches_hostname {𝓁} : given.x509-cert_matches_hostname-given {𝓁, _}
+x509-cert_matches_hostname = record {
+  san_m = λ now. now.i ≤ length now.args.cert.now.dns_names;
+  san_m-measure = λ now. length now.args.cert.dns_names - now.i;
+  cn_m = λ now. now.i ≤ length now.args.cert.now.common_names;
+  cn_m-measure = λ now. length now.args.cert.common_names - now.i;
+}
+
+abbrev pub x509-verify_against_roots {𝓁} : given.x509-verify_against_roots-given {𝓁, _}
+x509-verify_against_roots = record {
+  root_scan = λ now. now.i ≤ length now.args.roots.now;
+  root_scan-measure = λ now. length now.args.roots - now.i;
+}
+
+abbrev pub x509-verify_cert_chain {𝓁} : given.x509-verify_cert_chain-given {𝓁, _}
+x509-verify_cert_chain = record {
+  parse_c = λ now. (now.i ≤ length now.args.chain_ders.now) × (length now.certs ≡ now.i);
+  parse_c-measure = λ now. length now.args.chain_ders - now.i;
+  chain_v = λ now. now.idx ≤ length now.certs;
+  chain_v-measure = λ now. length now.certs - now.idx;
+}
+
+abbrev pub jwk-trim_trailing_eq {𝓁} : given.jwk-trim_trailing_eq-given {𝓁, _}
+jwk-trim_trailing_eq = record {
+  teq = λ now. (now.end ≤ length now.args.s.now) × IsBoundary now.args.s.now now.end;
+  teq-measure = λ now. now.end;
+}
+
+abbrev pub jwk-trim_trailing_slash {𝓁} : given.jwk-trim_trailing_slash-given {𝓁, _}
+jwk-trim_trailing_slash = record {
+  tsl = λ now. (now.end ≤ length now.args.s.now) × IsBoundary now.args.s.now now.end;
+  tsl-measure = λ now. now.end;
+}
+
+abbrev pub jwk-contains_kid {𝓁} : given.jwk-contains_kid-given {𝓁, _}
+jwk-contains_kid = record {
+  ck = λ now. now.i ≤ length now.args.keys.now;
+  ck-measure = λ now. length now.args.keys - now.i;
+}
+
+abbrev pub jwk-parse_jwks {𝓁} : given.jwk-parse_jwks-given {𝓁, _}
+jwk-parse_jwks = record {
+  jwks_scan = λ now. now.i ≤ length now.arr.now;
+  jwks_scan-measure = λ now. length now.arr - now.i;
+}
+
+abbrev pub drbg-impl-Drbg-generate {𝓁} : given.drbg-impl-Drbg-generate-given {𝓁, _}
+drbg-impl-Drbg-generate = record {
+  gen = λ now.
+    (now.produced ≤ now.total)
+    × (now.produced % 32 ≡ 0 ⊎ now.produced ≡ now.total)
+    × (length now.out.old ≡ now.total)
+    × (let rem = now.total - now.produced in
+       let sv = specs.drbg_stream_blocks now.args.self.old.k now.self.old.v ((rem + 31) / 32) in
+       let full = specs.drbg_stream_blocks now.args.self.old.k now.args.self.old.v ((now.total + 31) / 32) in
+       (take now.produced now.out.old ++ take rem sv.0 ≡ take now.total full.0)
+       × (sv.1 ≡ full.1));
+  gen-measure = λ now. now.total - now.produced;
+}
+
+abbrev pub rsa-rsa_sign_pss_sha256 {𝓁} : given.rsa-rsa_sign_pss_sha256-given {𝓁, _}
+rsa-rsa_sign_pss_sha256 = record {
+  mask_db = λ now.
+    (now.i ≤ now.db_len)
+    × (now.db_len ≡ length now.db)
+    × (now.db_len ≡ length now.db_mask);
+  mask_db-measure = λ now. now.db_len - now.i;
+}

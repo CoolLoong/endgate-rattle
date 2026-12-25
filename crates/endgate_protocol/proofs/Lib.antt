@@ -1,0 +1,13 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_exact_clones, with_lists
+from Rattle.endgate_protocol.specs use prefix_push, prefix_refl, prefix_trans
+from Rattle.endgate_wire.specs use mask_id_1024, ordered_mono
+from native.List use elements, lengths
+from std.List use append-nil, append_assoc
+
+pub ruleset default_tactic = (
+    auto, with_elements, with_exact_clones, with_lists, elements, lengths,
+    append-nil, append_assoc, mask_id_1024, ordered_mono,
+    prefix_refl, prefix_push, prefix_trans)

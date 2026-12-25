@@ -1,0 +1,104 @@
+use crate::{BITSET_CAPACITY, ErrorKind, Reader, Result, Writer};
+
+ghost { from native.List use get_or, replicate, set };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Bitset<const N: usize> {
+    pub(crate) bits: [bool; 256],
+}
+
+impl<const N: usize> Bitset<N> {
+    pub fn empty() -> Bitset<N>
+        requires { N ≤ 256 }
+        ensures { result.bits ≡ replicate 256 false }
+    {
+        Bitset { bits: [false; 256] }
+    }
+
+    pub fn test(&self, bit: usize) -> bool
+        ensures {
+            (bit < N × bit < 256 → result ≡ get_or self.now.bits bit false)
+            × ((N ≤ bit ⊎ 256 ≤ bit) → result ≡ false)
+        }
+    {
+        if bit < N && bit < BITSET_CAPACITY {
+            self.bits[bit]
+        } else {
+            false
+        }
+    }
+
+    pub fn set(&mut self, bit: usize)
+        ensures {
+            (bit < N × bit < 256 → self.new.bits ≡ set self.old.bits bit true)
+            × ((N ≤ bit ⊎ 256 ≤ bit) → self.new.bits ≡ self.old.bits)
+        }
+    {
+        if bit < N && bit < BITSET_CAPACITY {
+            self.bits[bit] = true;
+        }
+    }
+
+    pub fn write(&self, w: &mut Writer) {
+        let bound = if N < BITSET_CAPACITY { N } else { BITSET_CAPACITY };
+        let mut top: usize = 0;
+        let mut bit: usize = 0;
+        while bit < bound {
+            if self.test(bit) {
+                top = bit + 1;
+            }
+            bit += 1;
+        }
+        let groups = if top == 0 { 1 } else { (top + 6) / 7 };
+        let mut group: usize = 0;
+        while group < groups {
+            let mut byte: u8 = 0;
+            let mut offset: usize = 0;
+            while offset < 7 {
+                if self.test(group * 7 + offset) {
+                    byte |= 1u8 << (offset as u32);
+                }
+                offset += 1;
+            }
+            if group + 1 < groups {
+                byte |= 0x80;
+            }
+            w.u8(byte);
+            group += 1;
+        }
+    }
+
+    pub fn read(r: &mut Reader<'_>) -> Result<Bitset<N>>
+        requires { N ≤ 256 }
+        ensures {
+            (r.new.buf ≡ r.old.buf)
+            × (r.old.pos ≤ r.new.pos)
+            × (r.new.pos ≤ length r.old.buf.now)
+        }
+    {
+        let mut bits = Bitset::<N>::empty();
+        let mut group: usize = 0;
+        'groups: while r.remaining() > 0 {
+            let byte = r.u8()?;
+            let mut offset: usize = 0;
+            while offset < 7 {
+                if (byte & (1u8 << (offset as u32))) != 0 {
+                    if group >= 37 {
+                        return Err(r.error(ErrorKind::BitsetOverflow));
+                    }
+                    let bit = group * 7 + offset;
+                    if bit >= N {
+                        return Err(r.error(ErrorKind::BitsetOverflow));
+                    }
+                    bits.set(bit);
+                }
+                offset += 1;
+            }
+            if (byte & 0x80) == 0 {
+                return Ok(bits);
+            }
+            group += 1;
+        }
+        Err(r.error(ErrorKind::UnexpectedEnd))
+    }
+}

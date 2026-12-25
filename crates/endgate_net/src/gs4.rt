@@ -1,0 +1,124 @@
+use endgate_formats::{push_i64_dec, push_u64_dec};
+
+pub const GS4_MAGIC_0: u8 = 0xfe;
+pub const GS4_MAGIC_1: u8 = 0xfd;
+pub const GS4_TYPE_HANDSHAKE: u8 = 0x09;
+pub const GS4_TYPE_STAT: u8 = 0x00;
+pub const GS4_HEADER_SIZE: usize = 7;
+pub const GS4_SESSION_TTL_MS: u64 = 30_000;
+
+const GS4_FULL_PADDING: [u8; 11] = [
+    0x73, 0x70, 0x6c, 0x69, 0x74, 0x6e, 0x75, 0x6d, 0x00, 0x80, 0x00,
+];
+const GS4_FULL_PADDING2: [u8; 10] = [
+    0x01, 0x70, 0x6c, 0x61, 0x79, 0x65, 0x72, 0x5f, 0x00, 0x00,
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gs4Request {
+    Handshake { session_id: i32 },
+    BasicStat { session_id: i32, token: i32 },
+    FullStat { session_id: i32, token: i32 },
+}
+
+pub fn is_gs4_query(data: &[u8]) -> bool {
+    data.len() >= 2 && data[0] == GS4_MAGIC_0 && data[1] == GS4_MAGIC_1
+}
+
+pub fn parse_gs4_request(data: &[u8]) -> Option<Gs4Request> {
+    if data.len() < GS4_HEADER_SIZE || !is_gs4_query(data) {
+        return None;
+    }
+    let kind = data[2];
+    let session_id = i32::from_be_bytes([data[3], data[4], data[5], data[6]]);
+    if kind == GS4_TYPE_HANDSHAKE {
+        return Some(Gs4Request::Handshake { session_id });
+    }
+    if kind == GS4_TYPE_STAT {
+        if data.len() != 11 && data.len() != 15 {
+            return None;
+        }
+        let token = i32::from_be_bytes([data[7], data[8], data[9], data[10]]);
+        if data.len() == 11 {
+            return Some(Gs4Request::BasicStat { session_id, token });
+        }
+        return Some(Gs4Request::FullStat { session_id, token });
+    }
+    None
+}
+
+fn push_cstr(out: &mut Vec<u8>, s: &str) {
+    out.extend_from_copies(s.as_bytes());
+    out.push(0);
+}
+
+fn push_kv(out: &mut Vec<u8>, key: &str, value: &str) {
+    push_cstr(out, key);
+    push_cstr(out, value);
+}
+
+pub fn encode_gs4_handshake(session_id: i32, challenge_token: i32) -> Vec<u8> {
+    let mut tok_str = String::with_capacity(16);
+    push_i64_dec(&mut tok_str, challenge_token as i64);
+    let mut out = Vec::with_capacity(6 + tok_str.len());
+    out.push(GS4_TYPE_HANDSHAKE);
+    out.extend_from_copies(&session_id.to_be_bytes());
+    push_cstr(&mut out, tok_str.as_str());
+    out
+}
+
+pub fn encode_gs4_stat(
+    session_id: i32,
+    is_basic: bool,
+    hostname: &str,
+    version: &str,
+    plugins: &str,
+    map: &str,
+    max_players: i32,
+    host_port: u16,
+    host_ip: &str,
+    players: &[String],
+) -> Vec<u8> {
+    let mut num_str = String::with_capacity(12);
+    push_u64_dec(&mut num_str, players.len() as u64);
+    let mut max_str = String::with_capacity(12);
+    push_i64_dec(&mut max_str, max_players as i64);
+
+    let mut out = Vec::with_capacity(256);
+    out.push(GS4_TYPE_STAT);
+    out.extend_from_copies(&session_id.to_be_bytes());
+    if is_basic {
+        push_cstr(&mut out, hostname);
+        push_cstr(&mut out, "SMP");
+        push_cstr(&mut out, map);
+        push_cstr(&mut out, num_str.as_str());
+        push_cstr(&mut out, max_str.as_str());
+        out.extend_from_copies(&host_port.to_le_bytes());
+        push_cstr(&mut out, host_ip);
+        return out;
+    }
+
+    let mut port_str = String::with_capacity(8);
+    push_u64_dec(&mut port_str, host_port as u64);
+
+    out.extend_from_copies(&GS4_FULL_PADDING);
+    push_kv(&mut out, "hostname", hostname);
+    push_kv(&mut out, "gametype", "SMP");
+    push_kv(&mut out, "game_id", "MINECRAFTPE");
+    push_kv(&mut out, "version", version);
+    push_kv(&mut out, "plugins", plugins);
+    push_kv(&mut out, "map", map);
+    push_kv(&mut out, "numplayers", num_str.as_str());
+    push_kv(&mut out, "maxplayers", max_str.as_str());
+    push_kv(&mut out, "hostport", port_str.as_str());
+    push_kv(&mut out, "hostip", host_ip);
+    out.push(0);
+    out.extend_from_copies(&GS4_FULL_PADDING2);
+    let mut i: usize = 0;
+    'gs4_pl: while i < players.len() {
+        push_cstr(&mut out, players[i].as_str());
+        i += 1;
+    }
+    out.push(0);
+    out
+}

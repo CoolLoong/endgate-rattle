@@ -1,0 +1,310 @@
+use core::marker::Model;
+
+#[derive(Clone, Copy)]
+struct Sha512Regs {
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+    e: u64,
+    f: u64,
+    g: u64,
+    h: u64,
+}
+
+impl Model for Sha512Regs {
+    ghost Value = { specs.Sha512Regs };
+    ghost Sha512Regs = {
+        λ a b c d e f g h. record {
+            a = a; b = b; c = c; d = d; e = e; f = f; g = g; h = h
+        }
+    };
+}
+
+#[inline]
+fn add64(a: u64, b: u64) -> u64
+    ensures { result ≡ (a + b) % 2 ^ 64 }
+{
+    a.wrapping_add(b)
+}
+
+#[inline]
+fn small_sigma0(x: u64) -> u64
+    ensures { result ≡ specs.sha512_small_sigma0 x }
+{
+    (x.rotate_right(1) ^ x.rotate_right(8)) ^ (x >> 7)
+}
+
+#[inline]
+fn small_sigma1(x: u64) -> u64
+    ensures { result ≡ specs.sha512_small_sigma1 x }
+{
+    (x.rotate_right(19) ^ x.rotate_right(61)) ^ (x >> 6)
+}
+
+#[inline]
+fn big_sigma0(x: u64) -> u64
+    ensures { result ≡ specs.sha512_big_sigma0 x }
+{
+    (x.rotate_right(28) ^ x.rotate_right(34)) ^ x.rotate_right(39)
+}
+
+#[inline]
+fn big_sigma1(x: u64) -> u64
+    ensures { result ≡ specs.sha512_big_sigma1 x }
+{
+    (x.rotate_right(14) ^ x.rotate_right(18)) ^ x.rotate_right(41)
+}
+
+#[inline]
+fn ch(x: u64, y: u64, z: u64) -> u64
+    ensures { result ≡ specs.sha512_ch x y z }
+{
+    (x & y) ^ ((x ^ 0xffff_ffff_ffff_ffff) & z)
+}
+
+#[inline]
+fn maj(x: u64, y: u64, z: u64) -> u64
+    ensures { result ≡ specs.sha512_maj x y z }
+{
+    ((x & y) ^ (x & z)) ^ (y & z)
+}
+
+#[inline]
+fn load_be_u64(bytes: &[u8], base: usize) -> u64
+    requires { base + 8 ≤ length bytes.now }
+    ensures { result ≡ specs.sha512_load_be_u64 bytes.now base }
+{
+    u64::from_be_bytes([
+        bytes[base],
+        bytes[base + 1],
+        bytes[base + 2],
+        bytes[base + 3],
+        bytes[base + 4],
+        bytes[base + 5],
+        bytes[base + 6],
+        bytes[base + 7],
+    ])
+}
+
+fn initial_words(bytes: &[u8], offset: usize) -> [u64; 16]
+    requires { offset + 128 ≤ length bytes.now }
+    ensures { result ≡ specs.sha512_initial_words bytes.now offset }
+{
+    [
+        load_be_u64(bytes, offset),
+        load_be_u64(bytes, offset + 8),
+        load_be_u64(bytes, offset + 16),
+        load_be_u64(bytes, offset + 24),
+        load_be_u64(bytes, offset + 32),
+        load_be_u64(bytes, offset + 40),
+        load_be_u64(bytes, offset + 48),
+        load_be_u64(bytes, offset + 56),
+        load_be_u64(bytes, offset + 64),
+        load_be_u64(bytes, offset + 72),
+        load_be_u64(bytes, offset + 80),
+        load_be_u64(bytes, offset + 88),
+        load_be_u64(bytes, offset + 96),
+        load_be_u64(bytes, offset + 104),
+        load_be_u64(bytes, offset + 112),
+        load_be_u64(bytes, offset + 120),
+    ]
+}
+
+#[inline]
+fn next_word(w: &[u64], t: usize) -> u64
+    requires { (16 ≤ t) × (t ≤ length w.now) }
+    ensures { result ≡ specs.sha512_next_word w.now t }
+{
+    add64(
+        add64(add64(small_sigma1(w[t - 2]), w[t - 7]), small_sigma0(w[t - 15])),
+        w[t - 16],
+    )
+}
+
+fn build_schedule(bytes: &[u8], offset: usize) -> Vec<u64>
+    requires { offset + 128 ≤ length bytes.now }
+    ensures exact { result ≡ specs.sha512_schedule bytes.now offset }
+    ensures len { length result ≡ 80 }
+{
+    let init = initial_words(bytes, offset);
+    let mut w: Vec<u64> = Vec::new();
+    w.extend_from_copies(&init);
+    let mut t: usize = 16;
+    'schedule: while t < 80 {
+        let nw = next_word(w.as_slice(), t);
+        w.push(nw);
+        t += 1;
+    }
+    w
+}
+
+#[inline]
+fn step_round(w: &[u64], t: usize, st: Sha512Regs) -> Sha512Regs
+    requires { (t < 80) × (length w.now ≡ 80) }
+    ensures { result ≡ specs.sha512_step w.now t st }
+{
+    let k_table: [u64; 80] = [
+        0x428a_2f98_d728_ae22, 0x7137_4491_23ef_65cd, 0xb5c0_fbcf_ec4d_3b2f, 0xe9b5_dba5_8189_dbbc,
+        0x3956_c25b_f348_b538, 0x59f1_11f1_b605_d019, 0x923f_82a4_af19_4f9b, 0xab1c_5ed5_da6d_8118,
+        0xd807_aa98_a303_0242, 0x1283_5b01_4570_6fbe, 0x2431_85be_4ee4_b28c, 0x550c_7dc3_d5ff_b4e2,
+        0x72be_5d74_f27b_896f, 0x80de_b1fe_3b16_96b1, 0x9bdc_06a7_25c7_1235, 0xc19b_f174_cf69_2694,
+        0xe49b_69c1_9ef1_4ad2, 0xefbe_4786_384f_25e3, 0x0fc1_9dc6_8b8c_d5b5, 0x240c_a1cc_77ac_9c65,
+        0x2de9_2c6f_592b_0275, 0x4a74_84aa_6ea6_e483, 0x5cb0_a9dc_bd41_fbd4, 0x76f9_88da_8311_53b5,
+        0x983e_5152_ee66_dfab, 0xa831_c66d_2db4_3210, 0xb003_27c8_98fb_213f, 0xbf59_7fc7_beef_0ee4,
+        0xc6e0_0bf3_3da8_8fc2, 0xd5a7_9147_930a_a725, 0x06ca_6351_e003_826f, 0x1429_2967_0a0e_6e70,
+        0x27b7_0a85_46d2_2ffc, 0x2e1b_2138_5c26_c926, 0x4d2c_6dfc_5ac4_2aed, 0x5338_0d13_9d95_b3df,
+        0x650a_7354_8baf_63de, 0x766a_0abb_3c77_b2a8, 0x81c2_c92e_47ed_aee6, 0x9272_2c85_1482_353b,
+        0xa2bf_e8a1_4cf1_0364, 0xa81a_664b_bc42_3001, 0xc24b_8b70_d0f8_9791, 0xc76c_51a3_0654_be30,
+        0xd192_e819_d6ef_5218, 0xd699_0624_5565_a910, 0xf40e_3585_5771_202a, 0x106a_a070_32bb_d1b8,
+        0x19a4_c116_b8d2_d0c8, 0x1e37_6c08_5141_ab53, 0x2748_774c_df8e_eb99, 0x34b0_bcb5_e19b_48a8,
+        0x391c_0cb3_c5c9_5a63, 0x4ed8_aa4a_e341_8acb, 0x5b9c_ca4f_7763_e373, 0x682e_6ff3_d6b2_b8a3,
+        0x748f_82ee_5def_b2fc, 0x78a5_636f_4317_2f60, 0x84c8_7814_a1f0_ab72, 0x8cc7_0208_1a64_39ec,
+        0x90be_fffa_2363_1e28, 0xa450_6ceb_de82_bde9, 0xbef9_a3f7_b2c6_7915, 0xc671_78f2_e372_532b,
+        0xca27_3ece_ea26_619c, 0xd186_b8c7_21c0_c207, 0xeada_7dd6_cde0_eb1e, 0xf57d_4f7f_ee6e_d178,
+        0x06f0_67aa_7217_6fba, 0x0a63_7dc5_a2c8_98a6, 0x113f_9804_bef9_0dae, 0x1b71_0b35_131c_471b,
+        0x28db_77f5_2304_7d84, 0x32ca_ab7b_40c7_2493, 0x3c9e_be0a_15c9_bebc, 0x431d_67c4_9c10_0d4c,
+        0x4cc5_d4be_cb3e_42b6, 0x597f_299c_fc65_7e2a, 0x5fcb_6fab_3ad6_faec, 0x6c44_198c_4a47_5817,
+    ];
+    let k_t = k_table[t];
+    let w_t = w[t];
+    let t1 = add64(
+        add64(add64(add64(st.h, big_sigma1(st.e)), ch(st.e, st.f, st.g)), k_t),
+        w_t,
+    );
+    let t2 = add64(big_sigma0(st.a), maj(st.a, st.b, st.c));
+    Sha512Regs {
+        a: add64(t1, t2),
+        b: st.a,
+        c: st.b,
+        d: st.c,
+        e: add64(st.d, t1),
+        f: st.e,
+        g: st.f,
+        h: st.g,
+    }
+}
+
+fn compress_block(st: Sha512Regs, bytes: &[u8], offset: usize) -> Sha512Regs
+    requires { offset + 128 ≤ length bytes.now }
+    ensures { result ≡ specs.sha512_compress_block st bytes.now offset }
+{
+    let w = build_schedule(bytes, offset);
+    let mut cur = st;
+    let mut t: usize = 0;
+    'rounds: while t < 80 {
+        cur = step_round(w.as_slice(), t, cur);
+        t += 1;
+    }
+    Sha512Regs {
+        a: add64(st.a, cur.a),
+        b: add64(st.b, cur.b),
+        c: add64(st.c, cur.c),
+        d: add64(st.d, cur.d),
+        e: add64(st.e, cur.e),
+        f: add64(st.f, cur.f),
+        g: add64(st.g, cur.g),
+        h: add64(st.h, cur.h),
+    }
+}
+
+fn pad_message(input: &[u8]) -> Vec<u8>
+    ensures exact { result ≡ specs.sha512_pad input.now }
+    ensures aligned { length result % 128 ≡ 0 }
+{
+    let len = input.len();
+    let zero_pad = (239 - (len % 128)) % 128;
+    let mut padded: Vec<u8> = Vec::new();
+    padded.extend_from_copies(input);
+    padded.push(0x80);
+    padded.extend_with_copies(0u8, zero_pad);
+    let len_bytes = (len as u128).wrapping_mul(8).to_be_bytes();
+    padded.extend_from_copies(&len_bytes);
+    padded
+}
+
+fn compress_all_blocks(init: Sha512Regs, input: &[u8]) -> Sha512Regs
+    ensures {
+        let padded = specs.sha512_pad input.now in
+        result ≡ specs.sha512_blocks_from padded 0 (length padded / 128) init
+    }
+{
+    let padded = pad_message(input);
+    let num_blocks = padded.len() / 128;
+    let mut st = init;
+    let mut block_idx: usize = 0;
+    'blocks: while block_idx < num_blocks {
+        st = compress_block(st, padded.as_slice(), block_idx * 128);
+        block_idx += 1;
+    }
+    st
+}
+
+#[inline]
+fn encode_state_512(st: Sha512Regs) -> [u8; 64]
+    ensures { result ≡ specs.sha512_encode_state st }
+{
+    let [a0, a1, a2, a3, a4, a5, a6, a7] = st.a.to_be_bytes();
+    let [b0, b1, b2, b3, b4, b5, b6, b7] = st.b.to_be_bytes();
+    let [c0, c1, c2, c3, c4, c5, c6, c7] = st.c.to_be_bytes();
+    let [d0, d1, d2, d3, d4, d5, d6, d7] = st.d.to_be_bytes();
+    let [e0, e1, e2, e3, e4, e5, e6, e7] = st.e.to_be_bytes();
+    let [f0, f1, f2, f3, f4, f5, f6, f7] = st.f.to_be_bytes();
+    let [g0, g1, g2, g3, g4, g5, g6, g7] = st.g.to_be_bytes();
+    let [h0, h1, h2, h3, h4, h5, h6, h7] = st.h.to_be_bytes();
+    [
+        a0, a1, a2, a3, a4, a5, a6, a7, b0, b1, b2, b3, b4, b5, b6, b7,
+        c0, c1, c2, c3, c4, c5, c6, c7, d0, d1, d2, d3, d4, d5, d6, d7,
+        e0, e1, e2, e3, e4, e5, e6, e7, f0, f1, f2, f3, f4, f5, f6, f7,
+        g0, g1, g2, g3, g4, g5, g6, g7, h0, h1, h2, h3, h4, h5, h6, h7,
+    ]
+}
+
+#[inline]
+fn encode_state_384(st: Sha512Regs) -> [u8; 48]
+    ensures { result ≡ specs.sha384_encode_state st }
+{
+    let [a0, a1, a2, a3, a4, a5, a6, a7] = st.a.to_be_bytes();
+    let [b0, b1, b2, b3, b4, b5, b6, b7] = st.b.to_be_bytes();
+    let [c0, c1, c2, c3, c4, c5, c6, c7] = st.c.to_be_bytes();
+    let [d0, d1, d2, d3, d4, d5, d6, d7] = st.d.to_be_bytes();
+    let [e0, e1, e2, e3, e4, e5, e6, e7] = st.e.to_be_bytes();
+    let [f0, f1, f2, f3, f4, f5, f6, f7] = st.f.to_be_bytes();
+    [
+        a0, a1, a2, a3, a4, a5, a6, a7, b0, b1, b2, b3, b4, b5, b6, b7,
+        c0, c1, c2, c3, c4, c5, c6, c7, d0, d1, d2, d3, d4, d5, d6, d7,
+        e0, e1, e2, e3, e4, e5, e6, e7, f0, f1, f2, f3, f4, f5, f6, f7,
+    ]
+}
+
+pub fn sha512(input: &[u8]) -> [u8; 64]
+    ensures { result ≡ specs.sha512 input.now }
+{
+    let init = Sha512Regs {
+        a: 0x6a09_e667_f3bc_c908,
+        b: 0xbb67_ae85_84ca_a73b,
+        c: 0x3c6e_f372_fe94_f82b,
+        d: 0xa54f_f53a_5f1d_36f1,
+        e: 0x510e_527f_ade6_82d1,
+        f: 0x9b05_688c_2b3e_6c1f,
+        g: 0x1f83_d9ab_fb41_bd6b,
+        h: 0x5be0_cd19_137e_2179,
+    };
+    encode_state_512(compress_all_blocks(init, input))
+}
+
+pub fn sha384(input: &[u8]) -> [u8; 48]
+    ensures { result ≡ specs.sha384 input.now }
+{
+    let init = Sha512Regs {
+        a: 0xcbbb_9d5d_c105_9ed8,
+        b: 0x629a_292a_367c_d507,
+        c: 0x9159_015a_3070_dd17,
+        d: 0x152f_ecd8_f70e_5939,
+        e: 0x6733_2667_ffc0_0b31,
+        f: 0x8eb4_4a87_6858_1511,
+        g: 0xdb0c_2e0d_64f9_8fa7,
+        h: 0x47b5_481d_befa_4fa4,
+    };
+    encode_state_384(compress_all_blocks(init, input))
+}

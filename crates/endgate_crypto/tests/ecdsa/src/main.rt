@@ -1,0 +1,367 @@
+#![targets("x86_64-linux")]
+#![never_panics]
+
+use endgate_crypto::{
+    Affine256, Affine384, P256SigningKey, P256VerifyingKey, P384SigningKey, P384VerifyingKey, U256,
+    U384, is_on_p256, is_on_p384, p256_base_mul, p256_double_scalar_mul, p256_gx, p256_gy, p256_n,
+    p256_p, p384_base_mul, p384_double_scalar_mul, p384_gx, p384_gy, p384_n, p384_p, sign_es256,
+    sign_es384, verify_es256, verify_es256_der, verify_es384, verify_es384_der,
+};
+use endgate_crypto::{ecdsa_p256_raw_to_der, ecdsa_p384_raw_to_der};
+use std::os::linux;
+
+const P256_D: [u8; 32] = [
+    0xc9, 0xaf, 0xa9, 0xd8, 0x45, 0xba, 0x75, 0x16, 0x6b, 0x5c, 0x21, 0x57, 0x67, 0xb1, 0xd6, 0x93,
+    0x4e, 0x50, 0xc3, 0xdb, 0x36, 0xe8, 0x9b, 0x12, 0x7b, 0x8a, 0x62, 0x2b, 0x12, 0x0f, 0x67, 0x21,
+];
+
+const P256_QX: [u8; 32] = [
+    0x60, 0xfe, 0xd4, 0xba, 0x25, 0x5a, 0x9d, 0x31, 0xc9, 0x61, 0xeb, 0x74, 0xc6, 0x35, 0x6d, 0x68,
+    0xc0, 0x49, 0xb8, 0x92, 0x3b, 0x61, 0xfa, 0x6c, 0xe6, 0x69, 0x62, 0x2e, 0x60, 0xf2, 0x9f, 0xb6,
+];
+
+const P256_QY: [u8; 32] = [
+    0x79, 0x03, 0xfe, 0x10, 0x08, 0xb8, 0xbc, 0x99, 0xa4, 0x1a, 0xe9, 0xe9, 0x56, 0x28, 0xbc, 0x64,
+    0xf2, 0xf1, 0xb2, 0x0c, 0x2d, 0x7e, 0x9f, 0x51, 0x77, 0xa3, 0xc2, 0x94, 0xd4, 0x46, 0x22, 0x99,
+];
+
+const P256_SIG_SAMPLE: [u8; 64] = [
+    0xef, 0xd4, 0x8b, 0x2a, 0xac, 0xb6, 0xa8, 0xfd, 0x11, 0x40, 0xdd, 0x9c, 0xd4, 0x5e, 0x81, 0xd6,
+    0x9d, 0x2c, 0x87, 0x7b, 0x56, 0xaa, 0xf9, 0x91, 0xc3, 0x4d, 0x0e, 0xa8, 0x4e, 0xaf, 0x37, 0x16,
+    0xf7, 0xcb, 0x1c, 0x94, 0x2d, 0x65, 0x7c, 0x41, 0xd4, 0x36, 0xc7, 0xa1, 0xb6, 0xe2, 0x9f, 0x65,
+    0xf3, 0xe9, 0x00, 0xdb, 0xb9, 0xaf, 0xf4, 0x06, 0x4d, 0xc4, 0xab, 0x2f, 0x84, 0x3a, 0xcd, 0xa8,
+];
+
+const P384_D: [u8; 48] = [
+    0x6b, 0x9d, 0x3d, 0xad, 0x2e, 0x1b, 0x8c, 0x1c, 0x05, 0xb1, 0x98, 0x75, 0xb6, 0x65, 0x9f, 0x4d,
+    0xe2, 0x3c, 0x3b, 0x66, 0x7b, 0xf2, 0x97, 0xba, 0x9a, 0xa4, 0x77, 0x40, 0x78, 0x71, 0x37, 0xd8,
+    0x96, 0xd5, 0x72, 0x4e, 0x4c, 0x70, 0xa8, 0x25, 0xf8, 0x72, 0xc9, 0xea, 0x60, 0xd2, 0xed, 0xf5,
+];
+
+const P384_QX: [u8; 48] = [
+    0xec, 0x3a, 0x4e, 0x41, 0x5b, 0x4e, 0x19, 0xa4, 0x56, 0x86, 0x18, 0x02, 0x9f, 0x42, 0x7f, 0xa5,
+    0xda, 0x9a, 0x8b, 0xc4, 0xae, 0x92, 0xe0, 0x2e, 0x06, 0xaa, 0xe5, 0x28, 0x6b, 0x30, 0x0c, 0x64,
+    0xde, 0xf8, 0xf0, 0xea, 0x90, 0x55, 0x86, 0x60, 0x64, 0xa2, 0x54, 0x51, 0x54, 0x80, 0xbc, 0x13,
+];
+
+const P384_QY: [u8; 48] = [
+    0x80, 0x15, 0xd9, 0xb7, 0x2d, 0x7d, 0x57, 0x24, 0x4e, 0xa8, 0xef, 0x9a, 0xc0, 0xc6, 0x21, 0x89,
+    0x67, 0x08, 0xa5, 0x93, 0x67, 0xf9, 0xdf, 0xb9, 0xf5, 0x4c, 0xa8, 0x4b, 0x3f, 0x1c, 0x9d, 0xb1,
+    0x28, 0x8b, 0x23, 0x1c, 0x3a, 0xe0, 0xd4, 0xfe, 0x73, 0x44, 0xfd, 0x25, 0x33, 0x26, 0x47, 0x20,
+];
+
+const P384_SIG_SAMPLE: [u8; 96] = [
+    0x94, 0xed, 0xbb, 0x92, 0xa5, 0xec, 0xb8, 0xaa, 0xd4, 0x73, 0x6e, 0x56, 0xc6, 0x91, 0x91, 0x6b,
+    0x3f, 0x88, 0x14, 0x06, 0x66, 0xce, 0x9f, 0xa7, 0x3d, 0x64, 0xc4, 0xea, 0x95, 0xad, 0x13, 0x3c,
+    0x81, 0xa6, 0x48, 0x15, 0x2e, 0x44, 0xac, 0xf9, 0x6e, 0x36, 0xdd, 0x1e, 0x80, 0xfa, 0xbe, 0x46,
+    0x99, 0xef, 0x4a, 0xeb, 0x15, 0xf1, 0x78, 0xce, 0xa1, 0xfe, 0x40, 0xdb, 0x26, 0x03, 0x13, 0x8f,
+    0x13, 0x0e, 0x74, 0x0a, 0x19, 0x62, 0x45, 0x26, 0x20, 0x3b, 0x63, 0x51, 0xd0, 0xa3, 0xa9, 0x4f,
+    0xa3, 0x29, 0xc1, 0x45, 0x78, 0x6e, 0x67, 0x9e, 0x7b, 0x82, 0xc7, 0x1a, 0x38, 0x62, 0x8a, 0xc8,
+];
+
+#[total]
+fn test_bigint_u256_u384_arith() -> bool {
+    let p2 = p256_p();
+    let a2 = U256::from_be_bytes(&P256_D);
+    let b2 = U256::from_be_bytes(&P256_QX);
+    if !a2.lt(p2) || !b2.lt(p2) || !U256::one().lt(p2) {
+        return false;
+    }
+    let rt2 = a2.to_be_bytes() == P256_D;
+    let sum2 = a2.add_mod(b2, p2);
+    let back2 = sum2.sub_mod(b2, p2);
+    let add_sub_2 = back2 == a2;
+    let two2 = U256::from_limbs([2, 0, 0, 0]);
+    let (pm2_2, _) = p2.sub_with_borrow(two2);
+    let inv2 = a2.pow_mod(pm2_2, p2);
+    let fermat2 = a2.mul_mod(inv2, p2) == U256::one();
+
+    let p3 = p384_p();
+    let a3 = U384::from_be_bytes(&P384_D);
+    let b3 = U384::from_be_bytes(&P384_QX);
+    if !a3.lt(p3) || !b3.lt(p3) || !U384::one().lt(p3) {
+        return false;
+    }
+    let rt3 = a3.to_be_bytes() == P384_D;
+    let sum3 = a3.add_mod(b3, p3);
+    let back3 = sum3.sub_mod(b3, p3);
+    let add_sub_3 = back3 == a3;
+    let two3 = U384::from_limbs([2, 0, 0, 0, 0, 0]);
+    let (pm2_3, _) = p3.sub_with_borrow(two3);
+    let inv3 = a3.pow_mod(pm2_3, p3);
+    let fermat3 = a3.mul_mod(inv3, p3) == U384::one();
+
+    rt2 && add_sub_2 && fermat2 && rt3 && add_sub_3 && fermat3
+}
+
+#[total]
+fn test_curve_generators_and_rejection() -> bool {
+    let g2_ok = is_on_p256(p256_gx(), p256_gy());
+    let mut bad_gy2 = p256_gy().to_be_bytes();
+    bad_gy2[31] = bad_gy2[31] ^ 0x01;
+    let g2_bad_rej = !is_on_p256(p256_gx(), U256::from_be_bytes(&bad_gy2))
+        && !is_on_p256(p256_p(), p256_gy())
+        && P256VerifyingKey::from_xy(p256_gx().to_be_bytes(), bad_gy2).is_none();
+
+    let g3_ok = is_on_p384(p384_gx(), p384_gy());
+    let mut bad_gy3 = p384_gy().to_be_bytes();
+    bad_gy3[47] = bad_gy3[47] ^ 0x01;
+    let g3_bad_rej = !is_on_p384(p384_gx(), U384::from_be_bytes(&bad_gy3))
+        && !is_on_p384(p384_p(), p384_gy())
+        && P384VerifyingKey::from_xy(p384_gx().to_be_bytes(), bad_gy3).is_none();
+
+    let zero256 = [0u8; 32];
+    let zero384 = [0u8; 48];
+    let scalar_rej = P256SigningKey::from_bytes(zero256).is_none()
+        && P256SigningKey::from_bytes(p256_n().to_be_bytes()).is_none()
+        && P384SigningKey::from_bytes(zero384).is_none()
+        && P384SigningKey::from_bytes(p384_n().to_be_bytes()).is_none();
+
+    let one_g2 = match p256_base_mul(U256::one()) {
+        Affine256::Point { x, y } => x == p256_gx() && y == p256_gy(),
+        Affine256::Inf => false,
+    };
+    let one_g3 = match p384_base_mul(U384::one()) {
+        Affine384::Point { x, y } => x == p384_gx() && y == p384_gy(),
+        Affine384::Inf => false,
+    };
+
+    let q2_ok = match P256SigningKey::from_bytes(P256_D) {
+        Some(sk) => match sk.verifying_key() {
+            Some(vk) => *vk.x_bytes() == P256_QX && *vk.y_bytes() == P256_QY,
+            None => false,
+        },
+        None => false,
+    };
+    let q3_ok = match P384SigningKey::from_bytes(P384_D) {
+        Some(sk) => match sk.verifying_key() {
+            Some(vk) => *vk.x_bytes() == P384_QX && *vk.y_bytes() == P384_QY,
+            None => false,
+        },
+        None => false,
+    };
+
+    g2_ok && g2_bad_rej && g3_ok && g3_bad_rej && scalar_rej && one_g2 && one_g3 && q2_ok && q3_ok
+}
+
+#[total]
+fn test_p256_rfc6979_sign_and_verify() -> bool {
+    let Some(sk) = P256SigningKey::from_bytes(P256_D) else {
+        return false;
+    };
+    let Some(vk) = sk.verifying_key() else {
+        return false;
+    };
+    let Some(sig) = sign_es256(&sk, b"sample") else {
+        return false;
+    };
+    let exact_vec = sig == P256_SIG_SAMPLE;
+    let raw_ok = verify_es256(&vk, b"sample", &sig);
+
+    let mut r = [0u8; 32];
+    let mut s = [0u8; 32];
+    r.copy_from_slice(&sig[0..32]);
+    s.copy_from_slice(&sig[32..64]);
+    let der = ecdsa_p256_raw_to_der(&r, &s);
+    let der_ok = verify_es256_der(&vk, b"sample", der.as_slice());
+
+    let mut bad_sig = sig;
+    bad_sig[0] = bad_sig[0] ^ 0x01;
+    let mut bad_s = sig;
+    bad_s[63] = bad_s[63] ^ 0x01;
+    let tamper_rej = !verify_es256(&vk, b"samplf", &sig)
+        && !verify_es256(&vk, b"sample", &bad_sig)
+        && !verify_es256(&vk, b"sample", &bad_s)
+        && !verify_es256(&vk, b"sample", &sig[0..63]);
+
+    let Some(other_vk) = P256VerifyingKey::from_xy(p256_gx().to_be_bytes(), p256_gy().to_be_bytes()) else {
+        return false;
+    };
+    let wrong_key_rej = !verify_es256(&other_vk, b"sample", &sig);
+
+    let empty_ok = match sign_es256(&sk, b"") {
+        Some(es) => verify_es256(&vk, b"", &es),
+        None => false,
+    };
+    let long_msg = [0xab_u8; 200];
+    let long_ok = match sign_es256(&sk, &long_msg) {
+        Some(ls) => verify_es256(&vk, &long_msg, &ls),
+        None => false,
+    };
+
+    exact_vec && raw_ok && der_ok && tamper_rej && wrong_key_rej && empty_ok && long_ok
+}
+
+#[total]
+fn test_p384_rfc6979_sign_and_verify() -> bool {
+    let Some(sk) = P384SigningKey::from_bytes(P384_D) else {
+        return false;
+    };
+    let Some(vk) = sk.verifying_key() else {
+        return false;
+    };
+    let Some(sig) = sign_es384(&sk, b"sample") else {
+        return false;
+    };
+    let exact_vec = sig == P384_SIG_SAMPLE;
+    let raw_ok = verify_es384(&vk, b"sample", &sig);
+
+    let mut r = [0u8; 48];
+    let mut s = [0u8; 48];
+    r.copy_from_slice(&sig[0..48]);
+    s.copy_from_slice(&sig[48..96]);
+    let der = ecdsa_p384_raw_to_der(&r, &s);
+    let der_ok = verify_es384_der(&vk, b"sample", der.as_slice());
+
+    let mut bad_sig = sig;
+    bad_sig[0] = bad_sig[0] ^ 0x01;
+    let mut bad_s = sig;
+    bad_s[95] = bad_s[95] ^ 0x01;
+    let tamper_rej = !verify_es384(&vk, b"samplf", &sig)
+        && !verify_es384(&vk, b"sample", &bad_sig)
+        && !verify_es384(&vk, b"sample", &bad_s)
+        && !verify_es384(&vk, b"sample", &sig[0..95]);
+
+    let Some(other_vk) = P384VerifyingKey::from_xy(p384_gx().to_be_bytes(), p384_gy().to_be_bytes()) else {
+        return false;
+    };
+    let wrong_key_rej = !verify_es384(&other_vk, b"sample", &sig);
+
+    let empty_ok = match sign_es384(&sk, b"") {
+        Some(es) => verify_es384(&vk, b"", &es),
+        None => false,
+    };
+    let long_msg = [0xcd_u8; 200];
+    let long_ok = match sign_es384(&sk, &long_msg) {
+        Some(ls) => verify_es384(&vk, &long_msg, &ls),
+        None => false,
+    };
+
+    exact_vec && raw_ok && der_ok && tamper_rej && wrong_key_rej && empty_ok && long_ok
+}
+
+#[total]
+fn test_sec1_and_spki_roundtrips() -> bool {
+    let Some(vk2) = P256VerifyingKey::from_xy(P256_QX, P256_QY) else {
+        return false;
+    };
+    let sec1_2 = vk2.to_uncompressed_sec1();
+    let spki2_der = vk2.to_spki_der();
+    let spki2_b64 = vk2.to_spki_base64();
+    let rt2 = P256VerifyingKey::from_uncompressed_sec1(&sec1_2) == Some(vk2)
+        && P256VerifyingKey::from_spki_der(&spki2_der) == Some(vk2)
+        && P256VerifyingKey::from_spki_base64(spki2_b64.as_str()) == Some(vk2);
+
+    let mut bad_sec1_2 = sec1_2;
+    bad_sec1_2[64] = bad_sec1_2[64] ^ 0x01;
+    let mut bad_spki2 = spki2_der;
+    bad_spki2[90] = bad_spki2[90] ^ 0x01;
+
+    let Some(vk3) = P384VerifyingKey::from_xy(P384_QX, P384_QY) else {
+        return false;
+    };
+    let sec1_3 = vk3.to_uncompressed_sec1();
+    let spki3_der = vk3.to_spki_der();
+    let spki3_b64 = vk3.to_spki_base64();
+    let rt3 = P384VerifyingKey::from_uncompressed_sec1(&sec1_3) == Some(vk3)
+        && P384VerifyingKey::from_spki_der(&spki3_der) == Some(vk3)
+        && P384VerifyingKey::from_spki_base64(spki3_b64.as_str()) == Some(vk3);
+
+    let mut bad_sec1_3 = sec1_3;
+    bad_sec1_3[96] = bad_sec1_3[96] ^ 0x01;
+    let mut bad_spki3 = spki3_der;
+    bad_spki3[119] = bad_spki3[119] ^ 0x01;
+
+    let rej = P256VerifyingKey::from_uncompressed_sec1(&bad_sec1_2).is_none()
+        && P256VerifyingKey::from_spki_der(&bad_spki2).is_none()
+        && P256VerifyingKey::from_spki_der(&spki3_der).is_none()
+        && P384VerifyingKey::from_uncompressed_sec1(&bad_sec1_3).is_none()
+        && P384VerifyingKey::from_spki_der(&bad_spki3).is_none()
+        && P384VerifyingKey::from_spki_der(&spki2_der).is_none();
+
+    rt2 && rt3 && rej
+}
+
+#[total]
+fn affine256_eq(a: Affine256, b: Affine256) -> bool {
+    match (a, b) {
+        (Affine256::Inf, Affine256::Inf) => true,
+        (Affine256::Point { x: x1, y: y1 }, Affine256::Point { x: x2, y: y2 }) => x1 == x2 && y1 == y2,
+        _ => false,
+    }
+}
+
+#[total]
+fn affine384_eq(a: Affine384, b: Affine384) -> bool {
+    match (a, b) {
+        (Affine384::Inf, Affine384::Inf) => true,
+        (Affine384::Point { x: x1, y: y1 }, Affine384::Point { x: x2, y: y2 }) => x1 == x2 && y1 == y2,
+        _ => false,
+    }
+}
+
+#[total]
+fn test_double_scalar_mul_consistency() -> bool {
+    let p2 = p256_p();
+    let n2 = p256_n();
+    let d2 = U256::from_be_bytes(&P256_D);
+    let qx2 = U256::from_be_bytes(&P256_QX);
+    let qy2 = U256::from_be_bytes(&P256_QY);
+    let u1_2 = U256::from_limbs([7, 0, 0, 0]);
+    let u2_2 = U256::from_limbs([11, 0, 0, 0]);
+    if !d2.lt(n2) || !u1_2.lt(n2) || !u2_2.lt(n2) || !qx2.lt(p2) || !qy2.lt(p2) {
+        return false;
+    }
+    let combined2 = u1_2.add_mod(u2_2.mul_mod(d2, n2), n2);
+    let lhs2 = p256_double_scalar_mul(u1_2, u2_2, qx2, qy2);
+    let rhs2 = p256_base_mul(combined2);
+
+    let p3 = p384_p();
+    let n3 = p384_n();
+    let d3 = U384::from_be_bytes(&P384_D);
+    let qx3 = U384::from_be_bytes(&P384_QX);
+    let qy3 = U384::from_be_bytes(&P384_QY);
+    let u1_3 = U384::from_limbs([13, 0, 0, 0, 0, 0]);
+    let u2_3 = U384::from_limbs([17, 0, 0, 0, 0, 0]);
+    if !d3.lt(n3) || !u1_3.lt(n3) || !u2_3.lt(n3) || !qx3.lt(p3) || !qy3.lt(p3) {
+        return false;
+    }
+    let combined3 = u1_3.add_mod(u2_3.mul_mod(d3, n3), n3);
+    let lhs3 = p384_double_scalar_mul(u1_3, u2_3, qx3, qy3);
+    let rhs3 = p384_base_mul(combined3);
+
+    affine256_eq(lhs2, rhs2) && affine384_eq(lhs3, rhs3)
+}
+
+#[unconfined]
+fn report(ok: bool, name: &[u8]) -> bool {
+    if ok {
+        let _ = linux::write(1, b"PASS ");
+    } else {
+        let _ = linux::write(1, b"FAIL ");
+    }
+    let _ = linux::write(1, name);
+    let _ = linux::write(1, b"\n");
+    ok
+}
+
+#[unconfined]
+#[never_panics]
+fn main() -> u8 {
+    if !report(test_bigint_u256_u384_arith(), b"bigint_u256_u384_arith") {
+        1
+    } else if !report(test_curve_generators_and_rejection(), b"curve_generators_and_rejection") {
+        2
+    } else if !report(test_p256_rfc6979_sign_and_verify(), b"p256_rfc6979_sign_and_verify") {
+        3
+    } else if !report(test_p384_rfc6979_sign_and_verify(), b"p384_rfc6979_sign_and_verify") {
+        4
+    } else if !report(test_sec1_and_spki_roundtrips(), b"sec1_and_spki_roundtrips") {
+        5
+    } else if !report(test_double_scalar_mul_consistency(), b"double_scalar_mul_consistency") {
+        6
+    } else {
+        let _ = linux::write(1, b"ALL_PASSED 6/6\n");
+        0
+    }
+}

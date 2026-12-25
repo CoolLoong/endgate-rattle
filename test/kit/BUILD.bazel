@@ -1,0 +1,28 @@
+load("//bazel:defs.bzl", "rattle_library")
+
+exports_files(
+    [
+        "fixtures/capture_2259.pkf.gz",
+        "fixtures/manifest.json",
+    ],
+    visibility = ["//test:__subpackages__"],
+)
+
+rattle_library(
+    name = "endgate_testkit",
+    testonly = True,
+    visibility = ["//test:__subpackages__"],
+    deps = [
+        "//crates/endgate_auth",
+        "//crates/endgate_crypto",
+        "//crates/endgate_formats",
+        "//crates/endgate_kernel",
+        "//crates/endgate_net",
+        "//crates/endgate_protocol",
+        "//crates/endgate_protocol_gen",
+        "//crates/endgate_session",
+        "//crates/endgate_shell",
+        "//crates/endgate_wire",
+        "@rattle//library/std",
+    ],
+)

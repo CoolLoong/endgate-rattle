@@ -1,0 +1,14 @@
+pub use endgate_crypto::{
+    PublicKey, parse_discovery_auth_uri, parse_jwks, parse_openid_config,
+};
+pub use endgate_formats::{UtcDateTime, parse_rfc2822};
+
+pub const DISCOVERY_URI: &str = "https://client.discovery.minecraft-services.net/api/v1.0/discovery/MinecraftDedicatedServer/builds/";
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct JwksSnapshot {
+    pub keys: Vec<(String, PublicKey)>,
+    pub issuer: String,
+    pub clock_offset_s: i64,
+    pub fetched_at_unix: i64,
+}

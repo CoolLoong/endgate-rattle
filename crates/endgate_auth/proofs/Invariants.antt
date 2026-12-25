@@ -1,0 +1,105 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Text.Str use IsBoundary
+from Rattle.endgate_auth.crate.given use
+    jwt-find_dot-given,
+    jwt-strip_trailing_eq-given,
+    online-lookup_kid-given,
+    request-all_ascii_digits-given,
+    request-clone_client_data_object-given,
+    request-find_byte-given,
+    request-rfind_byte-given,
+    request-trim_ascii-given,
+    token-audience_contains_multiplayer-given
+use Rattle.endgate_auth.specs as specs
+from RattleGenerated.Prelude use drop, length, take, ◌+◌, ◌-◌, ◌≡◌, ◌≤◌
+
+abbrev pub jwt-find_dot {𝓁} : jwt-find_dot-given {𝓁, _}
+jwt-find_dot = record {
+  dot_scan = λ now.
+    (now.i ≤ length now.args.bytes.now)
+    × (specs.find_byte_rem now.args.bytes.now 46 now.i (length now.args.bytes.now - now.i)
+       ≡ specs.find_byte_rem now.args.bytes.now 46 0 (length now.args.bytes.now));
+  dot_scan-measure = λ now. length now.args.bytes - now.i;
+}
+
+abbrev pub jwt-strip_trailing_eq {𝓁} : jwt-strip_trailing_eq-given {𝓁, _}
+jwt-strip_trailing_eq = record {
+  eq_trim = λ now.
+    (now.end ≤ length now.args.s.now)
+    × IsBoundary now.args.s.now now.end
+    × (specs.strip_trailing_eq_end now.args.s.now now.end
+       ≡ specs.strip_trailing_eq_end now.args.s.now (length now.args.s.now));
+  eq_trim-measure = λ now. now.end;
+}
+
+abbrev pub token-audience_contains_multiplayer {𝓁} : token-audience_contains_multiplayer-given {𝓁, _}
+token-audience_contains_multiplayer = record {
+  aud_scan = λ now.
+    (now.i ≤ length now.args.items.now)
+    × (specs.aud_array_has_multiplayer (drop now.i now.args.items.now)
+       ≡ specs.aud_array_has_multiplayer now.args.items.now);
+  aud_scan-measure = λ now. length now.args.items - now.i;
+}
+
+abbrev pub online-lookup_kid {𝓁} : online-lookup_kid-given {𝓁, _}
+online-lookup_kid = record {
+  lk_kid = λ now.
+    (now.i ≤ length now.args.keys.now)
+    × (specs.lookup_kid now.args.kid.now (drop now.i now.args.keys.now)
+       ≡ specs.lookup_kid now.args.kid.now now.args.keys.now);
+  lk_kid-measure = λ now. length now.args.keys - now.i;
+}
+
+abbrev pub request-find_byte {𝓁} : request-find_byte-given {𝓁, _}
+request-find_byte = record {
+  find_b = λ now.
+    (now.i ≤ length now.args.bytes.now)
+    × (specs.find_byte_rem now.args.bytes.now now.args.target now.i (length now.args.bytes.now - now.i)
+       ≡ specs.find_byte_rem now.args.bytes.now now.args.target 0 (length now.args.bytes.now));
+  find_b-measure = λ now. length now.args.bytes - now.i;
+}
+
+abbrev pub request-rfind_byte {𝓁} : request-rfind_byte-given {𝓁, _}
+request-rfind_byte = record {
+  rfind_b = λ now.
+    (now.i ≤ length now.args.bytes.now)
+    × (specs.rfind_byte_prefix now.args.bytes.now now.args.target now.i
+       ≡ specs.rfind_byte_prefix now.args.bytes.now now.args.target (length now.args.bytes.now));
+  rfind_b-measure = λ now. now.i;
+}
+
+abbrev pub request-all_ascii_digits {𝓁} : request-all_ascii_digits-given {𝓁, _}
+request-all_ascii_digits = record {
+  dig_scan = λ now.
+    (now.i ≤ length now.args.bytes.now)
+    × (specs.all_digits_from now.args.bytes.now now.i (length now.args.bytes.now - now.i)
+       ≡ specs.all_digits_from now.args.bytes.now 0 (length now.args.bytes.now));
+  dig_scan-measure = λ now. length now.args.bytes - now.i;
+}
+
+abbrev pub request-trim_ascii {𝓁} : request-trim_ascii-given {𝓁, _}
+request-trim_ascii = record {
+  trim_l = λ now.
+    (now.start ≤ now.len)
+    × IsBoundary now.args.s.now now.start
+    × (specs.trim_left_idx now.args.s.now now.start (now.len - now.start)
+       ≡ specs.trim_left_idx now.args.s.now 0 now.len);
+  trim_l-measure = λ now. now.len - now.start;
+  trim_r = λ now.
+    (now.start ≤ now.end)
+    × (now.end ≤ now.len)
+    × IsBoundary now.args.s.now now.end
+    × (specs.trim_right_idx now.args.s.now now.start (now.end - now.start)
+       ≡ specs.trim_right_idx now.args.s.now now.start (now.len - now.start));
+  trim_r-measure = λ now. now.end - now.start;
+}
+
+abbrev pub request-clone_client_data_object {𝓁} : request-clone_client_data_object-given {𝓁, _}
+request-clone_client_data_object = record {
+  clone_cd = λ now.
+    (now.i ≤ length now.entries.now)
+    × (now.out ≡ take now.i now.entries.now);
+  clone_cd-measure = λ now. length now.entries - now.i;
+}

@@ -1,0 +1,23 @@
+#![targets("x86_64-linux")]
+#![total(derives)]
+#![never_panics]
+
+pub mod backend;
+pub mod client;
+pub mod fixture;
+pub mod helpers;
+
+pub use backend::{BackendConfig, TestBackend};
+pub use client::TestClient;
+pub use fixture::{
+    CaptureFixture, DIR_C2S, DIR_S2C, FixtureFrame, contains_bytes, contains_encoded_id,
+    encode_le64, encode_uvarint64, encode_zigzag64, load_capture_fixture,
+};
+pub use helpers::{
+    LogCapture, build_client_login, build_client_login_for, build_proxy_config,
+    build_proxy_config_with_control,
+    decode_raw_text, encode_one, fill_det_entropy, http_roundtrip, make_command_request,
+    make_p384_key, make_start_game, nethernet_ping, nethernet_post_offer, pump_client_udp,
+    read_proc_status_kib, real_unix_i64, real_unix_u64, run_case, start_proxy_with_capture,
+    write_stdout, write_stdout_u64,
+};

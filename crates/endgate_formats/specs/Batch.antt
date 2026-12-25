@@ -1,0 +1,379 @@
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use auto, with_lists
+from Rattle.endgate_formats.specs.DeflateRaw use raw_inflate_full
+from Rattle.endgate_formats.specs.Snappy use snappy_decode
+from Rattle.endgate_formats.specs.Varint use
+    by_bool, by_list, by_opt, decode_encode_uvarint32, decode_uvarint32, encode_uvarint32,
+    encode_uvarint32_nonempty
+from Rattle.endgate_formats.types use
+    compress_error-CompressionError as CompressionError, batch-Compression as Compression,
+    batch-CompressionAlgorithm as CompressionAlgorithm
+from RattleGenerated.Prelude use Err, Ok, Result, pos, ◌≡◌
+from native.Bool use eqb, leb, ltb
+from native.List use
+    drop, drop-append_of_le, length, lengths, take, take-append_of_le, take-length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌
+
+abbrev pub spec_can_pass_through :
+    List ℕ → Option Compression → Option Compression → Bool
+spec_can_pass_through batch src_opt dst_opt =
+    elim src_opt [
+      | none ↦ false
+      | some _ ↦
+          elim dst_opt [
+            | none ↦ false
+            | some dst ↦
+                elim batch [
+                  | [] ↦ false
+                  | h ∷ _ ↦
+                      cond (eqb h 255)
+                        true
+                        (cond (eqb h 0)
+                          (elim dst.algorithm [
+                            | CompressionAlgorithm.Zlib ↦ true
+                            | CompressionAlgorithm.Snappy ↦ false
+                            | CompressionAlgorithm.None ↦ false
+                          ])
+                          (cond (eqb h 1)
+                            (elim dst.algorithm [
+                              | CompressionAlgorithm.Zlib ↦ false
+                              | CompressionAlgorithm.Snappy ↦ true
+                              | CompressionAlgorithm.None ↦ false
+                            ])
+                            false))
+                ]
+          ]
+    ]
+
+abbrev pub prepend_opt : List ℕ → Option (List ℕ) → Option (List ℕ)
+prepend_opt prefix opt =
+    elim opt [
+      | none ↦ none
+      | some tail ↦ some (prefix ++ tail)
+    ]
+
+unfoldable pub spec_join_frames : List (List ℕ) → Option (List ℕ)
+spec_join_frames [] = some []
+spec_join_frames (f ∷ fs) =
+    cond (ltb 67108864 (length f))
+      none
+      (elim (spec_join_frames fs) [
+        | none ↦ none
+        | some tail ↦ some (encode_uvarint32 (length f) ++ f ++ tail)
+      ])
+
+abbrev pub spec_join : List (List ℕ) → Option (List ℕ)
+spec_join frames =
+    cond (ltb 4096 (length frames))
+      none
+      (spec_join_frames frames)
+
+abbrev pub prepend_frames :
+    List (List ℕ) → Option (List (List ℕ)) → Option (List (List ℕ))
+prepend_frames prefix opt =
+    elim opt [
+      | none ↦ none
+      | some tail ↦ some (prefix ++ tail)
+    ]
+
+unfoldable pub spec_split_rem : (slots : ℕ) → List ℕ → Option (List (List ℕ))
+spec_split_rem _ [] = some []
+spec_split_rem zero (_ ∷ _) = none
+spec_split_rem (suc slots) (b ∷ bs) =
+    elim (decode_uvarint32 (b ∷ bs)) [
+      | none ↦ none
+      | some p ↦
+          cond (ltb 67108864 p.0)
+            none
+            (cond (ltb (length p.1) p.0)
+              none
+              (elim (spec_split_rem slots (drop p.0 p.1)) [
+                | none ↦ none
+                | some more ↦ some (take p.0 p.1 ∷ more)
+              ]))
+    ]
+
+abbrev pub spec_split : List ℕ → Option (List (List ℕ))
+spec_split batch = spec_split_rem 4096 batch
+
+split_join_frames :
+    (slots : ℕ) (frames : List (List ℕ)) (joined : List ℕ)
+    → length frames ≤ slots
+    → spec_join_frames frames ≡ some joined
+    → spec_split_rem slots joined ≡ some frames
+unfolding spec_join_frames spec_split_rem
+split_join_frames _ [] _ _ hit =
+    grind only hit
+split_join_frames zero (_ ∷ _) _ fits _ = absurd (omega lengths)
+split_join_frames (suc slots) (f ∷ fs) joined fits hit =
+    by_bool (ltb 67108864 (length f))
+      (λ hbad. absurd (grind only (hbad, hit)))
+      (λ hok.
+        by_opt (spec_join_frames fs)
+          (λ en. absurd (grind only (hok, en, hit)))
+          (λ tail fs_eq.
+            let flen_le : length f ≤ 67108864 = grind auto in
+            let joined_eq : joined ≡ encode_uvarint32 (length f) ++ (f ++ tail) =
+                grind only (hok, fs_eq, hit, append_assoc) in
+            let hdr_ne : 1 ≤ length (encode_uvarint32 (length f)) = encode_uvarint32_nonempty (length f) in
+            let j_ne : 1 ≤ length joined = omega (ap length joined_eq, lengths, hdr_ne) in
+            let var_ok : decode_uvarint32 joined ≡ some (length f, f ++ tail) =
+                ap decode_uvarint32 joined_eq ∙ decode_encode_uvarint32 (length f) (f ++ tail) omega in
+            let tk : take (length f) (f ++ tail) ≡ f =
+                take-append_of_le (length f) f tail omega ∙ take-length f in
+            let dr : drop (length f) (f ++ tail) ≡ tail =
+                drop-append_of_le (length f) f tail omega ∙ grind (auto, with_lists, lengths) in
+            let ih : spec_split_rem slots tail ≡ some fs =
+                split_join_frames slots fs tail (omega lengths) fs_eq in
+            by_list joined
+              (λ ej. absurd (omega (lengths, ap length ej, j_ne)))
+              (λ b bs ej.
+                let c1 : ltb 67108864 (length f) ≡ false = grind auto in
+                let c2 : ltb (length (f ++ tail)) (length f) ≡ false = grind (auto, lengths) in
+                let var_ok2 : decode_uvarint32 (b ∷ bs) ≡ some (length f, f ++ tail) = grind only (ej, var_ok) in
+                ap (spec_split_rem (suc slots)) ej ∙ grind only (var_ok2, c1, c2, tk, dr, ih))))
+
+pub split_join_roundtrip :
+    (frames : List (List ℕ)) (joined : List ℕ)
+    → spec_join frames ≡ some joined
+    → spec_split joined ≡ some frames
+split_join_roundtrip frames joined hit =
+    by_bool (ltb 4096 (length frames))
+      (λ hb. absurd (grind only (hb, hit)))
+      (λ hb. split_join_frames 4096 frames joined (grind auto) (grind only (hb, hit)))
+
+abbrev pub spec_decompress_payload :
+    (max_decompressed : ℕ) → List ℕ → Option Compression → Option (List ℕ)
+spec_decompress_payload max_decompressed batch comp_opt =
+    elim comp_opt [
+      | none ↦ some batch
+      | some comp ↦
+          elim batch [
+            | [] ↦ none
+            | h ∷ payload ↦
+                cond (eqb h 255)
+                  (some payload)
+                  (cond (eqb h 0)
+                    (elim comp.algorithm [
+                      | CompressionAlgorithm.Zlib ↦
+                          elim (raw_inflate_full payload) [
+                            | none ↦ none
+                            | some out ↦ cond (leb (length out) max_decompressed) (some out) none
+                          ]
+                      | CompressionAlgorithm.Snappy ↦ none
+                      | CompressionAlgorithm.None ↦ none
+                    ])
+                    (cond (eqb h 1)
+                      (elim comp.algorithm [
+                        | CompressionAlgorithm.Zlib ↦ none
+                        | CompressionAlgorithm.Snappy ↦
+                            elim (snappy_decode payload) [
+                              | none ↦ none
+                              | some out ↦ cond (leb (length out) max_decompressed) (some out) none
+                            ]
+                        | CompressionAlgorithm.None ↦ none
+                      ])
+                      none))
+          ]
+    ]
+
+abbrev pub spec_decode_batch :
+    (max_decompressed : ℕ) → List ℕ → Option Compression → Option (List (List ℕ))
+spec_decode_batch max_decompressed batch compression =
+    elim (spec_decompress_payload max_decompressed batch compression) [
+      | none ↦ none
+      | some payload ↦ spec_split payload
+    ]
+
+by_compression_algo {ℓ} :
+    {P : Type ℓ} (a : CompressionAlgorithm)
+    → (a ≡ CompressionAlgorithm.Zlib → P)
+    → (a ≡ CompressionAlgorithm.Snappy → P)
+    → (a ≡ CompressionAlgorithm.None → P)
+    → P
+by_compression_algo CompressionAlgorithm.Zlib fz _ _ = fz refl
+by_compression_algo CompressionAlgorithm.Snappy _ fs _ = fs refl
+by_compression_algo CompressionAlgorithm.None _ _ fn = fn refl
+
+pub can_pass_through_sound :
+    (max_decompressed : ℕ) (batch : List ℕ) (src dst : Option Compression) (frames : List (List ℕ))
+    → spec_can_pass_through batch src dst ≡ true
+    → spec_decode_batch max_decompressed batch src ≡ some frames
+    → spec_decode_batch max_decompressed batch dst ≡ some frames
+can_pass_through_sound _ [] _ _ _ ok _ = absurd (grind auto)
+can_pass_through_sound _ (_ ∷ _) none _ _ ok _ = absurd (grind only ok)
+can_pass_through_sound _ (_ ∷ _) (some _) none _ ok _ = absurd (grind only ok)
+can_pass_through_sound max_decompressed (h ∷ payload) (some src) (some dst) frames ok dec =
+    by_bool (eqb h 255)
+      (λ h255. grind only (h255, dec))
+      (λ h255.
+        by_bool (eqb h 0)
+          (λ h0.
+            by_compression_algo dst.algorithm
+              (λ dz.
+                by_compression_algo src.algorithm
+                  (λ sz. grind only (h255, h0, dz, sz, dec))
+                  (λ ss. absurd (grind only (h255, h0, ss, dec)))
+                  (λ sn. absurd (grind only (h255, h0, sn, dec))))
+              (λ ds. absurd (grind only (h255, h0, ds, ok)))
+              (λ dn. absurd (grind only (h255, h0, dn, ok))))
+          (λ h0.
+            by_bool (eqb h 1)
+              (λ h1.
+                by_compression_algo dst.algorithm
+                  (λ dz. absurd (grind only (h255, h0, h1, dz, ok)))
+                  (λ ds.
+                    by_compression_algo src.algorithm
+                      (λ sz. absurd (grind only (h255, h0, h1, sz, dec)))
+                      (λ ss. grind only (h255, h0, h1, ds, ss, dec))
+                      (λ sn. absurd (grind only (h255, h0, h1, sn, dec))))
+                  (λ dn. absurd (grind only (h255, h0, h1, dn, ok))))
+              (λ h1. absurd (grind only (h255, h0, h1, ok)))))
+
+abbrev pub BatchEncodeSpec :
+    (frames : List (List ℕ)) (compression : Option Compression)
+    → Result (List ℕ) CompressionError → Type 0
+BatchEncodeSpec frames none (Ok batch) =
+    (spec_join frames ≡ some batch)
+    × (spec_decode_batch 67108864 batch none ≡ some frames)
+BatchEncodeSpec frames (some comp) (Ok batch) =
+    (joined : List ℕ)
+    × (spec_join frames ≡ some joined)
+    × (length joined ≤ 67108864)
+    × (length batch ≤ length joined + 1)
+    × (spec_decode_batch 67108864 batch (some comp) ≡ some frames)
+    × ((length joined < comp.threshold → batch ≡ 255 ∷ joined)
+        × ((comp.level ≡ pos 0 → batch ≡ 255 ∷ joined)
+            × (comp.algorithm ≡ CompressionAlgorithm.None → batch ≡ 255 ∷ joined)))
+BatchEncodeSpec frames none (Err _) =
+    spec_join frames ≡ none
+BatchEncodeSpec frames (some _) (Err _) =
+    (spec_join frames ≡ none)
+    ⊎ ((joined : List ℕ) × (spec_join frames ≡ some joined) × (67108864 < length joined))
+
+pub spec_join_frames_nil :
+    (rem : List (List ℕ)) → length rem < 1 → spec_join_frames rem ≡ some []
+unfolding spec_join_frames
+spec_join_frames_nil [] _ = refl
+spec_join_frames_nil (_ ∷ _) lt1 = absurd (omega lengths)
+
+pub spec_join_frames_too_big :
+    (rem rest : List (List ℕ)) (f : List ℕ)
+    → rem ≡ f ∷ rest
+    → 67108864 < length f
+    → spec_join_frames rem ≡ none
+unfolding spec_join_frames
+spec_join_frames_too_big rem rest f eq_rem gt =
+    ap spec_join_frames eq_rem ∙ grind auto
+
+pub spec_join_frames_step :
+    (rem rest : List (List ℕ)) (f out : List ℕ)
+    → rem ≡ f ∷ rest
+    → length f ≤ 67108864
+    → prepend_opt ((out ++ encode_uvarint32 (length f)) ++ f) (spec_join_frames rest)
+      ≡ prepend_opt out (spec_join_frames rem)
+unfolding spec_join_frames
+spec_join_frames_step rem rest f out eq_rem fits =
+    let hok : ltb 67108864 (length f) ≡ false = grind auto in
+    by_opt (spec_join_frames rest)
+      (λ en.
+        let mid :
+            prepend_opt ((out ++ encode_uvarint32 (length f)) ++ f) (spec_join_frames rest)
+            ≡ prepend_opt out (spec_join_frames (f ∷ rest)) =
+            grind only (hok, en) in
+        mid ∙ sym (ap (λ r. prepend_opt out (spec_join_frames r)) eq_rem))
+      (λ tail et.
+        let mid :
+            prepend_opt ((out ++ encode_uvarint32 (length f)) ++ f) (spec_join_frames rest)
+            ≡ prepend_opt out (spec_join_frames (f ∷ rest)) =
+            grind only (hok, et, append_assoc) in
+        mid ∙ sym (ap (λ r. prepend_opt out (spec_join_frames r)) eq_rem))
+
+pub spec_split_rem_nil :
+    (slots : ℕ) (rem : List ℕ) → eqb (length rem) 0 ≡ true → spec_split_rem slots rem ≡ some []
+unfolding spec_split_rem
+spec_split_rem_nil _ [] _ = refl
+spec_split_rem_nil _ (_ ∷ _) ez = absurd (grind (auto, lengths))
+
+pub spec_split_rem_full :
+    (rem : List ℕ) → eqb (length rem) 0 ≡ false → spec_split_rem 0 rem ≡ none
+unfolding spec_split_rem
+spec_split_rem_full [] nez = absurd (grind (auto, lengths))
+spec_split_rem_full (_ ∷ _) _ = refl
+
+pub spec_split_rem_bad_varint :
+    (used : ℕ) (rem : List ℕ)
+    → used < 4096
+    → eqb (length rem) 0 ≡ false
+    → decode_uvarint32 rem ≡ none
+    → spec_split_rem (4096 - used) rem ≡ none
+unfolding spec_split_rem
+spec_split_rem_bad_varint _ [] _ nez _ = absurd (grind (auto, lengths))
+spec_split_rem_bad_varint used (b ∷ bs) lt4 _ miss =
+    let slot_eq : 4096 - used ≡ suc (4096 - (used + 1)) = omega in
+    ap (λ s. spec_split_rem s (b ∷ bs)) slot_eq ∙ grind only miss
+
+pub spec_split_rem_too_big :
+    (used flen : ℕ) (rem after : List ℕ)
+    → used < 4096
+    → eqb (length rem) 0 ≡ false
+    → decode_uvarint32 rem ≡ some (flen, after)
+    → 67108864 < flen
+    → spec_split_rem (4096 - used) rem ≡ none
+unfolding spec_split_rem
+spec_split_rem_too_big _ _ [] _ _ nez _ _ = absurd (grind (auto, lengths))
+spec_split_rem_too_big used flen (b ∷ bs) after lt4 _ hit gt =
+    let slot_eq : 4096 - used ≡ suc (4096 - (used + 1)) = omega in
+    let c1 : ltb 67108864 flen ≡ true = grind auto in
+    ap (λ s. spec_split_rem s (b ∷ bs)) slot_eq ∙ grind only (hit, c1)
+
+pub spec_split_rem_trunc :
+    (used flen : ℕ) (rem after : List ℕ)
+    → used < 4096
+    → eqb (length rem) 0 ≡ false
+    → decode_uvarint32 rem ≡ some (flen, after)
+    → flen ≤ 67108864
+    → length after < flen
+    → spec_split_rem (4096 - used) rem ≡ none
+unfolding spec_split_rem
+spec_split_rem_trunc _ _ [] _ _ nez _ _ _ = absurd (grind (auto, lengths))
+spec_split_rem_trunc used flen (b ∷ bs) after lt4 _ hit fits trunc =
+    let slot_eq : 4096 - used ≡ suc (4096 - (used + 1)) = omega in
+    let c1 : ltb 67108864 flen ≡ false = grind auto in
+    let c2 : ltb (length after) flen ≡ true = grind auto in
+    ap (λ s. spec_split_rem s (b ∷ bs)) slot_eq ∙ grind only (hit, c1, c2)
+
+pub spec_split_rem_step :
+    (frames : List (List ℕ)) (flen : ℕ) (rem after : List ℕ)
+    → length frames < 4096
+    → eqb (length rem) 0 ≡ false
+    → decode_uvarint32 rem ≡ some (flen, after)
+    → flen ≤ 67108864
+    → flen ≤ length after
+    → prepend_frames (frames ++ [ take flen after ])
+        (spec_split_rem (4096 - (length frames + 1)) (drop flen after))
+      ≡ prepend_frames frames (spec_split_rem (4096 - length frames) rem)
+unfolding spec_split_rem
+spec_split_rem_step _ _ [] _ _ nez _ _ _ = absurd (grind (auto, lengths))
+spec_split_rem_step frames flen (b ∷ bs) after lt4 _ hit fits has_bytes =
+    let s = 4096 - (length frames + 1) in
+    let slot_eq : 4096 - length frames ≡ suc s = omega in
+    let c1 : ltb 67108864 flen ≡ false = grind auto in
+    let c2 : ltb (length after) flen ≡ false = grind auto in
+    by_opt (spec_split_rem s (drop flen after))
+      (λ en.
+        let mid :
+            prepend_frames (frames ++ [ take flen after ]) (spec_split_rem s (drop flen after))
+            ≡ prepend_frames frames (spec_split_rem (suc s) (b ∷ bs)) =
+            grind only (hit, c1, c2, en) in
+        mid ∙ sym (ap (λ k. prepend_frames frames (spec_split_rem k (b ∷ bs))) slot_eq))
+      (λ more em.
+        let mid :
+            prepend_frames (frames ++ [ take flen after ]) (spec_split_rem s (drop flen after))
+            ≡ prepend_frames frames (spec_split_rem (suc s) (b ∷ bs)) =
+            grind only (hit, c1, c2, em, append_assoc) in
+        mid ∙ sym (ap (λ k. prepend_frames frames (spec_split_rem k (b ∷ bs))) slot_eq))

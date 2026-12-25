@@ -1,0 +1,74 @@
+#![targets("x86_64-linux")]
+#![total]
+
+pub mod aes_gcm;
+pub mod base64;
+pub mod bigint;
+pub mod curve;
+pub mod der;
+pub mod drbg;
+pub mod ecdsa;
+pub mod hmac;
+pub mod jwk;
+pub mod md5;
+pub mod rsa;
+pub mod sha256;
+pub mod sha512;
+pub mod uuid;
+pub mod x25519;
+pub mod x509;
+
+pub use aes_gcm::{
+    Aes128GcmKey, aes128_encrypt_block, aes128_expand_key, aes128_gcm_open, aes128_gcm_roundtrip,
+    aes128_gcm_seal,
+};
+pub use base64::{
+    decode_standard, decode_url_safe, encode_standard, encode_url_safe_no_pad,
+};
+pub use bigint::{Fe256, Fe384, U256, U384};
+pub use curve::{
+    Affine256, Affine384, Jac256, Jac384, is_on_p256, is_on_p384, p256_b, p256_base_mul,
+    p256_double_scalar_mul, p256_gx, p256_gy, p256_n, p256_p, p256_scalar_mul, p384_b,
+    p384_base_mul, p384_double_scalar_mul, p384_gx, p384_gy, p384_n, p384_p, p384_scalar_mul,
+};
+pub use der::{
+    DerElem, P256_SPKI_HEADER, P384_SPKI_HEADER, TAG_BIT_STRING, TAG_INTEGER, TAG_OCTET_STRING,
+    TAG_OID, TAG_SEQUENCE, decode_p256_spki_base64, decode_p256_spki_der, decode_p384_spki_base64,
+    decode_p384_spki_der, ecdsa_p256_der_to_raw, ecdsa_p256_raw_to_der, ecdsa_p384_der_to_raw,
+    ecdsa_p384_raw_to_der, encode_p256_spki_base64, encode_p256_spki_der, encode_p384_spki_base64,
+    encode_p384_spki_der, parse_der_exact, parse_der_length, parse_der_sequence_exact,
+    read_der_bit_string_zero_unused, read_der_octet_string, read_der_oid,
+    read_der_positive_integer, read_der_sequence, read_der_tagged, read_der_tlv,
+};
+pub use drbg::{DRBG_MAX_REQUEST, DRBG_RESEED_INTERVAL, DRBG_SEED_LEN, Drbg};
+pub use ecdsa::{
+    P256SigningKey, P256VerifyingKey, P384SigningKey, P384VerifyingKey, sign_es256,
+    sign_es256_with_nonce, sign_es384, sign_es384_with_nonce, verify_es256, verify_es256_der,
+    verify_es384, verify_es384_der,
+};
+pub use hmac::{
+    hkdf_expand_sha256, hkdf_extract_sha256, hmac_sha256, hmac_sha384,
+};
+pub use jwk::{
+    Curve, PublicKey, parse_discovery_auth_uri, parse_jwks, parse_openid_config,
+};
+pub use md5::md5;
+pub use rsa::{
+    BigUint, DIGEST_INFO_SHA256, DIGEST_INFO_SHA384, DIGEST_INFO_SHA512, MAX_RSA_BYTES,
+    MAX_RSA_LIMBS, RsaHashAlg, RsaPssAlg, rsa_sign_pss_sha256, rsa_verify_pkcs1_v15,
+    rsa_verify_pss, strip_leading_zeros,
+};
+pub use sha256::sha256;
+pub use sha512::{sha384, sha512};
+pub use uuid::{
+    Uuid, UuidUtils, generate_offline_player_uuid, generate_xuid_player_uuid,
+    name_uuid_from_bytes, parse_uuid,
+};
+pub use x25519::{
+    Fe25519, X25519_BASEPOINT, clamp_scalar, x25519, x25519_base, x25519_is_zero,
+};
+pub use x509::{
+    CertPublicKey, CertSigAlg, TrustAnchor, X509Certificate, X509Error, cert_matches_hostname,
+    hostname_matches_pattern, parse_spki, parse_x509_der, trust_anchor_from_cert_der,
+    verify_cert_chain, verify_cert_signature,
+};

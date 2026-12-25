@@ -1,0 +1,111 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+use Rattle.endgate_control.crate.given as given
+from RattleGenerated.Prelude use length, ◌-◌, ◌≤◌
+
+abbrev pub auth-ct_eq_32 {𝓁} : given.auth-ct_eq_32-given {𝓁, _}
+auth-ct_eq_32 = record {
+  ct_loop = λ now. now.i ≤ 32;
+  ct_loop-measure = λ now. 32 - now.i;
+}
+
+abbrev pub msg-write_str_vec {𝓁} : given.msg-write_str_vec-given {𝓁, _}
+msg-write_str_vec = record {
+  wsv = λ now. (now.i ≤ now.n) × (now.n ≤ length now.args.items.now);
+  wsv-measure = λ now. now.n - now.i;
+}
+
+abbrev pub msg-read_str_vec {𝓁} : given.msg-read_str_vec-given {𝓁, _}
+msg-read_str_vec = record {
+  rsv = λ now. now.i ≤ now.count;
+  rsv-measure = λ now. now.count - now.i;
+}
+
+abbrev pub msg-impl-PluginMetaMsg-write_to {𝓁} : given.msg-impl-PluginMetaMsg-write_to-given {𝓁, _}
+msg-impl-PluginMetaMsg-write_to = record {
+  wdep = λ now. (now.i ≤ now.dn) × (now.dn ≤ length now.args.self.now.dependencies);
+  wdep-measure = λ now. now.dn - now.i;
+}
+
+abbrev pub msg-impl-PluginMetaMsg-read_from {𝓁} : given.msg-impl-PluginMetaMsg-read_from-given {𝓁, _}
+msg-impl-PluginMetaMsg-read_from = record {
+  rdep = λ now. now.i ≤ now.count;
+  rdep-measure = λ now. now.count - now.i;
+}
+
+abbrev pub msg-encode_plugin_meta_list {𝓁} : given.msg-encode_plugin_meta_list-given {𝓁, _}
+msg-encode_plugin_meta_list = record {
+  wpml = λ now. (now.i ≤ now.n) × (now.n ≤ length now.args.items.now);
+  wpml-measure = λ now. now.n - now.i;
+}
+
+abbrev pub msg-impl-SubscribeEventsMsg-encode {𝓁} : given.msg-impl-SubscribeEventsMsg-encode-given {𝓁, _}
+msg-impl-SubscribeEventsMsg-encode = record {
+  wsub = λ now. (now.i ≤ now.n) × (now.n ≤ length now.args.self.now.entries);
+  wsub-measure = λ now. now.n - now.i;
+}
+
+abbrev pub msg-impl-SubscribeEventsMsg-decode {𝓁} : given.msg-impl-SubscribeEventsMsg-decode-given {𝓁, _}
+msg-impl-SubscribeEventsMsg-decode = record {
+  rsub = λ now. now.i ≤ now.count;
+  rsub-measure = λ now. now.count - now.i;
+}
+
+abbrev pub msg-impl-RegisterCommandMsg-encode {𝓁} : given.msg-impl-RegisterCommandMsg-encode-given {𝓁, _}
+msg-impl-RegisterCommandMsg-encode = record {
+  wco = λ now. (now.oi ≤ now.on) × (now.on ≤ length now.args.self.now.overloads);
+  wco-measure = λ now. now.on - now.oi;
+  wcp = λ now. (now.pi ≤ now.pn) × (now.pn ≤ length now.params.now);
+  wcp-measure = λ now. now.pn - now.pi;
+}
+
+abbrev pub msg-impl-RegisterCommandMsg-decode {𝓁} : given.msg-impl-RegisterCommandMsg-decode-given {𝓁, _}
+msg-impl-RegisterCommandMsg-decode = record {
+  rco = λ now. now.oi ≤ now.ocount;
+  rco-measure = λ now. now.ocount - now.oi;
+  rcp = λ now. now.pi ≤ now.pcount;
+  rcp-measure = λ now. now.pcount - now.pi;
+}
+
+abbrev pub msg-encode_player_list {𝓁} : given.msg-encode_player_list-given {𝓁, _}
+msg-encode_player_list = record {
+  wpl = λ now. (now.i ≤ now.n) × (now.n ≤ length now.args.players.now);
+  wpl-measure = λ now. now.n - now.i;
+}
+
+abbrev pub msg-impl-ServerSnapshotMsg-write_to {𝓁} : given.msg-impl-ServerSnapshotMsg-write_to-given {𝓁, _}
+msg-impl-ServerSnapshotMsg-write_to = record {
+  wsp = λ now. (now.i ≤ now.n) × (now.n ≤ length now.args.self.now.players);
+  wsp-measure = λ now. now.n - now.i;
+}
+
+abbrev pub msg-encode_server_list {𝓁} : given.msg-encode_server_list-given {𝓁, _}
+msg-encode_server_list = record {
+  wsl = λ now. (now.i ≤ now.n) × (now.n ≤ length now.args.servers.now);
+  wsl-measure = λ now. now.n - now.i;
+}
+
+abbrev pub msg-impl-EventDecisionMsg-decode {𝓁} : given.msg-impl-EventDecisionMsg-decode-given {𝓁, _}
+msg-impl-EventDecisionMsg-decode = record {
+  rperm = λ now. now.i ≤ now.count;
+  rperm-measure = λ now. now.count - now.i;
+}
+
+abbrev pub msg-write_pack_vec {𝓁} : given.msg-write_pack_vec-given {𝓁, _}
+msg-write_pack_vec = record {
+  wpv = λ now. (now.i ≤ now.n) × (now.n ≤ length now.args.items.now);
+  wpv-measure = λ now. now.n - now.i;
+}
+
+abbrev pub msg-read_pack_vec {𝓁} : given.msg-read_pack_vec-given {𝓁, _}
+msg-read_pack_vec = record {
+  rpv = λ now. now.i ≤ now.count;
+  rpv-measure = λ now. now.count - now.i;
+}
+
+abbrev pub msg-impl-PackCatalogResp-encode {𝓁} : given.msg-impl-PackCatalogResp-encode-given {𝓁, _}
+msg-impl-PackCatalogResp-encode = record {
+  wspv = λ now. (now.i ≤ now.sn) × (now.sn ≤ length now.args.self.now.server_packs);
+  wspv-measure = λ now. now.sn - now.i;
+}

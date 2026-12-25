@@ -1,0 +1,242 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.endgate_auth.specs.Binding use binding_ok
+use Rattle.endgate_session.crate.given as given
+use Rattle.endgate_session.specs as specs
+from Rattle.endgate_session.types use player-OnlineData as OnlineDataV
+from RattleGenerated.Prelude use drop, length, ◌+◌, ◌-◌, ◌≡◌, ◌≤◌
+from std.Bool use true
+
+abbrev OnlineDataInv : OnlineDataV → Type 0
+OnlineDataInv p =
+    (binding_ok p.offer p.profile.client_key p.profile.xuid p.profile.cpk ≡ true)
+    × (p.pending_len ≤ 65536)
+    × (p.pending_len ≡ specs.sum_lengths p.pending_bytes)
+
+abbrev pub backend_login-build_modern_forwarding_token {𝓁} : given.backend_login-build_modern_forwarding_token-given {𝓁, _}
+backend_login-build_modern_forwarding_token = record {
+  id_cp = λ now. now.i ≤ length now.orig_id.now;
+  id_cp-measure = λ now. length now.orig_id - now.i;
+}
+
+abbrev pub backend_login-build_backend_login_request_with_forwarding {𝓁} : given.backend_login-build_backend_login_request_with_forwarding-given {𝓁, _}
+backend_login-build_backend_login_request_with_forwarding = record {
+  cd_cp = λ now. now.i ≤ length now.orig_cd.now;
+  cd_cp-measure = λ now. length now.orig_cd - now.i;
+}
+
+abbrev pub playerlist-impl-PlayerList-contains {𝓁} : given.playerlist-impl-PlayerList-contains-given {𝓁, _}
+playerlist-impl-PlayerList-contains = record {
+  pl_c = λ now. now.i ≤ length now.args.self.now.entries;
+  pl_c-measure = λ now. length now.args.self.entries - now.i;
+}
+
+abbrev pub playerlist-impl-PlayerList-remove_one {𝓁} : given.playerlist-impl-PlayerList-remove_one-given {𝓁, _}
+playerlist-impl-PlayerList-remove_one = record {
+  pl_r2 = λ now. now.j ≤ length now.self.old.entries;
+  pl_r2-measure = λ now. length now.self.entries - now.j;
+}
+
+abbrev pub player-impl-OnlineData-check_registry {𝓁} : given.player-impl-OnlineData-check_registry-given {𝓁, _}
+player-impl-OnlineData-check_registry = record {
+  ck_reg = λ now. now.i ≤ length now.self.old.registries;
+  ck_reg-measure = λ now. length now.self.registries - now.i;
+}
+
+abbrev pub player-impl-OnlineData-check_resource_packs {𝓁} : given.player-impl-OnlineData-check_resource_packs-given {𝓁, _}
+player-impl-OnlineData-check_resource_packs = record {
+  rp_sv = λ now. now.i ≤ length now.args.incoming.now;
+  rp_sv-measure = λ now. length now.args.incoming - now.i;
+  rp_eq = λ now. now.i ≤ length now.saved.now;
+  rp_eq-measure = λ now. length now.saved - now.i;
+}
+
+abbrev pub world-push_unique_i64 {𝓁} : given.world-push_unique_i64-given {𝓁, _}
+world-push_unique_i64 = record {
+  w_pu64 = λ now. now.i ≤ length now.v.old;
+  w_pu64-measure = λ now. length now.v - now.i;
+}
+
+abbrev pub world-remove_i64 {𝓁} : given.world-remove_i64-given {𝓁, _}
+world-remove_i64 = record {
+  w_rm64 = λ now. now.i ≤ length now.v.old;
+  w_rm64-measure = λ now. length now.v - now.i;
+}
+
+abbrev pub world-push_unique_u64 {𝓁} : given.world-push_unique_u64-given {𝓁, _}
+world-push_unique_u64 = record {
+  w_pu64u = λ now. now.i ≤ length now.v.old;
+  w_pu64u-measure = λ now. length now.v - now.i;
+}
+
+abbrev pub world-remove_u64 {𝓁} : given.world-remove_u64-given {𝓁, _}
+world-remove_u64 = record {
+  w_rm64u = λ now. now.i ≤ length now.v.old;
+  w_rm64u-measure = λ now. length now.v - now.i;
+}
+
+abbrev pub world-push_unique_i32 {𝓁} : given.world-push_unique_i32-given {𝓁, _}
+world-push_unique_i32 = record {
+  w_pu32 = λ now. now.i ≤ length now.v.old;
+  w_pu32-measure = λ now. length now.v - now.i;
+}
+
+abbrev pub world-remove_i32 {𝓁} : given.world-remove_i32-given {𝓁, _}
+world-remove_i32 = record {
+  w_rm32 = λ now. now.i ≤ length now.v.old;
+  w_rm32-measure = λ now. length now.v - now.i;
+}
+
+abbrev pub world-push_unique_pair_i64 {𝓁} : given.world-push_unique_pair_i64-given {𝓁, _}
+world-push_unique_pair_i64 = record {
+  w_pup64 = λ now. now.i ≤ length now.v.old;
+  w_pup64-measure = λ now. length now.v - now.i;
+}
+
+abbrev pub world-push_unique_pair_i32 {𝓁} : given.world-push_unique_pair_i32-given {𝓁, _}
+world-push_unique_pair_i32 = record {
+  w_pup32 = λ now. now.i ≤ length now.v.old;
+  w_pup32-measure = λ now. length now.v - now.i;
+}
+
+abbrev pub world-push_unique_bstr {𝓁} : given.world-push_unique_bstr-given {𝓁, _}
+world-push_unique_bstr = record {
+  w_pubs = λ now. now.i ≤ length now.v.old;
+  w_pubs-measure = λ now. length now.v - now.i;
+}
+
+abbrev pub world-impl-WorldState-prune {𝓁} : given.world-impl-WorldState-prune-given {𝓁, _}
+world-impl-WorldState-prune = record {
+  w_pr_ch = λ now. now.i ≤ length now.self.old.chunks;
+  w_pr_ch-measure = λ now. length now.self.chunks - now.i;
+}
+
+abbrev pub world-impl-WorldState-track {𝓁} : given.world-impl-WorldState-track-given {𝓁, _}
+world-impl-WorldState-track = record {
+  w_rm_lk = λ now. now.i ≤ length now.self.old.links;
+  w_rm_lk-measure = λ now. length now.self.links - now.i;
+  w_rm_sl = λ now. now.i ≤ length now.self.old.links;
+  w_rm_sl-measure = λ now. length now.self.links - now.i;
+  w_rs_o = λ now. now.i ≤ length now.self.old.scores;
+  w_rs_o-measure = λ now. length now.self.scores - now.i;
+  w_ro_o = λ now. now.j ≤ length now.self.old.objectives;
+  w_ro_o-measure = λ now. length now.self.objectives - now.j;
+  w_ss_l = λ now. now.i ≤ length now.entries.now;
+  w_ss_l-measure = λ now. length now.entries - now.i;
+  w_ss_r = λ now. now.j ≤ length now.self.old.scores;
+  w_ss_r-measure = λ now. length now.self.scores - now.j;
+  w_ss_p = λ now. now.j ≤ length now.self.old.scores;
+  w_ss_p-measure = λ now. length now.self.scores - now.j;
+  w_ps_l = λ now. now.i ≤ length now.changes.now;
+  w_ps_l-measure = λ now. length now.changes - now.i;
+}
+
+abbrev pub world-build_take_back_frames {𝓁} : given.world-build_take_back_frames-given {𝓁, _}
+world-build_take_back_frames = record {
+  tb_lk = λ now. now.i ≤ length now.args.state.now.links;
+  tb_lk-measure = λ now. length now.args.state.links - now.i;
+  tb_ac = λ now. now.i ≤ length now.args.state.now.actors;
+  tb_ac-measure = λ now. length now.args.state.actors - now.i;
+  tb_bb = λ now. now.i ≤ length now.args.state.now.boss_bars;
+  tb_bb-measure = λ now. length now.args.state.boss_bars - now.i;
+  tb_ob = λ now. now.i ≤ length now.args.state.now.objectives;
+  tb_ob-measure = λ now. length now.args.state.objectives - now.i;
+  tb_ef = λ now. now.i ≤ length now.args.state.now.effects;
+  tb_ef-measure = λ now. length now.args.state.effects - now.i;
+}
+
+abbrev pub world-build_clear_chunks_frames {𝓁} : given.world-build_clear_chunks_frames-given {𝓁, _}
+world-build_clear_chunks_frames = record {
+  cc_bm = λ now. now.s ≤ now.sections;
+  cc_bm-measure = λ now. now.sections - now.s;
+  cc_ch = λ now. now.i ≤ length now.args.state.now.chunks;
+  cc_ch-measure = λ now. length now.args.state.chunks - now.i;
+}
+
+abbrev pub client_in-deliver_client_frames {𝓁} : given.client_in-deliver_client_frames-given {𝓁, _}
+client_in-deliver_client_frames = record {
+  buf_f = λ now. now.i ≤ length now.args.frames;
+  buf_f-measure = λ now. length now.args.frames - now.i;
+}
+
+abbrev pub backend_in-promote_switch_start_game {𝓁} : given.backend_in-promote_switch_start_game-given {𝓁, _}
+backend_in-promote_switch_start_game = record {
+  sw_tb = λ now. now.i ≤ length now.tb;
+  sw_tb-measure = λ now. length now.tb - now.i;
+  sw_cc = λ now. now.j ≤ length now.cc;
+  sw_cc-measure = λ now. length now.cc - now.j;
+  sw_pw = λ now. now.k ≤ length now.pw;
+  sw_pw-measure = λ now. length now.pw - now.k;
+  sw_rp = λ now. now.r ≤ length now.replay;
+  sw_rp-measure = λ now. length now.replay - now.r;
+}
+
+abbrev pub backend_in-impl-CommandInjectCache-lookup_or_inject {𝓁} : given.backend_in-impl-CommandInjectCache-lookup_or_inject-given {𝓁, _}
+backend_in-impl-CommandInjectCache-lookup_or_inject = record {
+  cc_f = λ now. now.i ≤ length now.self.old.entries;
+  cc_f-measure = λ now. length now.self.entries - now.i;
+}
+
+abbrev pub backend_in-on_leg_batch_with_link {𝓁} : given.backend_in-on_leg_batch_with_link-given {𝓁, _}
+backend_in-on_leg_batch_with_link = record {
+  be_fr = λ now. (now.fi ≤ length now.frames) × OnlineDataInv now.p.old;
+  be_fr-measure = λ now. length now.frames - now.fi;
+}
+
+abbrev pub player-pending_hooks_earliest_deadline {𝓁} : given.player-pending_hooks_earliest_deadline-given {𝓁, _}
+player-pending_hooks_earliest_deadline = record {
+  ph_dl = λ now.
+    (now.i ≤ length now.args.hooks.now)
+    × (specs.pending_hooks_deadline_acc now.acc (drop now.i now.args.hooks.now)
+       ≡ specs.pending_hooks_deadline now.args.hooks.now);
+  ph_dl-measure = λ now. length now.args.hooks - now.i;
+}
+
+abbrev pub joined-str_slice_eq {𝓁} : given.joined-str_slice_eq-given {𝓁, _}
+joined-str_slice_eq = record {
+  sse_l = λ now. now.i ≤ length now.args.a.now;
+  sse_l-measure = λ now. length now.args.a - now.i;
+}
+
+abbrev pub player-pack_plans_equal {𝓁} : given.player-pack_plans_equal-given {𝓁, _}
+player-pack_plans_equal = record {
+  ppe_l = λ now. now.i ≤ length now.args.a.now;
+  ppe_l-measure = λ now. length now.args.a - now.i;
+}
+
+abbrev pub login-encode_plan_packs_info {𝓁} : given.login-encode_plan_packs_info-given {𝓁, _}
+login-encode_plan_packs_info = record {
+  eppi_l = λ now. now.i ≤ length now.args.plan.now;
+  eppi_l-measure = λ now. length now.args.plan - now.i;
+}
+
+abbrev pub login-find_plan_entry {𝓁} : given.login-find_plan_entry-given {𝓁, _}
+login-find_plan_entry = record {
+  fpe_s = λ now. now.i ≤ length now.b.now;
+  fpe_s-measure = λ now. length now.b - now.i;
+  fpe_uv = λ now. now.j ≤ length now.args.plan.now;
+  fpe_uv-measure = λ now. length now.args.plan - now.j;
+  fpe_u = λ now. now.k ≤ length now.args.plan.now;
+  fpe_u-measure = λ now. length now.args.plan - now.k;
+}
+
+abbrev pub login-on_proxy_packs_batch {𝓁} : given.login-on_proxy_packs_batch-given {𝓁, _}
+login-on_proxy_packs_batch = record {
+  rpb_f = λ now. now.fi ≤ length now.args.frames.now;
+  rpb_f-measure = λ now. length now.args.frames - now.fi;
+  rpb_dl = λ now. now.di ≤ length now.req_ids;
+  rpb_dl-measure = λ now. length now.req_ids - now.di;
+}
+
+abbrev pub backend_in-pack_refs_to_plan_entries {𝓁} : given.backend_in-pack_refs_to_plan_entries-given {𝓁, _}
+backend_in-pack_refs_to_plan_entries = record {
+  prtp_l = λ now. now.i ≤ length now.args.packs.now;
+  prtp_l-measure = λ now. length now.args.packs - now.i;
+}
+
+abbrev pub backend_in-plan_to_stack_triples {𝓁} : given.backend_in-plan_to_stack_triples-given {𝓁, _}
+backend_in-plan_to_stack_triples = record {
+  ptst_l = λ now. now.i ≤ length now.args.plan.now;
+  ptst_l-measure = λ now. length now.args.plan - now.i;
+}

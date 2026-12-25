@@ -1,0 +1,82 @@
+use crate::jwks::JwksSnapshot;
+use crate::jwt::JsonWebToken;
+use crate::token::{AuthReject, GameServerToken, is_for_multiplayer};
+use endgate_crypto::PublicKey;
+
+ghost { from Rattle.endgate_auth.types use online-OnlineVerdict as OnlineVerdict };
+
+pub const NBF_SKEW_S: i64 = 60;
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub enum OnlineVerdict {
+    Accept(GameServerToken),
+    Reject(AuthReject),
+    NeedKeys,
+}
+
+pub fn lookup_kid<'a>(keys: &'a [(String, PublicKey)], kid: &str) -> Option<&'a PublicKey>
+    ensures {
+        elim result [
+          | Some pk ↦ specs.lookup_kid kid.now keys.now ≡ Some pk.now
+          | None ↦ specs.lookup_kid kid.now keys.now ≡ None
+        ]
+    }
+{
+    let mut i: usize = 0;
+    'lk_kid: while i < keys.len() {
+        if keys[i].0.as_str() == kid {
+            return Some(&keys[i].1);
+        }
+        i += 1;
+    }
+    None
+}
+
+pub fn verify_online_token(
+    token: &JsonWebToken,
+    keys: &JwksSnapshot,
+    now_unix: i64,
+) -> OnlineVerdict
+    ensures accepted {
+        (t : _) → result ≡ OnlineVerdict.Accept t →
+        specs.OnlineValid token.now keys.now (specs.sat_add_i64 now_unix keys.now.clock_offset_s)
+    }
+    ensures need_keys {
+        result ≡ OnlineVerdict.NeedKeys → specs.kid_absent token.now keys.now
+    }
+{
+    let now = now_unix.saturating_add(keys.clock_offset_s);
+    if keys.keys.is_empty() {
+        return OnlineVerdict::Reject(AuthReject::HostWithoutKeys);
+    }
+    let Some(pk) = lookup_kid(keys.keys.as_slice(), token.key_id()) else {
+        return OnlineVerdict::NeedKeys;
+    };
+    if !pk.verify(token.algorithm(), token.signing_input(), token.signature()) {
+        return OnlineVerdict::Reject(AuthReject::NotAuthenticated);
+    }
+    let Some(exp_val) = token.claims().get("exp") else {
+        return OnlineVerdict::Reject(AuthReject::NotAuthenticated);
+    };
+    let Some(expiry) = exp_val.as_i64() else {
+        return OnlineVerdict::Reject(AuthReject::NotAuthenticated);
+    };
+    if now >= expiry {
+        return OnlineVerdict::Reject(AuthReject::ExpiredToken);
+    }
+    let now_skew = now.saturating_add(NBF_SKEW_S);
+    if let Some(nbf_val) = token.claims().get("nbf") {
+        if let Some(nbf) = nbf_val.as_i64() {
+            if now_skew < nbf {
+                return OnlineVerdict::Reject(AuthReject::NotYetValid);
+            }
+        }
+    }
+    if !is_for_multiplayer(token) {
+        if token.claim("iss") != keys.issuer.as_str() {
+            return OnlineVerdict::Reject(AuthReject::EnvironmentMismatch);
+        }
+        return OnlineVerdict::Reject(AuthReject::NotAuthenticated);
+    }
+    OnlineVerdict::Accept(GameServerToken::parse(token))
+}

@@ -1,0 +1,369 @@
+use crate::backend::TestBackend;
+use crate::helpers::{
+    build_client_login_for, decode_raw_text, encode_one, fill_det_entropy, make_command_request,
+    make_p384_key, nethernet_post_offer, pump_client_udp, real_unix_i64, real_unix_u64,
+};
+use endgate_formats::{Compression, CompressionAlgorithm, batch};
+use endgate_net::{ConnEvent, Connection, offline_identity};
+use endgate_protocol::{
+    Bytes, Clientbound, CompressionAlgo, PlayStatusCode, ProtocolVersion, RawPacket, clientbound,
+    consts, encode, ids,
+};
+use endgate_shell::{SockAddr, UdpSocketOs, monotonic_now_ns, sockaddr_to_std, std_to_sockaddr};
+use std::thread;
+use std::time::Duration;
+
+pub struct TestClient {
+    pub conn: Connection,
+    pub udp: UdpSocketOs,
+    pub protocol: ProtocolVersion,
+    pub comp: Option<Compression>,
+    pub client_rid: u64,
+    pub client_uid: i64,
+    pub join_frames: Vec<Vec<u8>>,
+    pub inbox: Vec<Vec<u8>>,
+    pub closed: bool,
+}
+
+impl Drop for TestClient {
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+impl TestClient {
+    #[partial]
+    #[unconfined]
+    pub fn connect(
+        proxy_port: u16,
+        name: &str,
+        key_seed: u8,
+        ent_seed: u8,
+        network_id: u64,
+    ) -> Option<TestClient> {
+        Self::connect_with_protocol(
+            proxy_port,
+            name,
+            key_seed,
+            ent_seed,
+            network_id,
+            ProtocolVersion::MAXIMUM_VERSION,
+        )
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn connect_with_protocol(
+        proxy_port: u16,
+        name: &str,
+        key_seed: u8,
+        ent_seed: u8,
+        network_id: u64,
+        v: ProtocolVersion,
+    ) -> Option<TestClient> {
+        let cli_sk = make_p384_key(key_seed)?;
+        let udp = UdpSocketOs::bind(SockAddr::v4([127, 0, 0, 1], 0)).ok()?;
+        let sa = udp.local_addr().ok()?;
+        let cli_addr = sockaddr_to_std(sa);
+        let now_u = real_unix_u64();
+        let now_i = real_unix_i64();
+        let cli_id = offline_identity(&cli_sk, now_i)?;
+        let cli_ent = fill_det_entropy(ent_seed);
+        let (mut conn, offer_sdp) = Connection::offer(cli_addr, &cli_id, &cli_ent, now_u).ok()?;
+        let ans_sdp =
+            nethernet_post_offer("127.0.0.1", proxy_port, network_id, offer_sdp.as_str(), 3000)?;
+        let t0 = monotonic_now_ns() / 1_000_000;
+        if conn.accept_answer(ans_sdp.as_str(), now_i, t0).is_err() {
+            return None;
+        }
+
+        let mut buf = [0u8; 65536];
+        let mut open = false;
+        let mut spins: usize = 0;
+        while spins < 600 && !open {
+            spins += 1;
+            let t = monotonic_now_ns() / 1_000_000;
+            pump_client_udp(&mut conn, &udp, t, &mut buf);
+            while let Some(ev) = conn.poll_event() {
+                if ev == ConnEvent::Open {
+                    open = true;
+                }
+            }
+            let _ = thread::try_sleep(Duration::from_millis(5));
+        }
+        if !open {
+            conn.close();
+            return None;
+        }
+
+        let login_frame = build_client_login_for(v, &cli_sk, name)?;
+        let req_ns = encode::encode_request_network_settings(v, v.get_protocol()).into_vec();
+        let t1 = monotonic_now_ns() / 1_000_000;
+        conn.send(encode_one(req_ns, None), t1);
+
+        let mut comp: Option<Compression> = None;
+        let mut client_rid: u64 = 0;
+        let mut client_uid: i64 = 0;
+        let mut got_start = false;
+        let mut got_spawn = false;
+        let mut join_frames: Vec<Vec<u8>> = Vec::new();
+        let mut extra_inbox: Vec<Vec<u8>> = Vec::new();
+
+        let mut step: usize = 0;
+        while step < 2000 && !got_spawn {
+            step += 1;
+            let t = monotonic_now_ns() / 1_000_000;
+            pump_client_udp(&mut conn, &udp, t, &mut buf);
+            while let Some(ev) = conn.poll_event() {
+                if ev == ConnEvent::Closed {
+                    return None;
+                }
+            }
+            while let Some(batch_bytes) = conn.poll_message() {
+                if let Ok(frames) = batch::decode(batch_bytes.as_slice(), comp) {
+                    let mut fi: usize = 0;
+                    while fi < frames.len() {
+                        let fr = frames[fi].clone();
+                        if !got_spawn {
+                            join_frames.push(fr.clone());
+                        } else {
+                            extra_inbox.push(fr.clone());
+                        }
+                        if let Ok(rp) = RawPacket::parse(v, Bytes::from_vec(fr)) {
+                            match clientbound(v, &rp) {
+                                Some(Ok(Clientbound::NetworkSettings(ns))) => {
+                                    let algo = match ns.algorithm {
+                                        CompressionAlgo::Zlib => CompressionAlgorithm::Zlib,
+                                        CompressionAlgo::Snappy => CompressionAlgorithm::Snappy,
+                                        CompressionAlgo::None => CompressionAlgorithm::None,
+                                    };
+                                    comp = Some(Compression::new(algo, ns.threshold, -1));
+                                    conn.send(encode_one(login_frame.clone(), comp), t);
+                                }
+                                Some(Ok(Clientbound::ServerHandshake(_))) => {
+                                    let c2s =
+                                        encode::encode_client_to_server_handshake(v).into_vec();
+                                    conn.send(encode_one(c2s, comp), t);
+                                }
+                                Some(Ok(Clientbound::StartGame(sg))) => {
+                                    client_rid = sg.runtime_id.0;
+                                    client_uid = sg.entity_id.0;
+                                    got_start = true;
+                                }
+                                Some(Ok(Clientbound::PlayStatus(PlayStatusCode(code))))
+                                    if code == consts::play_status_player_spawn(v) && got_start =>
+                                {
+                                    let init = encode::encode_set_local_player_as_initialized(
+                                        v,
+                                        endgate_protocol::ActorRuntimeID(client_rid),
+                                    )
+                                    .into_vec();
+                                    conn.send(encode_one(init, comp), t);
+                                    got_spawn = true;
+                                }
+                                _ => {}
+                            }
+                        }
+                        fi += 1;
+                    }
+                }
+            }
+            let _ = thread::try_sleep(Duration::from_millis(5));
+        }
+        if !got_spawn {
+            conn.close();
+            return None;
+        }
+        Some(TestClient {
+            conn,
+            udp,
+            protocol: v,
+            comp,
+            client_rid,
+            client_uid,
+            join_frames,
+            inbox: extra_inbox,
+            closed: false,
+        })
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn pump(&mut self) -> bool {
+        let mut buf = [0u8; 65536];
+        let t = monotonic_now_ns() / 1_000_000;
+        pump_client_udp(&mut self.conn, &self.udp, t, &mut buf);
+        while let Some(ev) = self.conn.poll_event() {
+            if ev == ConnEvent::Closed {
+                self.closed = true;
+            }
+        }
+        while let Some(batch_bytes) = self.conn.poll_message() {
+            if let Ok(frames) = batch::decode(batch_bytes.as_slice(), self.comp) {
+                let mut fi: usize = 0;
+                while fi < frames.len() {
+                    self.inbox.push(frames[fi].clone());
+                    fi += 1;
+                }
+            }
+        }
+        !self.closed
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn send_raw(&mut self, frame: Vec<u8>) {
+        let t = monotonic_now_ns() / 1_000_000;
+        self.conn.send(encode_one(frame, self.comp), t);
+        let _ = self.pump();
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn send_wire_batch(&mut self, wire: Vec<u8>) {
+        let t = monotonic_now_ns() / 1_000_000;
+        self.conn.send(wire, t);
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn pump_wire(&mut self) -> (bool, usize, usize) {
+        let mut buf = [0u8; 65536];
+        let t = monotonic_now_ns() / 1_000_000;
+        pump_client_udp(&mut self.conn, &self.udp, t, &mut buf);
+        while let Some(ev) = self.conn.poll_event() {
+            if ev == ConnEvent::Closed {
+                self.closed = true;
+            }
+        }
+        let mut msgs: usize = 0;
+        let mut bytes: usize = 0;
+        while let Some(batch_bytes) = self.conn.poll_message() {
+            msgs = msgs.saturating_add(1);
+            bytes = bytes.saturating_add(batch_bytes.len());
+        }
+        (!self.closed, msgs, bytes)
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn pump_decoded_count(&mut self, sentinel: &[u8]) -> (bool, usize, bool) {
+        let v = self.protocol;
+        let mut buf = [0u8; 65536];
+        let t = monotonic_now_ns() / 1_000_000;
+        pump_client_udp(&mut self.conn, &self.udp, t, &mut buf);
+        while let Some(ev) = self.conn.poll_event() {
+            if ev == ConnEvent::Closed {
+                self.closed = true;
+            }
+        }
+        let mut count: usize = 0;
+        let mut hit = false;
+        while let Some(batch_bytes) = self.conn.poll_message() {
+            if let Ok(frames) = batch::decode(batch_bytes.as_slice(), self.comp) {
+                let mut fi: usize = 0;
+                while fi < frames.len() {
+                    if !sentinel.is_empty() {
+                        if let Ok(rp) = RawPacket::parse(v, Bytes::from_vec(frames[fi].clone())) {
+                            if rp.id() == ids::TEXT_PACKET {
+                                if let Some(tm) = decode_raw_text(rp.body()) {
+                                    if tm.as_bytes() == sentinel {
+                                        hit = true;
+                                        fi += 1;
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    count = count.saturating_add(1);
+                    fi += 1;
+                }
+            }
+        }
+        (!self.closed, count, hit)
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn drain_inbox(&mut self) -> Vec<Vec<u8>> {
+        let mut out = Vec::with_capacity(self.inbox.len());
+        let mut i: usize = 0;
+        while i < self.inbox.len() {
+            out.push(self.inbox[i].clone());
+            i += 1;
+        }
+        self.inbox.clear();
+        out
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn switch_server(
+        &mut self,
+        dst: &str,
+        dst_backend: &TestBackend,
+        marker: &str,
+    ) -> Option<Vec<Vec<u8>>> {
+        let v = self.protocol;
+        let prev_joins = dst_backend.join_count();
+        let mut cmd = String::from("/server ");
+        cmd.push_str(dst);
+        self.send_raw(make_command_request(cmd.as_str()));
+
+        let mut sent_marker = false;
+        let mut during: Vec<Vec<u8>> = Vec::new();
+        let mut step: usize = 0;
+        while step < 2000 {
+            step += 1;
+            if !self.pump() {
+                return None;
+            }
+            if !sent_marker && dst_backend.join_count() > prev_joins {
+                sent_marker = true;
+                dst_backend.send_raw(encode::encode_text(v, marker).into_vec());
+            }
+            let batch_in = self.drain_inbox();
+            let mut i: usize = 0;
+            while i < batch_in.len() {
+                let fr = batch_in[i].clone();
+                if let Ok(rp) = RawPacket::parse(v, Bytes::from_vec(fr.clone())) {
+                    if rp.id() == ids::TEXT_PACKET {
+                        if let Some(tm) = decode_raw_text(rp.body()) {
+                            if tm.as_bytes() == marker.as_bytes() {
+                                return Some(during);
+                            }
+                        }
+                    }
+                }
+                during.push(fr);
+                i += 1;
+            }
+            let _ = thread::try_sleep(Duration::from_millis(5));
+        }
+        None
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn close(&mut self) {
+        if !self.closed {
+            self.closed = true;
+            self.conn.close();
+            let mut g: usize = 0;
+            while g < 16 {
+                g += 1;
+                let Some(tx) = self.conn.poll_transmit() else {
+                    break;
+                };
+                let _ = self
+                    .udp
+                    .sendto(tx.contents.as_slice(), std_to_sockaddr(tx.destination));
+            }
+            self.udp.close();
+        }
+    }
+}

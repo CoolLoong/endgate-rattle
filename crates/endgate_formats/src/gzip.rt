@@ -1,0 +1,166 @@
+use crate::{CompressionError, MAX_DECOMPRESSED, raw_deflate, raw_inflate_bounded};
+use crate::crc32::crc32_ieee;
+
+ghost { from Rattle.common.specs.Claims use Deflates };
+
+pub const MAX_GZIP_DECOMPRESSED: usize = MAX_DECOMPRESSED;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GzipError {
+    Truncated,
+    BadHeader,
+    UnsupportedCompression,
+    UnsupportedFlags,
+    CorruptStream,
+    CrcMismatch,
+    SizeMismatch,
+    TooLarge,
+}
+
+#[total]
+fn find_zero_in(bytes: &[u8], start: usize, end: usize) -> Option<usize>
+    requires { (start ≤ end) × (end ≤ length bytes.now) }
+    ensures exact { result ≡ specs.find_zero_range bytes.now start end }
+    ensures found {
+        (idx : ℕ) → result ≡ Some idx → (start ≤ idx) × (idx < end)
+    }
+{
+    let mut i: usize = start;
+    'nul_scan: while i < end {
+        if bytes[i] == 0 {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+#[total]
+fn parse_gzip_header(stream: &[u8]) -> Result<usize, GzipError>
+    ensures exact { result ≡ specs.gzip_header_end stream.now }
+    ensures bounds {
+        (pos : ℕ) → result ≡ Ok pos → (10 ≤ pos) × (pos + 8 ≤ length stream.now)
+    }
+{
+    if stream.len() < 18 {
+        return Err(GzipError::Truncated);
+    }
+    if stream[0] != 0x1f || stream[1] != 0x8b {
+        return Err(GzipError::BadHeader);
+    }
+    if stream[2] != 0x08 {
+        return Err(GzipError::UnsupportedCompression);
+    }
+    let flg = stream[3];
+    if (flg & 0xe0) != 0 {
+        return Err(GzipError::UnsupportedFlags);
+    }
+    let trailer_start = stream.len() - 8;
+    let mut pos: usize = 10;
+
+    if (flg & 0x04) != 0 {
+        if pos + 2 > trailer_start {
+            return Err(GzipError::Truncated);
+        }
+        let xlen = u16::from_le_bytes([stream[pos], stream[pos + 1]]) as usize;
+        pos += 2;
+        if xlen > trailer_start - pos {
+            return Err(GzipError::Truncated);
+        }
+        pos += xlen;
+    }
+
+    if (flg & 0x08) != 0 {
+        let Some(nul) = find_zero_in(stream, pos, trailer_start) else {
+            return Err(GzipError::Truncated);
+        };
+        pos = nul + 1;
+    }
+
+    if (flg & 0x10) != 0 {
+        let Some(nul) = find_zero_in(stream, pos, trailer_start) else {
+            return Err(GzipError::Truncated);
+        };
+        pos = nul + 1;
+    }
+
+    if (flg & 0x02) != 0 {
+        if pos + 2 > trailer_start {
+            return Err(GzipError::Truncated);
+        }
+        pos += 2;
+    }
+
+    Ok(pos)
+}
+
+#[total]
+pub fn gzip_compress(data: &[u8], level: u8) -> Vec<u8>
+    requires { length data.now ≤ types.gzip-MAX_GZIP_DECOMPRESSED }
+    ensures { specs.GzipEncoded data.now result }
+{
+    let body = raw_deflate(data, level);
+    let crc = crc32_ieee(data);
+    let isize_val = (data.len() % 0x1_0000_0000) as u32;
+    let mut out = Vec::with_capacity(18 + body.len());
+    let header: [u8; 10] = [0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff];
+    out.extend_from_copies(&header);
+    out.extend_from_copies(body.as_slice());
+    let crc_bytes = crc.to_le_bytes();
+    out.extend_from_copies(&crc_bytes);
+    let isize_bytes = isize_val.to_le_bytes();
+    out.extend_from_copies(&isize_bytes);
+    out
+}
+
+#[total]
+pub fn gzip_decompress(stream: &[u8], max_decompressed: usize) -> Result<Vec<u8>, GzipError>
+    requires { max_decompressed ≤ types.gzip-MAX_GZIP_DECOMPRESSED }
+    ensures { specs.GzipDecompressSpec stream.now max_decompressed result }
+{
+    let body_start = parse_gzip_header(stream)?;
+    let trailer_start = stream.len() - 8;
+    let payload = &stream[body_start..trailer_start];
+    let out = match raw_inflate_bounded(payload, max_decompressed) {
+        Ok(v) => v,
+        Err(CompressionError::TooLarge) => return Err(GzipError::TooLarge),
+        Err(_) => return Err(GzipError::CorruptStream),
+    };
+    let expected_crc = u32::from_le_bytes([
+        stream[trailer_start],
+        stream[trailer_start + 1],
+        stream[trailer_start + 2],
+        stream[trailer_start + 3],
+    ]);
+    let expected_size = u32::from_le_bytes([
+        stream[trailer_start + 4],
+        stream[trailer_start + 5],
+        stream[trailer_start + 6],
+        stream[trailer_start + 7],
+    ]);
+    let actual_crc = crc32_ieee(out.as_slice());
+    if actual_crc != expected_crc {
+        return Err(GzipError::CrcMismatch);
+    }
+    let actual_size = (out.len() % 0x1_0000_0000) as u32;
+    if actual_size != expected_size {
+        return Err(GzipError::SizeMismatch);
+    }
+    Ok(out)
+}
+
+#[total]
+pub fn gzip_roundtrip(
+    data: &[u8],
+    level: u8,
+    max_decompressed: usize,
+) -> Result<Vec<u8>, GzipError>
+    requires {
+        (length data.now ≤ max_decompressed)
+        × (max_decompressed ≤ types.gzip-MAX_GZIP_DECOMPRESSED)
+    }
+    ensures { result ≡ Ok data.now }
+{
+    let gz = gzip_compress(data, level);
+    gzip_decompress(gz.as_slice(), max_decompressed)
+}

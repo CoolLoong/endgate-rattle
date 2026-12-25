@@ -1,0 +1,13 @@
+pub const fn is_actor_id_data_key(id: u32) -> bool
+    ensures { result ≡ specs.is_actor_id_key id }
+{
+    id == 5
+        || id == 6
+        || id == 37
+        || id == 49
+        || id == 50
+        || id == 51
+        || id == 68
+        || id == 85
+        || id == 88
+}

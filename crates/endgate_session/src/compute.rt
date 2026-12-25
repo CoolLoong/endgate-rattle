@@ -1,0 +1,263 @@
+use crate::backend_login::{
+    build_backend_login_request_with_forwarding, verify_backend_handshake,
+};
+use crate::types::{LegId, PlayerId};
+use endgate_auth::{
+    AuthReject, GameProfile, JwksSnapshot, OfferCheck, OfferIdentity, OfferVerdict, OnlineVerdict,
+    VerifiedIdentity, build_server_handshake_jwt, verify_connection_request, verify_offer_binding,
+    verify_offer_identity, verify_online_token,
+};
+use endgate_crypto::P384SigningKey;
+use endgate_protocol::Bytes;
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub enum ComputeJob {
+    VerifyClientLogin {
+        player: PlayerId,
+        job_id: u64,
+        offer: OfferCheck,
+        connection_request: Vec<u8>,
+        online_mode: bool,
+        jwks: Option<JwksSnapshot>,
+        server_key: P384SigningKey,
+        salt: [u8; 16],
+        now_unix: i64,
+    },
+    ResumeOnlineLogin {
+        player: PlayerId,
+        job_id: u64,
+        offer: OfferCheck,
+        identity: VerifiedIdentity,
+        jwks: JwksSnapshot,
+        server_key: P384SigningKey,
+        salt: [u8; 16],
+        now_unix: i64,
+    },
+    BuildBackendLogin {
+        player: PlayerId,
+        leg: LegId,
+        job_id: u64,
+        profile: GameProfile,
+        server_key: P384SigningKey,
+        now_unix: i64,
+        modern_forwarding: bool,
+        player_ip: String,
+    },
+    VerifyBackendHandshake {
+        player: PlayerId,
+        leg: LegId,
+        job_id: u64,
+        token: Vec<u8>,
+    },
+    VerifyOffer {
+        ticket: u64,
+        identity: OfferIdentity,
+        jwks: JwksSnapshot,
+        now_unix: i64,
+        from_parked: bool,
+    },
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub enum ClientLoginOutcome {
+    Ready {
+        identity: VerifiedIdentity,
+        handshake_jwt: String,
+        reconnect_target: Option<String>,
+    },
+    NeedKeys {
+        identity: VerifiedIdentity,
+    },
+    Reject(AuthReject),
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub enum ComputeResult {
+    ClientLogin {
+        player: PlayerId,
+        job_id: u64,
+        outcome: ClientLoginOutcome,
+    },
+    BackendLoginBuilt {
+        player: PlayerId,
+        leg: LegId,
+        job_id: u64,
+        request: Option<Vec<u8>>,
+    },
+    BackendHandshakeVerified {
+        player: PlayerId,
+        leg: LegId,
+        job_id: u64,
+        ok: bool,
+    },
+    OfferVerified {
+        ticket: u64,
+        identity: OfferIdentity,
+        from_parked: bool,
+        verdict: OfferVerdict,
+    },
+}
+
+pub fn execute_compute_job(job: ComputeJob) -> ComputeResult {
+    match job {
+        ComputeJob::VerifyClientLogin {
+            player,
+            job_id,
+            offer,
+            connection_request,
+            online_mode,
+            jwks,
+            server_key,
+            salt,
+            now_unix,
+        } => {
+            let identity = match verify_connection_request(connection_request.as_slice()) {
+                Ok(id) => id,
+                Err(rej) => {
+                    return ComputeResult::ClientLogin {
+                        player,
+                        job_id,
+                        outcome: ClientLoginOutcome::Reject(rej),
+                    };
+                }
+            };
+            if !verify_offer_binding(&offer, &identity) {
+                return ComputeResult::ClientLogin {
+                    player,
+                    job_id,
+                    outcome: ClientLoginOutcome::Reject(AuthReject::NotAuthenticated),
+                };
+            }
+            if online_mode {
+                match jwks {
+                    None => {
+                        return ComputeResult::ClientLogin {
+                            player,
+                            job_id,
+                            outcome: ClientLoginOutcome::NeedKeys { identity },
+                        };
+                    }
+                    Some(ref snap) => match verify_online_token(&identity.token, snap, now_unix) {
+                        OnlineVerdict::Accept(_) => {}
+                        OnlineVerdict::NeedKeys => {
+                            return ComputeResult::ClientLogin {
+                                player,
+                                job_id,
+                                outcome: ClientLoginOutcome::NeedKeys { identity },
+                            };
+                        }
+                        OnlineVerdict::Reject(rej) => {
+                            return ComputeResult::ClientLogin {
+                                player,
+                                job_id,
+                                outcome: ClientLoginOutcome::Reject(rej),
+                            };
+                        }
+                    },
+                }
+            }
+            let outcome = match build_server_handshake_jwt(&server_key, &salt) {
+                Some(handshake_jwt) => ClientLoginOutcome::Ready {
+                    identity,
+                    handshake_jwt,
+                    reconnect_target: None,
+                },
+                None => ClientLoginOutcome::Reject(AuthReject::NotAuthenticated),
+            };
+            ComputeResult::ClientLogin {
+                player,
+                job_id,
+                outcome,
+            }
+        }
+        ComputeJob::ResumeOnlineLogin {
+            player,
+            job_id,
+            offer,
+            identity,
+            jwks,
+            server_key,
+            salt,
+            now_unix,
+        } => {
+            if !verify_offer_binding(&offer, &identity) {
+                return ComputeResult::ClientLogin {
+                    player,
+                    job_id,
+                    outcome: ClientLoginOutcome::Reject(AuthReject::NotAuthenticated),
+                };
+            }
+            let outcome = match verify_online_token(&identity.token, &jwks, now_unix) {
+                OnlineVerdict::Accept(_) => match build_server_handshake_jwt(&server_key, &salt) {
+                    Some(handshake_jwt) => ClientLoginOutcome::Ready {
+                        identity,
+                        handshake_jwt,
+                        reconnect_target: None,
+                    },
+                    None => ClientLoginOutcome::Reject(AuthReject::NotAuthenticated),
+                },
+                OnlineVerdict::Reject(rej) => ClientLoginOutcome::Reject(rej),
+                OnlineVerdict::NeedKeys => ClientLoginOutcome::Reject(AuthReject::NotAuthenticated),
+            };
+            ComputeResult::ClientLogin {
+                player,
+                job_id,
+                outcome,
+            }
+        }
+        ComputeJob::BuildBackendLogin {
+            player,
+            leg,
+            job_id,
+            profile,
+            server_key,
+            now_unix,
+            modern_forwarding,
+            player_ip,
+        } => {
+            let request = build_backend_login_request_with_forwarding(
+                &server_key,
+                &profile,
+                now_unix,
+                modern_forwarding,
+                player_ip.as_str(),
+            )
+            .map(Bytes::into_vec);
+            ComputeResult::BackendLoginBuilt {
+                player,
+                leg,
+                job_id,
+                request,
+            }
+        }
+        ComputeJob::VerifyBackendHandshake {
+            player,
+            leg,
+            job_id,
+            token,
+        } => {
+            let ok = verify_backend_handshake(token.as_slice());
+            ComputeResult::BackendHandshakeVerified {
+                player,
+                leg,
+                job_id,
+                ok,
+            }
+        }
+        ComputeJob::VerifyOffer {
+            ticket,
+            identity,
+            jwks,
+            now_unix,
+            from_parked,
+        } => {
+            let verdict = verify_offer_identity(&identity, Some(&jwks), now_unix);
+            ComputeResult::OfferVerified {
+                ticket,
+                identity,
+                from_parked,
+                verdict,
+            }
+        }
+    }
+}

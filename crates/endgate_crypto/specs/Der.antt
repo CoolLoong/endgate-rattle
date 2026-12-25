@@ -1,0 +1,231 @@
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌
+from Rattle.core.specs.Traits.Cmp use is_eq, list_eq, nat_cmp
+from Rattle.endgate_crypto.specs.Base64 use decode_standard, encode_standard
+from RattleGenerated.Logic.Shown use Each
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_or, length, replicate, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none as None, some as Some
+
+abbrev pub EachByte : List ℕ → Type 0
+EachByte bytes = Each (λ x. x < 256) bytes
+
+abbrev pub tag_integer : ℕ
+tag_integer = 0x02
+
+abbrev pub tag_bit_string : ℕ
+tag_bit_string = 0x03
+
+abbrev pub tag_octet_string : ℕ
+tag_octet_string = 0x04
+
+abbrev pub tag_oid : ℕ
+tag_oid = 0x06
+
+abbrev pub tag_sequence : ℕ
+tag_sequence = 0x30
+
+abbrev pub parse_der_length : List ℕ → Option (ℕ × ℕ)
+parse_der_length bytes =
+    cond (eqb (length bytes) 0)
+      None
+      (let b0 = get_or bytes 0 0 in
+       cond (ltb b0 128)
+         (Some (b0, 1))
+         (cond (eqb b0 0x81)
+           (cond (leb 2 (length bytes) && leb 128 (get_or bytes 1 0))
+             (Some (get_or bytes 1 0, 2))
+             None)
+           (cond (eqb b0 0x82)
+             (cond (leb 3 (length bytes) && not (eqb (get_or bytes 1 0) 0))
+               (Some (get_or bytes 1 0 * 256 + get_or bytes 2 0, 3))
+               None)
+             (cond (eqb b0 0x83)
+               (cond (leb 4 (length bytes) && not (eqb (get_or bytes 1 0) 0))
+                 (Some (get_or bytes 1 0 * 65536 + get_or bytes 2 0 * 256 + get_or bytes 3 0, 4))
+                 None)
+               (cond (eqb b0 0x84)
+                 (cond (leb 5 (length bytes) && not (eqb (get_or bytes 1 0) 0))
+                   (Some (get_or bytes 1 0 * 16777216 + get_or bytes 2 0 * 65536 + get_or bytes 3 0 * 256 + get_or bytes 4 0, 5))
+                   None)
+                 None)))))
+
+abbrev pub read_der_tlv_raw : List ℕ → Option ((ℕ × List ℕ) × ℕ)
+read_der_tlv_raw bytes =
+    cond (leb 2 (length bytes))
+      (let tag = get_or bytes 0 0 in
+       elim (parse_der_length (drop 1 bytes)) [
+         | None ↦ None
+         | Some lh ↦
+             let vlen = lh.0 in
+             let hdr = 1 + lh.1 in
+             cond (leb (hdr + vlen) (length bytes))
+               (Some ((tag, take vlen (drop hdr bytes)), hdr + vlen))
+               None
+       ])
+      None
+
+abbrev pub parse_der_exact : List ℕ → ℕ → Option (List ℕ)
+parse_der_exact bytes expected_tag =
+    elim (read_der_tlv_raw bytes) [
+      | None ↦ None
+      | Some tv_next ↦
+          cond (eqb tv_next.0.0 expected_tag && eqb tv_next.1 (length bytes))
+            (Some tv_next.0.1)
+            None
+    ]
+
+abbrev pub read_der_tagged : List ℕ → ℕ → Option (List ℕ × ℕ)
+read_der_tagged bytes expected_tag =
+    elim (read_der_tlv_raw bytes) [
+      | None ↦ None
+      | Some tv_next ↦
+          cond (eqb tv_next.0.0 expected_tag)
+            (Some (tv_next.0.1, tv_next.1))
+            None
+    ]
+
+abbrev pub read_der_bit_string_zero_unused : List ℕ → Option (List ℕ × ℕ)
+read_der_bit_string_zero_unused bytes =
+    elim (read_der_tagged bytes tag_bit_string) [
+      | None ↦ None
+      | Some vn ↦
+          cond (leb 1 (length vn.0) && eqb (get_or vn.0 0 1) 0)
+            (Some (drop 1 vn.0, vn.1))
+            None
+    ]
+
+abbrev pub is_canonical_uint_body : List ℕ → Bool
+is_canonical_uint_body [] = false
+is_canonical_uint_body [ b0 ] = ltb b0 128
+is_canonical_uint_body (b0 ∷ b1 ∷ _) =
+    ltb b0 128 && (not (eqb b0 0) || leb 128 b1)
+
+abbrev pub is_positive_uint_body : List ℕ → Bool
+is_positive_uint_body [] = false
+is_positive_uint_body [ b0 ] = ltb 0 b0 && ltb b0 128
+is_positive_uint_body (b0 ∷ b1 ∷ _) =
+    ltb b0 128 && (not (eqb b0 0) || leb 128 b1)
+
+abbrev pub strip_sign_pad : List ℕ → List ℕ
+strip_sign_pad [] = []
+strip_sign_pad [ b0 ] = [ b0 ]
+strip_sign_pad (b0 ∷ b1 ∷ rest) =
+    cond (eqb b0 0) (b1 ∷ rest) (b0 ∷ b1 ∷ rest)
+
+abbrev pub read_der_positive_integer : List ℕ → Option (List ℕ × ℕ)
+read_der_positive_integer bytes =
+    elim (read_der_tagged bytes tag_integer) [
+      | None ↦ None
+      | Some vn ↦
+          cond (is_positive_uint_body vn.0)
+            (Some (strip_sign_pad vn.0, vn.1))
+            None
+    ]
+
+abbrev pub strip_leading_zeros : List ℕ → List ℕ
+strip_leading_zeros [] = [ 0 ]
+strip_leading_zeros [ b ] = [ b ]
+strip_leading_zeros (b ∷ next ∷ rest) =
+    cond (eqb b 0) (strip_leading_zeros (next ∷ rest)) (b ∷ next ∷ rest)
+
+abbrev pub der_uint_body : List ℕ → List ℕ
+der_uint_body raw =
+    let mag = strip_leading_zeros raw in
+    cond (leb 128 (get_or mag 0 0)) (0 ∷ mag) mag
+
+abbrev pub der_encode_integer : List ℕ → List ℕ
+der_encode_integer raw =
+    let body = der_uint_body raw in
+    tag_integer ∷ length body ∷ body
+
+abbrev pub der_decode_uint_fixed : ℕ → List ℕ → Option (List ℕ)
+der_decode_uint_fixed width body =
+    cond (is_canonical_uint_body body)
+      (let mag = strip_sign_pad body in
+       cond (leb (length mag) width)
+         (Some (replicate (width - length mag) 0 ++ mag))
+         None)
+      None
+
+abbrev pub ecdsa_raw_to_der : List ℕ → List ℕ → List ℕ
+ecdsa_raw_to_der r s =
+    let seq_body = der_encode_integer r ++ der_encode_integer s in
+    tag_sequence ∷ length seq_body ∷ seq_body
+
+abbrev pub ecdsa_der_to_raw : ℕ → List ℕ → Option (List ℕ × List ℕ)
+ecdsa_der_to_raw width der =
+    elim (parse_der_exact der tag_sequence) [
+      | None ↦ None
+      | Some seq_body ↦
+          elim (read_der_tagged seq_body tag_integer) [
+            | None ↦ None
+            | Some r_vn ↦
+                elim (parse_der_exact (drop r_vn.1 seq_body) tag_integer) [
+                  | None ↦ None
+                  | Some s_body ↦
+                      elim (der_decode_uint_fixed width r_vn.0) [
+                        | None ↦ None
+                        | Some r_fixed ↦
+                            elim (der_decode_uint_fixed width s_body) [
+                              | None ↦ None
+                              | Some s_fixed ↦ Some (r_fixed, s_fixed)
+                            ]
+                      ]
+                ]
+          ]
+    ]
+
+abbrev pub p384_spki_header : List ℕ
+p384_spki_header = [
+  0x30, 0x76, 0x30, 0x10, 0x06, 0x07, 0x2a, 0x86,
+  0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x05, 0x2b,
+  0x81, 0x04, 0x00, 0x22, 0x03, 0x62, 0x00, 0x04
+]
+
+abbrev pub p256_spki_header : List ℕ
+p256_spki_header = [
+  0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86,
+  0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a,
+  0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03,
+  0x42, 0x00, 0x04
+]
+
+abbrev pub encode_p384_spki_der : List ℕ → List ℕ → List ℕ
+encode_p384_spki_der x y = (p384_spki_header ++ x) ++ y
+
+abbrev pub decode_p384_spki_der : List ℕ → Option (List ℕ × List ℕ)
+decode_p384_spki_der der =
+    cond (eqb (length der) 120 && list_eq (λ a b. is_eq (nat_cmp a b)) (take 24 der) p384_spki_header)
+      (Some (take 48 (drop 24 der), take 48 (drop 72 der)))
+      None
+
+abbrev pub encode_p384_spki_base64 : List ℕ → List ℕ → List ℕ
+encode_p384_spki_base64 x y = encode_standard (encode_p384_spki_der x y)
+
+abbrev pub decode_p384_spki_base64 : List ℕ → Option (List ℕ × List ℕ)
+decode_p384_spki_base64 b64 =
+    elim (decode_standard b64) [
+      | None ↦ None
+      | Some der ↦ decode_p384_spki_der der
+    ]
+
+abbrev pub encode_p256_spki_der : List ℕ → List ℕ → List ℕ
+encode_p256_spki_der x y = (p256_spki_header ++ x) ++ y
+
+abbrev pub decode_p256_spki_der : List ℕ → Option (List ℕ × List ℕ)
+decode_p256_spki_der der =
+    cond (eqb (length der) 91 && list_eq (λ a b. is_eq (nat_cmp a b)) (take 27 der) p256_spki_header)
+      (Some (take 32 (drop 27 der), take 32 (drop 59 der)))
+      None
+
+abbrev pub encode_p256_spki_base64 : List ℕ → List ℕ → List ℕ
+encode_p256_spki_base64 x y = encode_standard (encode_p256_spki_der x y)
+
+abbrev pub decode_p256_spki_base64 : List ℕ → Option (List ℕ × List ℕ)
+decode_p256_spki_base64 b64 =
+    elim (decode_standard b64) [
+      | None ↦ None
+      | Some der ↦ decode_p256_spki_der der
+    ]

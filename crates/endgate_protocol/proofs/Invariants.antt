@@ -1,0 +1,115 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.endgate_protocol.crate.given use
+    commands_inject-append_command_name_enum-given,
+    commands_inject-build_plugin_overloads-given,
+    commands_inject-declare_enum-given,
+    commands_inject-index_of_enum_value-given,
+    commands_inject-inject_plugin_commands-given,
+    commands_inject-remove_command_by_name-given,
+    commands_inject-repoint_enum_symbol-given,
+    encode-exp_contains-given,
+    encode-exp_str_lt-given,
+    encode-normalize_experiments_enabled-given
+from RattleGenerated.Prelude use length, take, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌
+
+abbrev pub commands_inject-index_of_enum_value {𝓁} : commands_inject-index_of_enum_value-given {𝓁, _}
+commands_inject-index_of_enum_value = record {
+  io_ev = λ now.
+    (now.i ≤ length now.values.old)
+    × (now.values.old ≡ now.args.values.old);
+  io_ev-measure = λ now. length now.values - now.i;
+}
+
+abbrev pub commands_inject-repoint_enum_symbol {𝓁} : commands_inject-repoint_enum_symbol-given {𝓁, _}
+commands_inject-repoint_enum_symbol = record {
+  re_c = λ now. now.ci ≤ length now.commands.old;
+  re_c-measure = λ now. length now.commands - now.ci;
+  re_o = λ now. now.oi ≤ length now.ovs.old;
+  re_o-measure = λ now. length now.ovs - now.oi;
+  re_p = λ now. now.pi ≤ length now.ps.old;
+  re_p-measure = λ now. length now.ps - now.pi;
+}
+
+abbrev pub commands_inject-append_command_name_enum {𝓁} : commands_inject-append_command_name_enum-given {𝓁, _}
+commands_inject-append_command_name_enum = record {
+  acn_n = λ now.
+    (now.ni ≤ length now.args.names.now)
+    × (take (length now.args.packet.old.enum_values) now.packet.old.enum_values ≡ now.args.packet.old.enum_values)
+    × (now.packet.old.enums ≡ now.args.packet.old.enums);
+  acn_n-measure = λ now. length now.args.names - now.ni;
+}
+
+abbrev pub commands_inject-declare_enum {𝓁} : commands_inject-declare_enum-given {𝓁, _}
+commands_inject-declare_enum = record {
+  de_f = λ now.
+    (now.i ≤ length now.packet.old.enums)
+    × (now.packet.old.enum_values ≡ now.args.packet.old.enum_values)
+    × (now.packet.old.enums ≡ now.args.packet.old.enums);
+  de_f-measure = λ now. length now.packet.enums - now.i;
+  de_v = λ now.
+    (now.j ≤ length now.args.enum_values.now)
+    × (take (length now.args.packet.old.enum_values) now.packet.old.enum_values ≡ now.args.packet.old.enum_values)
+    × (now.packet.old.enums ≡ now.args.packet.old.enums);
+  de_v-measure = λ now. length now.args.enum_values - now.j;
+}
+
+abbrev pub commands_inject-remove_command_by_name {𝓁} : commands_inject-remove_command_by_name-given {𝓁, _}
+commands_inject-remove_command_by_name = record {
+  rc_n = λ now.
+    (now.i ≤ length now.packet.old.commands)
+    × (now.packet.old.enum_values ≡ now.args.packet.old.enum_values)
+    × (now.packet.old.enums ≡ now.args.packet.old.enums);
+  rc_n-measure = λ now. length now.packet.commands - now.i;
+}
+
+abbrev pub commands_inject-build_plugin_overloads {𝓁} : commands_inject-build_plugin_overloads-given {𝓁, _}
+commands_inject-build_plugin_overloads = record {
+  bpo_o = λ now.
+    (now.oi ≤ length now.args.overloads.now)
+    × (take (length now.args.packet.old.enum_values) now.packet.old.enum_values ≡ now.args.packet.old.enum_values)
+    × (take (length now.args.packet.old.enums) now.packet.old.enums ≡ now.args.packet.old.enums);
+  bpo_o-measure = λ now. length now.args.overloads - now.oi;
+  bpo_p = λ now.
+    (now.pi ≤ length now.src_params.now)
+    × (take (length now.args.packet.old.enum_values) now.packet.old.enum_values ≡ now.args.packet.old.enum_values)
+    × (take (length now.args.packet.old.enums) now.packet.old.enums ≡ now.args.packet.old.enums);
+  bpo_p-measure = λ now. length now.src_params - now.pi;
+}
+
+abbrev pub commands_inject-inject_plugin_commands {𝓁} : commands_inject-inject_plugin_commands-given {𝓁, _}
+commands_inject-inject_plugin_commands = record {
+  ipc_c = λ now.
+    (now.ci ≤ length now.args.cmds.now)
+    × (take (length now.args.packet.old.enum_values) now.packet.old.enum_values ≡ now.args.packet.old.enum_values)
+    × (take (length now.args.packet.old.enums) now.packet.old.enums ≡ now.args.packet.old.enums);
+  ipc_c-measure = λ now. length now.args.cmds - now.ci;
+  ipc_a = λ now.
+    (now.ai ≤ length now.cmd.now.aliases)
+    × (take (length now.args.packet.old.enum_values) now.packet.old.enum_values ≡ now.args.packet.old.enum_values)
+    × (take (length now.args.packet.old.enums) now.packet.old.enums ≡ now.args.packet.old.enums);
+  ipc_a-measure = λ now. length now.cmd.aliases - now.ai;
+}
+
+abbrev pub encode-exp_str_lt {𝓁} : encode-exp_str_lt-given {𝓁, _}
+encode-exp_str_lt = record {
+  esl = λ now. now.i ≤ now.min_len;
+  esl-measure = λ now. now.min_len - now.i;
+}
+
+abbrev pub encode-exp_contains {𝓁} : encode-exp_contains-given {𝓁, _}
+encode-exp_contains = record {
+  ec_l = λ now. now.i ≤ length now.args.list.now;
+  ec_l-measure = λ now. length now.args.list - now.i;
+}
+
+abbrev pub encode-normalize_experiments_enabled {𝓁} : encode-normalize_experiments_enabled-given {𝓁, _}
+encode-normalize_experiments_enabled = record {
+  exp_rd = λ now. now.i ≤ length now.args.toggles.now;
+  exp_rd-measure = λ now. length now.args.toggles - now.i;
+  exp_so = λ now. now.a ≤ length now.out;
+  exp_so-measure = λ now. length now.out - now.a;
+  exp_si = λ now. (now.b ≤ length now.out) × (now.best < length now.out) × (now.a < length now.out);
+  exp_si-measure = λ now. length now.out - now.b;
+}

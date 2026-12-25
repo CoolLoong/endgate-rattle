@@ -1,0 +1,77 @@
+use endgate_auth::JwksSnapshot;
+use endgate_session::Effect;
+
+pub const REFETCH_AFTER_MS: u64 = 600_000;
+pub const RETRY_AFTER_MS: u64 = 60_000;
+pub const RENEW_AFTER_MS: u64 = 604_800_000;
+pub const AWAIT_KEYS_MS: u64 = 10_000;
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct JwksCache {
+    snapshot: Option<JwksSnapshot>,
+    fetching: bool,
+    last_fetch_start_ms: Option<u64>,
+    last_success_ms: Option<u64>,
+    ghost flight: { fetching ≡ true → (s : ℕ) × (last_fetch_start_ms ≡ Some s) },
+}
+
+impl JwksCache {
+    pub fn new() -> JwksCache {
+        JwksCache {
+            snapshot: None,
+            fetching: false,
+            last_fetch_start_ms: None,
+            last_success_ms: None,
+        }
+    }
+
+    pub fn snapshot(&self) -> Option<&JwksSnapshot> {
+        self.snapshot.as_ref()
+    }
+
+    pub const fn is_fetching(&self) -> bool {
+        self.fetching
+    }
+
+    pub fn request(&mut self, now_ms: u64, ignore_rate_limit: bool, fx: &mut Vec<Effect>) -> bool {
+        if self.fetching {
+            return false;
+        }
+        if !ignore_rate_limit {
+            if let Some(s) = self.last_fetch_start_ms {
+                if now_ms >= s && now_ms - s < REFETCH_AFTER_MS {
+                    return false;
+                }
+            }
+        }
+        self.fetching = true;
+        self.last_fetch_start_ms = Some(now_ms);
+        fx.push(Effect::FetchKeys);
+        true
+    }
+
+    pub fn on_keys(&mut self, snap: JwksSnapshot, now_ms: u64) {
+        self.snapshot = Some(snap);
+        self.fetching = false;
+        self.last_success_ms = Some(now_ms);
+    }
+
+    pub fn on_failed(&mut self) {
+        self.fetching = false;
+    }
+
+    pub const fn next_refresh_ms(&self, online: bool) -> Option<u64>
+        ensures { result ≡ specs.jwks_refresh_deadline self.now online }
+    {
+        if !online || self.fetching {
+            return None;
+        }
+        match self.last_fetch_start_ms {
+            None => Some(0),
+            Some(s) => match self.snapshot {
+                None => Some(s.saturating_add(RETRY_AFTER_MS)),
+                Some(_) => Some(s.saturating_add(RENEW_AFTER_MS)),
+            },
+        }
+    }
+}

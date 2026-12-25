@@ -1,0 +1,263 @@
+use crate::cluster::ClusterState;
+use crate::keyfile::fill_random_bytes;
+use crate::os::monotonic_now_ns;
+use endgate_auth::{
+    JwksSnapshot, parse_discovery_auth_uri, parse_jwks, parse_openid_config, parse_rfc2822,
+};
+use endgate_net::{FetchProgress, HttpResponse, HttpsFetch, Target, builtin_trust_anchors};
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, UNIX_EPOCH};
+
+const FETCH_TIMEOUT_SECS: u64 = 10;
+const FETCH_TIMEOUT_MS: u64 = 10_000;
+
+#[derive(Drop)]
+struct JwksRequestState {
+    requested: bool,
+    in_flight: bool,
+    stop: bool,
+}
+
+struct JwksShared {
+    state: Mutex<JwksRequestState>,
+    cond: Condvar,
+}
+
+impl Drop for JwksShared {
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn drop(&mut self) {}
+}
+
+pub struct JwksThreadHandle {
+    shared: Arc<JwksShared>,
+    handle: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Drop for JwksThreadHandle {
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn drop(&mut self) {
+        self.stop_and_join();
+    }
+}
+
+#[partial]
+#[unconfined]
+fn unix_now_i64() -> i64 {
+    match UNIX_EPOCH.try_elapsed() {
+        Ok(d) => {
+            let s = d.as_secs();
+            if s <= (i64::MAX as u64) {
+                s as i64
+            } else {
+                i64::MAX
+            }
+        }
+        Err(_) => 1_750_000_000,
+    }
+}
+
+#[partial]
+#[unconfined]
+fn fetch_url(uri: &str, user_agent: &str) -> Option<HttpResponse> {
+    let target = Target::parse(uri)?;
+    let mut tcp = TcpStream::connect((target.host.as_str(), target.port)).ok()?;
+    let timeout = Duration::from_secs(FETCH_TIMEOUT_SECS);
+    let _ = tcp.set_read_timeout(Some(timeout));
+    let _ = tcp.set_write_timeout(Some(timeout));
+
+    let mut entropy = [0u8; 96];
+    if !fill_random_bytes(&mut entropy) {
+        return None;
+    }
+    let now_unix = unix_now_i64();
+    let now_ms = monotonic_now_ns() / 1_000_000;
+    let headers = [("User-Agent", user_agent)];
+    let mut fetch = HttpsFetch::new(
+        &target,
+        &headers,
+        &entropy,
+        builtin_trust_anchors(),
+        now_unix,
+        now_ms,
+        FETCH_TIMEOUT_MS,
+    )?;
+
+    let mut buf = [0u8; 8192];
+    loop {
+        let mut out_guard: usize = 0;
+        while out_guard < 64 {
+            out_guard += 1;
+            let Some(chunk) = fetch.poll_output() else {
+                break;
+            };
+            if tcp.write_all(chunk.as_slice()).is_err() {
+                return None;
+            }
+        }
+        let cur_ms = monotonic_now_ns() / 1_000_000;
+        if let FetchProgress::Failed(_) = fetch.on_timeout(cur_ms) {
+            return None;
+        }
+        match tcp.read(&mut buf) {
+            Ok(0) => match fetch.on_eof() {
+                FetchProgress::Done(resp) => return Some(resp),
+                _ => return None,
+            },
+            Ok(n) => {
+                let lim = if n <= buf.len() { n } else { buf.len() };
+                match fetch.feed(&buf[0..lim]) {
+                    FetchProgress::Pending => {}
+                    FetchProgress::Done(resp) => {
+                        let mut fg: usize = 0;
+                        while fg < 16 {
+                            fg += 1;
+                            let Some(chunk) = fetch.poll_output() else {
+                                break;
+                            };
+                            let _ = tcp.write_all(chunk.as_slice());
+                        }
+                        return Some(resp);
+                    }
+                    FetchProgress::Failed(_) => return None,
+                }
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+#[partial]
+#[unconfined]
+fn fetch_jwks(discovery_uri: &str, user_agent: &str) -> Option<JwksSnapshot> {
+    let disc = fetch_url(discovery_uri, user_agent)?;
+    if disc.status_code() < 200 || disc.status_code() >= 300 {
+        return None;
+    }
+    let auth_uri = parse_discovery_auth_uri(disc.body())?;
+    let mut openid_uri = auth_uri;
+    openid_uri.push_str("/.well-known/openid-configuration");
+    let openid = fetch_url(openid_uri.as_str(), user_agent)?;
+    if openid.status_code() < 200 || openid.status_code() >= 300 {
+        return None;
+    }
+    let (jwks_uri, issuer) = parse_openid_config(openid.body())?;
+    let jwks_resp = fetch_url(jwks_uri.as_str(), user_agent)?;
+    if jwks_resp.status_code() < 200 || jwks_resp.status_code() >= 300 {
+        return None;
+    }
+    let keys = parse_jwks(jwks_resp.body())?;
+    if keys.is_empty() {
+        return None;
+    }
+    let now_unix = unix_now_i64();
+    let clock_offset_s = match jwks_resp.first_value("Date") {
+        Some(date_hdr) => match parse_rfc2822(date_hdr) {
+            Some(dt) => {
+                let srv = dt.to_unix_secs();
+                let srv_i64 = if srv <= (i64::MAX as u64) {
+                    srv as i64
+                } else {
+                    i64::MAX
+                };
+                srv_i64.saturating_sub(now_unix)
+            }
+            None => 0,
+        },
+        None => 0,
+    };
+    Some(JwksSnapshot {
+        keys,
+        issuer,
+        clock_offset_s,
+        fetched_at_unix: now_unix,
+    })
+}
+
+#[partial]
+#[unconfined]
+fn run_jwks_worker(
+    bg: Arc<JwksShared>,
+    discovery_uri: String,
+    user_agent: String,
+    cluster: Arc<ClusterState>,
+) {
+    loop {
+        {
+            let mut guard = bg.state.lock();
+            'jw_wait: while !guard.requested && !guard.stop {
+                guard = bg.cond.wait(guard);
+            }
+            if guard.stop {
+                break;
+            }
+            guard.requested = false;
+            guard.in_flight = true;
+        }
+        match fetch_jwks(discovery_uri.as_str(), user_agent.as_str()) {
+            Some(snap) => cluster.broadcast_keys(snap),
+            None => cluster.broadcast_keys_failed(),
+        }
+        {
+            let mut guard = bg.state.lock();
+            guard.in_flight = false;
+        }
+    }
+}
+
+impl JwksThreadHandle {
+    #[partial]
+    #[unconfined]
+    pub fn spawn(
+        discovery_uri: String,
+        user_agent: String,
+        cluster: Arc<ClusterState>,
+    ) -> JwksThreadHandle {
+        let shared = Arc::new(JwksShared {
+            state: Mutex::new(JwksRequestState {
+                requested: false,
+                in_flight: false,
+                stop: false,
+            }),
+            cond: Condvar::new(),
+        });
+        let bg = Arc::clone(&shared);
+        let handle = thread::spawn(move || {
+            run_jwks_worker(bg, discovery_uri, user_agent, cluster);
+        });
+        JwksThreadHandle {
+            shared,
+            handle: Mutex::new(Some(handle)),
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn request(&self) {
+        let mut guard = self.shared.state.lock();
+        if !guard.stop && !guard.in_flight && !guard.requested {
+            guard.requested = true;
+            self.shared.cond.notify_one();
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn stop_and_join(&self) {
+        {
+            let mut guard = self.shared.state.lock();
+            guard.stop = true;
+            self.shared.cond.notify_all();
+        }
+        let h = self.handle.lock().take();
+        if let Some(handle) = h {
+            let _ = handle.join();
+        }
+    }
+}

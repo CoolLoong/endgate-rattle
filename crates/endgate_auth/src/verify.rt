@@ -1,0 +1,68 @@
+use crate::jwt::decode_subject_public_key_info;
+use crate::request::{
+    AUTH_FULL, AUTH_SELF_SIGNED, ConnectionRequest, clone_client_data_object,
+};
+use crate::token::{AuthReject, AuthType, GameServerToken, VerifiedIdentity};
+use endgate_crypto::UuidUtils;
+
+ghost { from native.List use length };
+ghost { from std.Logic use ◌≢◌ };
+
+pub fn verify_connection_request(request: &[u8]) -> Result<VerifiedIdentity, AuthReject>
+    ensures accepted {
+        (v : _) → result ≡ Ok v →
+        specs.RequestSignedBy request.now v.client_key v.cpk v.token v.auth_type
+        × (length v.name ≢ 0)
+    }
+{
+    let Some(req) = ConnectionRequest::from_bytes(request) else {
+        return Err(AuthReject::NotAuthenticated);
+    };
+    let auth_type = if req.authentication_type == AUTH_FULL {
+        AuthType::Full
+    } else if req.authentication_type == AUTH_SELF_SIGNED {
+        AuthType::SelfSigned
+    } else {
+        return Err(AuthReject::NotAuthenticated);
+    };
+    let Some(token) = req.token else {
+        return Err(AuthReject::NoCertificate);
+    };
+    let identity = GameServerToken::parse(&token);
+    let cpk_str = identity.get_client_public_key();
+    let Some(client_key) = decode_subject_public_key_info(cpk_str) else {
+        return Err(AuthReject::NotAuthenticated);
+    };
+    if auth_type == AuthType::SelfSigned && !token.verify(&client_key) {
+        return Err(AuthReject::NotAuthenticated);
+    }
+    if req.client_data.x5u() != cpk_str || !req.client_data.verify(&client_key) {
+        return Err(AuthReject::NotAuthenticated);
+    }
+    let xuid = String::from(identity.get_xuid());
+    let name = if xuid.is_empty() {
+        String::from(req.client_data.claim("ThirdPartyName"))
+    } else {
+        String::from(identity.get_display_name())
+    };
+    if name.is_empty() {
+        return Err(AuthReject::InvalidName);
+    }
+    let id = if xuid.is_empty() {
+        UuidUtils::generate_offline_player_uuid(name.as_str())
+    } else {
+        UuidUtils::generate_xuid_player_uuid(xuid.as_str())
+    };
+    let client_data = clone_client_data_object(req.client_data.claims());
+    let cpk = String::from(cpk_str);
+    Ok(VerifiedIdentity {
+        id,
+        xuid,
+        name,
+        client_key,
+        cpk,
+        auth_type,
+        client_data,
+        token,
+    })
+}

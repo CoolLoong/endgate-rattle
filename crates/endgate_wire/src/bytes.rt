@@ -1,0 +1,188 @@
+use core::marker::Model;
+use std::sync::Arc;
+
+ghost { from Rattle.core.specs.Traits.Cmp use is_eq, list_eq, nat_cmp };
+
+#[derive(Clone, Drop)]
+pub struct Bytes {
+    buf: Arc<Vec<u8>>,
+    start: usize,
+    end: usize,
+    ghost valid: { (start ≤ end) × (end ≤ length buf) },
+}
+
+impl Model for Bytes {
+    ghost Value = { List ℕ };
+    ghost Bytes = { λ buf start end. drop start (take end buf) };
+}
+
+impl Bytes {
+    pub fn empty() -> Bytes
+        ensures { result ≡ [] }
+    {
+        Bytes {
+            buf: Arc::new(Vec::new()),
+            start: 0,
+            end: 0,
+        }
+    }
+
+    pub fn from_vec(vec: Vec<u8>) -> Bytes
+        ensures { result ≡ vec }
+    {
+        let end = vec.len();
+        Bytes {
+            buf: Arc::new(vec),
+            start: 0,
+            end,
+        }
+    }
+
+    pub fn copy_from_slice(bytes: &[u8]) -> Bytes
+        ensures { result ≡ bytes.now }
+    {
+        let mut vec = Vec::with_capacity(bytes.len());
+        vec.extend_from_copies(bytes);
+        Bytes::from_vec(vec)
+    }
+
+    pub fn as_slice(&self) -> &[u8]
+        ensures { result.now ≡ self.now }
+    {
+        &self.buf.as_ref().as_slice()[self.start..self.end]
+    }
+
+    pub fn into_vec(self) -> Vec<u8>
+        ensures { result ≡ self }
+    {
+        if self.start == 0 && self.end == self.buf.as_ref().len() {
+            match Arc::try_unwrap(self.buf) {
+                Ok(v) => return v,
+                Err(arc) => {
+                    let mut vec = Vec::with_capacity(self.end);
+                    vec.extend_from_copies(&arc.as_ref().as_slice()[0..self.end]);
+                    return vec;
+                }
+            }
+        }
+        let mut vec = Vec::with_capacity(self.len());
+        vec.extend_from_copies(self.as_slice());
+        vec
+    }
+
+    pub fn len(&self) -> usize
+        ensures { result ≡ length self.now }
+    {
+        self.end - self.start
+    }
+
+    pub fn is_empty(&self) -> bool
+        ensures { result ≡ eqb (length self.now) 0 }
+    {
+        self.start == self.end
+    }
+
+    pub fn slice(&self, begin: usize, finish: usize) -> Bytes
+        requires { (begin ≤ finish) × (finish ≤ length self.now) }
+        ensures { result ≡ drop begin (take finish self.now) }
+    {
+        Bytes {
+            buf: self.buf.clone(),
+            start: self.start + begin,
+            end: self.start + finish,
+        }
+    }
+
+    pub fn slice_from(&self, begin: usize) -> Bytes
+        requires { begin ≤ length self.now }
+        ensures { result ≡ drop begin self.now }
+    {
+        self.slice(begin, self.len())
+    }
+
+    pub fn same_bytes(&self, other: &Bytes) -> bool
+        ensures { result ≡ list_eq (λ a b. is_eq (nat_cmp a b)) self.now other.now }
+    {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl PartialEq for Bytes {
+    ghost eq = { λ x y. list_eq (λ a b. is_eq (nat_cmp a b)) x y };
+
+    fn eq(&self, other: &Bytes) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for Bytes {}
+
+#[derive(Clone, Drop)]
+pub struct BStr {
+    pub inner: Bytes,
+}
+
+impl Model for BStr {
+    ghost Value = { List ℕ };
+    ghost BStr = { λ inner. inner };
+}
+
+impl BStr {
+    pub fn empty() -> BStr
+        ensures { result ≡ [] }
+    {
+        BStr {
+            inner: Bytes::empty(),
+        }
+    }
+
+    pub fn from_bytes(bytes: Bytes) -> BStr
+        ensures { result ≡ bytes }
+    {
+        BStr { inner: bytes }
+    }
+
+    pub fn from_vec(vec: Vec<u8>) -> BStr
+        ensures { result ≡ vec }
+    {
+        BStr {
+            inner: Bytes::from_vec(vec),
+        }
+    }
+
+    pub fn from_str(text: &str) -> BStr
+        ensures { result ≡ text.now }
+    {
+        BStr {
+            inner: Bytes::copy_from_slice(text.as_bytes()),
+        }
+    }
+
+    pub fn as_bytes(&self) -> &[u8]
+        ensures { result.now ≡ self.now }
+    {
+        self.inner.as_slice()
+    }
+
+    pub fn len(&self) -> usize
+        ensures { result ≡ length self.now }
+    {
+        self.inner.len()
+    }
+
+    pub fn is_empty(&self) -> bool
+        ensures { result ≡ eqb (length self.now) 0 }
+    {
+        self.inner.is_empty()
+    }
+}
+
+impl PartialEq for BStr {
+    ghost eq = { λ x y. list_eq (λ a b. is_eq (nat_cmp a b)) x y };
+
+    fn eq(&self, other: &BStr) -> bool {
+        self.inner == other.inner
+    }
+}
+
+impl Eq for BStr {}

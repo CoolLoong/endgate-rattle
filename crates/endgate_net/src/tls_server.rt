@@ -1,0 +1,975 @@
+use crate::tls13::{
+    AppSecrets, CONTENT_ALERT, CONTENT_APPLICATION_DATA, CONTENT_CHANGE_CIPHER_SPEC,
+    CONTENT_HANDSHAKE, GROUP_SECP256R1, GROUP_X25519, HS_CERTIFICATE, HS_CERTIFICATE_VERIFY,
+    HS_CLIENT_HELLO, HS_ENCRYPTED_EXTENSIONS, HS_FINISHED, HS_KEY_UPDATE, HS_SERVER_HELLO,
+    MAX_CIPHERTEXT_LEN, MAX_PLAINTEXT_LEN, TLS_AES_128_GCM_SHA256, TlsError, TlsGroup,
+    TlsTrafficKeys, build_client_finished, build_key_update, compute_finished_verify_data,
+    derive_application_secrets, derive_handshake_secrets, is_downgrade_random, push_u16_be,
+    push_u24_be, read_u16_be, read_u24_be, update_traffic_secret, wrap_plaintext_record,
+};
+use crate::tls_client::{MAX_HANDSHAKE_BUF, MAX_RECORD_PAYLOAD, ct_eq_32, pop_handshake_message};
+use endgate_crypto::{
+    Affine256, P256SigningKey, P384SigningKey, U256, ecdsa_p256_raw_to_der, ecdsa_p384_raw_to_der,
+    is_on_p256, p256_base_mul, p256_n, p256_p, p256_scalar_mul, rsa_sign_pss_sha256, sha256,
+    sign_es256, sign_es384, x25519, x25519_base, x25519_is_zero,
+};
+
+ghost { from Rattle.endgate_net.types use tls_server-TlsServerPhase as TlsServerPhase };
+ghost { from native.List use length };
+ghost { from std.Logic use ◌≢◌ };
+
+const MAX_CH_BYTES: usize = 65536;
+const SIG_ECDSA_SECP256R1_SHA256: u16 = 0x0403;
+const SIG_ECDSA_SECP384R1_SHA384: u16 = 0x0503;
+const SIG_RSA_PSS_RSAE_SHA256: u16 = 0x0804;
+
+const HELLO_RETRY_RANDOM: [u8; 32] = [
+    0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91,
+    0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c,
+];
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub enum TlsServerKey {
+    EcP256(P256SigningKey),
+    EcP384(P384SigningKey),
+    Rsa {
+        n: Vec<u8>,
+        e: Vec<u8>,
+        d: Vec<u8>,
+    },
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct TlsServerConfig {
+    pub cert_chain: Vec<Vec<u8>>,
+    pub key: TlsServerKey,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TlsServerPhase {
+    AwaitClientFinished,
+    Connected,
+    Closed,
+    Failed,
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct ParsedClientHello {
+    pub legacy_session_id: Vec<u8>,
+    pub group: TlsGroup,
+    pub peer_public_key: Vec<u8>,
+    pub offer_alpn_http11: bool,
+    pub has_es256: bool,
+    pub has_es384: bool,
+    pub has_rsa_pss_256: bool,
+}
+
+#[total]
+pub const fn tls_fatal_alert(desc: u8) -> [u8; 7] {
+    [CONTENT_ALERT, 0x03, 0x03, 0x00, 0x02, 0x02, desc]
+}
+
+#[total]
+pub fn extract_client_hello_from_record(buf: &[u8]) -> Result<Option<(Vec<u8>, usize)>, TlsError> {
+    if buf.len() < 5 {
+        return Ok(None);
+    }
+    let mut off: usize = 0;
+    let mut hs_acc: Vec<u8> = Vec::new();
+    'ech_rec: while off < buf.len() {
+        if buf.len() - off < 5 {
+            return Ok(None);
+        }
+        let ctype = buf[off];
+        let major = buf[off + 1];
+        let minor = buf[off + 2];
+        if ctype != CONTENT_HANDSHAKE || major != 0x03 || minor > 0x03 {
+            return Err(TlsError::UnsupportedVersion);
+        }
+        let rlen = ((buf[off + 3] as usize) << 8) | (buf[off + 4] as usize);
+        if rlen == 0 || rlen > 16384 {
+            return Err(TlsError::RecordTooLarge);
+        }
+        if buf.len() - off < 5 + rlen {
+            return Ok(None);
+        }
+        if rlen > MAX_CH_BYTES - hs_acc.len() {
+            return Err(TlsError::RecordTooLarge);
+        }
+        hs_acc.extend_from_copies(&buf[off + 5..off + 5 + rlen]);
+        off += 5 + rlen;
+        if hs_acc.len() >= 4 {
+            if hs_acc[0] != HS_CLIENT_HELLO {
+                return Err(TlsError::InvalidHandshakeMessage);
+            }
+            let body_len =
+                ((hs_acc[1] as usize) << 16) | ((hs_acc[2] as usize) << 8) | (hs_acc[3] as usize);
+            if body_len > MAX_CH_BYTES - 4 {
+                return Err(TlsError::RecordTooLarge);
+            }
+            let need = 4 + body_len;
+            if hs_acc.len() >= need {
+                hs_acc.truncate(need);
+                return Ok(Some((hs_acc, off)));
+            }
+        }
+    }
+    Ok(None)
+}
+
+#[total]
+pub fn parse_client_hello(hs_raw: &[u8]) -> Result<ParsedClientHello, TlsError> {
+    if hs_raw.len() < 4 || hs_raw[0] != HS_CLIENT_HELLO {
+        return Err(TlsError::InvalidHandshakeMessage);
+    }
+    let Some(body_len) = read_u24_be(hs_raw, 1) else {
+        return Err(TlsError::InvalidHandshakeMessage);
+    };
+    if hs_raw.len() - 4 != body_len {
+        return Err(TlsError::InvalidHandshakeMessage);
+    }
+    let b = &hs_raw[4..hs_raw.len()];
+    if b.len() < 38 {
+        return Err(TlsError::InvalidHandshakeMessage);
+    }
+    if b[0] != 0x03 || b[1] != 0x03 {
+        return Err(TlsError::UnsupportedVersion);
+    }
+    let sid_len = b[34] as usize;
+    if sid_len > 32 || b.len() - 35 < sid_len + 2 {
+        return Err(TlsError::InvalidHandshakeMessage);
+    }
+    let mut legacy_session_id = Vec::with_capacity(sid_len);
+    legacy_session_id.extend_from_copies(&b[35..35 + sid_len]);
+    let cs_off = 35 + sid_len;
+    let Some(cs_len_u16) = read_u16_be(b, cs_off) else {
+        return Err(TlsError::InvalidHandshakeMessage);
+    };
+    let cs_len = cs_len_u16 as usize;
+    if cs_len == 0 || (cs_len & 1) != 0 || b.len() - (cs_off + 2) < cs_len + 1 {
+        return Err(TlsError::InvalidHandshakeMessage);
+    }
+    let cs_start = cs_off + 2;
+    let cs_end = cs_start + cs_len;
+    let mut cs_pos = cs_start;
+    let mut got_aes128_gcm = false;
+    'ch_cs: while cs_end - cs_pos >= 2 {
+        let Some(cs) = read_u16_be(b, cs_pos) else {
+            return Err(TlsError::InvalidHandshakeMessage);
+        };
+        if cs == TLS_AES_128_GCM_SHA256 {
+            got_aes128_gcm = true;
+        }
+        cs_pos += 2;
+    }
+    let comp_len = b[cs_end] as usize;
+    if comp_len != 1 || b.len() - (cs_end + 1) < comp_len + 2 || b[cs_end + 1] != 0 {
+        return Err(TlsError::InvalidHandshakeMessage);
+    }
+    let ext_len_off = cs_end + 1 + comp_len;
+    let Some(ext_total_u16) = read_u16_be(b, ext_len_off) else {
+        return Err(TlsError::InvalidHandshakeMessage);
+    };
+    let ext_start = ext_len_off + 2;
+    let ext_len = ext_total_u16 as usize;
+    if b.len() - ext_start != ext_len {
+        return Err(TlsError::InvalidHandshakeMessage);
+    }
+
+    let exts = &b[ext_start..b.len()];
+    let mut pos: usize = 0;
+    let mut saw_sv = false;
+    let mut saw_sa = false;
+    let mut saw_alpn = false;
+    let mut saw_ks = false;
+    let mut got_tls13 = false;
+    let mut has_es256 = false;
+    let mut has_es384 = false;
+    let mut has_rsa_pss_256 = false;
+    let mut offer_alpn_http11 = false;
+    let mut x25519_key: Vec<u8> = Vec::new();
+    let mut p256_key: Vec<u8> = Vec::new();
+
+    'ch_ext: while pos < exts.len() {
+        let Some(ext_type) = read_u16_be(exts, pos) else {
+            return Err(TlsError::InvalidHandshakeMessage);
+        };
+        let Some(elen_u16) = read_u16_be(exts, pos + 2) else {
+            return Err(TlsError::InvalidHandshakeMessage);
+        };
+        let elen = elen_u16 as usize;
+        pos += 4;
+        if elen > exts.len() - pos {
+            return Err(TlsError::InvalidHandshakeMessage);
+        }
+        let edata = &exts[pos..pos + elen];
+        pos += elen;
+
+        match ext_type {
+            0x002b => {
+                if saw_sv || edata.is_empty() {
+                    return Err(TlsError::InvalidHandshakeMessage);
+                }
+                saw_sv = true;
+                let vlen = edata[0] as usize;
+                if (vlen & 1) != 0 || 1 + vlen != edata.len() {
+                    return Err(TlsError::InvalidHandshakeMessage);
+                }
+                let mut sv_pos: usize = 1;
+                let sv_end = 1 + vlen;
+                'ch_sv: while sv_end - sv_pos >= 2 {
+                    let Some(ver) = read_u16_be(edata, sv_pos) else {
+                        return Err(TlsError::InvalidHandshakeMessage);
+                    };
+                    if ver == 0x0304 {
+                        got_tls13 = true;
+                    }
+                    sv_pos += 2;
+                }
+            }
+            0x000d => {
+                if saw_sa {
+                    return Err(TlsError::InvalidHandshakeMessage);
+                }
+                saw_sa = true;
+                let Some(salen_u16) = read_u16_be(edata, 0) else {
+                    return Err(TlsError::InvalidHandshakeMessage);
+                };
+                let salen = salen_u16 as usize;
+                if (salen & 1) != 0 || 2 + salen != edata.len() {
+                    return Err(TlsError::InvalidHandshakeMessage);
+                }
+                let mut sa_pos: usize = 2;
+                let sa_end = 2 + salen;
+                'ch_sa: while sa_end - sa_pos >= 2 {
+                    let Some(alg) = read_u16_be(edata, sa_pos) else {
+                        return Err(TlsError::InvalidHandshakeMessage);
+                    };
+                    match alg {
+                        SIG_ECDSA_SECP256R1_SHA256 => has_es256 = true,
+                        SIG_ECDSA_SECP384R1_SHA384 => has_es384 = true,
+                        SIG_RSA_PSS_RSAE_SHA256 => has_rsa_pss_256 = true,
+                        _ => {}
+                    }
+                    sa_pos += 2;
+                }
+            }
+            0x0010 => {
+                if saw_alpn {
+                    return Err(TlsError::InvalidHandshakeMessage);
+                }
+                saw_alpn = true;
+                if let Some(aplen_u16) = read_u16_be(edata, 0) {
+                    let aplen = aplen_u16 as usize;
+                    if 2 + aplen == edata.len() {
+                        let mut ap_pos: usize = 2;
+                        let ap_end = 2 + aplen;
+                        'ch_alpn: while ap_pos < ap_end {
+                            let plen = edata[ap_pos] as usize;
+                            ap_pos += 1;
+                            if plen == 0 || plen > ap_end - ap_pos {
+                                break;
+                            }
+                            if &edata[ap_pos..ap_pos + plen] == b"http/1.1" {
+                                offer_alpn_http11 = true;
+                            }
+                            ap_pos += plen;
+                        }
+                    }
+                }
+            }
+            0x0033 => {
+                if saw_ks {
+                    return Err(TlsError::InvalidHandshakeMessage);
+                }
+                saw_ks = true;
+                let Some(kslen_u16) = read_u16_be(edata, 0) else {
+                    return Err(TlsError::InvalidKeyShare);
+                };
+                let kslen = kslen_u16 as usize;
+                if 2 + kslen != edata.len() {
+                    return Err(TlsError::InvalidKeyShare);
+                }
+                let mut ks_pos: usize = 2;
+                let ks_end = 2 + kslen;
+                'ch_ks: while ks_pos < ks_end {
+                    let Some(grp) = read_u16_be(edata, ks_pos) else {
+                        return Err(TlsError::InvalidKeyShare);
+                    };
+                    let Some(kl_u16) = read_u16_be(edata, ks_pos + 2) else {
+                        return Err(TlsError::InvalidKeyShare);
+                    };
+                    let kl = kl_u16 as usize;
+                    ks_pos += 4;
+                    if kl > ks_end - ks_pos {
+                        return Err(TlsError::InvalidKeyShare);
+                    }
+                    if grp == GROUP_X25519 && kl == 32 && x25519_key.is_empty() {
+                        x25519_key.extend_from_copies(&edata[ks_pos..ks_pos + kl]);
+                    } else if grp == GROUP_SECP256R1 && kl == 65 && p256_key.is_empty() {
+                        p256_key.extend_from_copies(&edata[ks_pos..ks_pos + kl]);
+                    }
+                    ks_pos += kl;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if !got_tls13 {
+        return Err(TlsError::UnsupportedVersion);
+    }
+    if !got_aes128_gcm {
+        return Err(TlsError::UnsupportedCipherSuite);
+    }
+    let (group, peer_public_key) = if x25519_key.len() == 32 {
+        (TlsGroup::X25519, x25519_key)
+    } else if p256_key.len() == 65 {
+        (TlsGroup::Secp256r1, p256_key)
+    } else {
+        return Err(TlsError::MissingKeyShare);
+    };
+
+    Ok(ParsedClientHello {
+        legacy_session_id,
+        group,
+        peer_public_key,
+        offer_alpn_http11,
+        has_es256,
+        has_es384,
+        has_rsa_pss_256,
+    })
+}
+
+#[total]
+fn build_server_hello(
+    server_random: &[u8; 32],
+    legacy_session_id: &[u8],
+    group: TlsGroup,
+    server_pk: &[u8],
+) -> Result<Vec<u8>, TlsError> {
+    if legacy_session_id.len() > 32 || server_pk.len() > 256 {
+        return Err(TlsError::InvalidParameter);
+    }
+    let grp_id = match group {
+        TlsGroup::X25519 => GROUP_X25519,
+        TlsGroup::Secp256r1 => GROUP_SECP256R1,
+    };
+    let ks_ext_len = 4 + server_pk.len();
+    let exts_len = 6 + 4 + ks_ext_len;
+    let body_len = 2 + 32 + 1 + legacy_session_id.len() + 2 + 1 + 2 + exts_len;
+    let mut msg = Vec::with_capacity(4 + body_len);
+    msg.push(HS_SERVER_HELLO);
+    push_u24_be(&mut msg, body_len);
+    msg.push(0x03);
+    msg.push(0x03);
+    msg.extend_from_copies(server_random);
+    msg.push(legacy_session_id.len() as u8);
+    msg.extend_from_copies(legacy_session_id);
+    push_u16_be(&mut msg, TLS_AES_128_GCM_SHA256);
+    msg.push(0x00);
+    push_u16_be(&mut msg, exts_len as u16);
+    push_u16_be(&mut msg, 0x002b);
+    push_u16_be(&mut msg, 2);
+    push_u16_be(&mut msg, 0x0304);
+    push_u16_be(&mut msg, 0x0033);
+    push_u16_be(&mut msg, ks_ext_len as u16);
+    push_u16_be(&mut msg, grp_id);
+    push_u16_be(&mut msg, server_pk.len() as u16);
+    msg.extend_from_copies(server_pk);
+    Ok(msg)
+}
+
+#[total]
+fn build_encrypted_extensions(offer_alpn_http11: bool) -> Vec<u8> {
+    if offer_alpn_http11 {
+        let mut msg = Vec::with_capacity(21);
+        msg.push(HS_ENCRYPTED_EXTENSIONS);
+        push_u24_be(&mut msg, 17);
+        push_u16_be(&mut msg, 15);
+        push_u16_be(&mut msg, 0x0010);
+        push_u16_be(&mut msg, 11);
+        push_u16_be(&mut msg, 9);
+        msg.push(8);
+        msg.extend_from_copies(b"http/1.1");
+        msg
+    } else {
+        let mut msg = Vec::with_capacity(6);
+        msg.push(HS_ENCRYPTED_EXTENSIONS);
+        push_u24_be(&mut msg, 2);
+        push_u16_be(&mut msg, 0);
+        msg
+    }
+}
+
+#[total]
+fn build_certificate_message(certs: &[Vec<u8>]) -> Result<Vec<u8>, TlsError> {
+    if certs.is_empty() {
+        return Err(TlsError::InvalidCertificateList);
+    }
+    let mut list_len: usize = 0;
+    let mut i: usize = 0;
+    'cert_sum: while i < certs.len() {
+        let cl = certs[i].len();
+        if cl == 0 || cl > 65536 || cl + 5 > 16777215 - list_len {
+            return Err(TlsError::InvalidCertificateList);
+        }
+        list_len += cl + 5;
+        i += 1;
+    }
+    let body_len = 1 + 3 + list_len;
+    let mut msg = Vec::with_capacity(4 + body_len);
+    msg.push(HS_CERTIFICATE);
+    push_u24_be(&mut msg, body_len);
+    msg.push(0x00);
+    push_u24_be(&mut msg, list_len);
+    let mut j: usize = 0;
+    'cert_wr: while j < certs.len() {
+        let der = certs[j].as_slice();
+        push_u24_be(&mut msg, der.len());
+        msg.extend_from_copies(der);
+        push_u16_be(&mut msg, 0);
+        j += 1;
+    }
+    Ok(msg)
+}
+
+#[total]
+fn build_certificate_verify(
+    key: &TlsServerKey,
+    transcript_hash: &[u8; 32],
+    salt: &[u8; 32],
+) -> Result<Vec<u8>, TlsError> {
+    let mut content = Vec::with_capacity(130);
+    content.extend_with_copies(0x20u8, 64);
+    content.extend_from_copies(b"TLS 1.3, server CertificateVerify");
+    content.push(0x00);
+    content.extend_from_copies(transcript_hash);
+
+    let (scheme, sig) = match key {
+        TlsServerKey::EcP256(sk) => {
+            let Some(raw) = sign_es256(sk, content.as_slice()) else {
+                return Err(TlsError::BadCertificateVerify);
+            };
+            let mut r = [0u8; 32];
+            let mut s = [0u8; 32];
+            r.copy_from_slice(&raw[0..32]);
+            s.copy_from_slice(&raw[32..64]);
+            (SIG_ECDSA_SECP256R1_SHA256, ecdsa_p256_raw_to_der(&r, &s))
+        }
+        TlsServerKey::EcP384(sk) => {
+            let Some(raw) = sign_es384(sk, content.as_slice()) else {
+                return Err(TlsError::BadCertificateVerify);
+            };
+            let mut r = [0u8; 48];
+            let mut s = [0u8; 48];
+            r.copy_from_slice(&raw[0..48]);
+            s.copy_from_slice(&raw[48..96]);
+            (SIG_ECDSA_SECP384R1_SHA384, ecdsa_p384_raw_to_der(&r, &s))
+        }
+        TlsServerKey::Rsa { n, e: _, d } => {
+            let Some(sig) = rsa_sign_pss_sha256(n.as_slice(), d.as_slice(), content.as_slice(), salt)
+            else {
+                return Err(TlsError::BadCertificateVerify);
+            };
+            (SIG_RSA_PSS_RSAE_SHA256, sig)
+        }
+    };
+    if sig.len() > 65531 {
+        return Err(TlsError::RecordTooLarge);
+    }
+    let body_len = 4 + sig.len();
+    let mut msg = Vec::with_capacity(4 + body_len);
+    msg.push(HS_CERTIFICATE_VERIFY);
+    push_u24_be(&mut msg, body_len);
+    push_u16_be(&mut msg, scheme);
+    push_u16_be(&mut msg, sig.len() as u16);
+    msg.extend_from_copies(sig.as_slice());
+    Ok(msg)
+}
+
+#[total]
+fn encrypt_records_chunked(
+    keys: &mut TlsTrafficKeys,
+    content_type: u8,
+    data: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<(), TlsError> {
+    let mut off: usize = 0;
+    'enc_ch: while off < data.len() {
+        let rem = data.len() - off;
+        let chunk = if rem > 16384 { 16384 } else { rem };
+        let rec = keys.encrypt_record(content_type, &data[off..off + chunk])?;
+        out.extend_from_copies(rec.as_slice());
+        off += chunk;
+    }
+    Ok(())
+}
+
+#[derive(Drop)]
+pub struct TlsServerSession {
+    phase: TlsServerPhase,
+    peer_closed: bool,
+    client_hs_keys: TlsTrafficKeys,
+    expected_client_finished: [u8; 32],
+    app: AppSecrets,
+    hs_buf: Vec<u8>,
+    rec_buf: Vec<u8>,
+    out: Vec<Vec<u8>>,
+    app_in: Vec<Vec<u8>>,
+    ghost bounded: { (length hs_buf ≤ 262144) × (length rec_buf ≤ 18437) },
+    ghost app_gate: { (length app_in ≢ 0) → (phase ≡ TlsServerPhase.Connected) },
+}
+
+#[total]
+pub fn tls_server_handshake(
+    ch_raw: &[u8],
+    cfg: &TlsServerConfig,
+    entropy: &[u8; 96],
+) -> Result<(Vec<u8>, TlsServerSession), TlsError> {
+    let ch = parse_client_hello(ch_raw)?;
+    let sig_ok = match &cfg.key {
+        TlsServerKey::EcP256(_) => ch.has_es256,
+        TlsServerKey::EcP384(_) => ch.has_es384,
+        TlsServerKey::Rsa { .. } => ch.has_rsa_pss_256,
+    };
+    if !sig_ok {
+        return Err(TlsError::UnsupportedSignatureScheme);
+    }
+
+    let mut server_random = [0u8; 32];
+    server_random.copy_from_slice(&entropy[0..32]);
+    if server_random == HELLO_RETRY_RANDOM || is_downgrade_random(&server_random) {
+        server_random[31] = server_random[31] ^ 0xff;
+    }
+
+    let (server_pk, shared_secret): (Vec<u8>, [u8; 32]) = match ch.group {
+        TlsGroup::X25519 => {
+            if ch.peer_public_key.len() != 32 {
+                return Err(TlsError::InvalidKeyShare);
+            }
+            let mut sk = [0u8; 32];
+            sk.copy_from_slice(&entropy[32..64]);
+            let pk = x25519_base(&sk);
+            let mut peer = [0u8; 32];
+            peer.copy_from_slice(ch.peer_public_key.as_slice());
+            let shared = x25519(&sk, &peer);
+            if x25519_is_zero(&shared) {
+                return Err(TlsError::InvalidKeyShare);
+            }
+            let mut pk_vec = Vec::with_capacity(32);
+            pk_vec.extend_from_copies(&pk);
+            (pk_vec, shared)
+        }
+        TlsGroup::Secp256r1 => {
+            if ch.peer_public_key.len() != 65 || ch.peer_public_key[0] != 0x04 {
+                return Err(TlsError::InvalidKeyShare);
+            }
+            let mut px_b = [0u8; 32];
+            let mut py_b = [0u8; 32];
+            px_b.copy_from_slice(&ch.peer_public_key[1..33]);
+            py_b.copy_from_slice(&ch.peer_public_key[33..65]);
+            let px = U256::from_be_bytes(&px_b);
+            let py = U256::from_be_bytes(&py_b);
+            let p = p256_p();
+            if !px.lt(p) || !py.lt(p) || !is_on_p256(px, py) {
+                return Err(TlsError::InvalidKeyShare);
+            }
+            let mut sk_raw = [0u8; 32];
+            sk_raw.copy_from_slice(&entropy[32..64]);
+            sk_raw[0] = sk_raw[0] & 0x7f;
+            let mut sk = U256::from_be_bytes(&sk_raw);
+            let n = p256_n();
+            if sk.is_zero() || !sk.lt(n) {
+                sk = U256::one();
+            }
+            let Affine256::Point { x: sx, y: sy } = p256_base_mul(sk) else {
+                return Err(TlsError::InvalidKeyShare);
+            };
+            let Affine256::Point { x: shx, y: _ } = p256_scalar_mul(sk, px, py) else {
+                return Err(TlsError::InvalidKeyShare);
+            };
+            let sxb = sx.to_be_bytes();
+            let syb = sy.to_be_bytes();
+            let mut pk_arr = [0u8; 65];
+            pk_arr[0] = 0x04;
+            let mut i: usize = 0;
+            'srv_pk: while i < 32 {
+                pk_arr[1 + i] = sxb[i];
+                pk_arr[33 + i] = syb[i];
+                i += 1;
+            }
+            let mut pk_vec = Vec::with_capacity(65);
+            pk_vec.extend_from_copies(&pk_arr);
+            (pk_vec, shx.to_be_bytes())
+        }
+    };
+
+    let sh_hs = build_server_hello(
+        &server_random,
+        ch.legacy_session_id.as_slice(),
+        ch.group,
+        server_pk.as_slice(),
+    )?;
+
+    let mut transcript = Vec::with_capacity(ch_raw.len().saturating_add(4096));
+    transcript.extend_from_copies(ch_raw);
+    transcript.extend_from_copies(sh_hs.as_slice());
+    let ch_sh_hash = sha256(transcript.as_slice());
+    let mut hs_sec = derive_handshake_secrets(&shared_secret, &ch_sh_hash);
+
+    let ee_hs = build_encrypted_extensions(ch.offer_alpn_http11);
+    transcript.extend_from_copies(ee_hs.as_slice());
+
+    let cert_hs = build_certificate_message(cfg.cert_chain.as_slice())?;
+    transcript.extend_from_copies(cert_hs.as_slice());
+
+    let cv_hash = sha256(transcript.as_slice());
+    let mut salt = [0u8; 32];
+    salt.copy_from_slice(&entropy[64..96]);
+    let cv_hs = build_certificate_verify(&cfg.key, &cv_hash, &salt)?;
+    transcript.extend_from_copies(cv_hs.as_slice());
+
+    let sf_hash = sha256(transcript.as_slice());
+    let sf_hs = build_client_finished(&hs_sec.server_finished_key, &sf_hash);
+    transcript.extend_from_copies(sf_hs.as_slice());
+
+    let sf_done_hash = sha256(transcript.as_slice());
+    let app = derive_application_secrets(&hs_sec.handshake_secret, &sf_done_hash);
+    let expected_client_finished =
+        compute_finished_verify_data(&hs_sec.client_finished_key, &sf_done_hash);
+
+    let sh_rec = wrap_plaintext_record(CONTENT_HANDSHAKE, 0x03, sh_hs.as_slice())?;
+    let mut enc_plain = Vec::with_capacity(
+        ee_hs
+            .len()
+            .saturating_add(cert_hs.len())
+            .saturating_add(cv_hs.len())
+            .saturating_add(sf_hs.len()),
+    );
+    enc_plain.extend_from_copies(ee_hs.as_slice());
+    enc_plain.extend_from_copies(cert_hs.as_slice());
+    enc_plain.extend_from_copies(cv_hs.as_slice());
+    enc_plain.extend_from_copies(sf_hs.as_slice());
+
+    let mut flight = Vec::with_capacity(sh_rec.len().saturating_add(enc_plain.len()).saturating_add(64));
+    flight.extend_from_copies(sh_rec.as_slice());
+    if !ch.legacy_session_id.is_empty() {
+        flight.extend_from_copies(&[CONTENT_CHANGE_CIPHER_SPEC, 0x03, 0x03, 0x00, 0x01, 0x01]);
+    }
+    encrypt_records_chunked(
+        &mut hs_sec.server_hs_keys,
+        CONTENT_HANDSHAKE,
+        enc_plain.as_slice(),
+        &mut flight,
+    )?;
+
+    let session = TlsServerSession {
+        phase: TlsServerPhase::AwaitClientFinished,
+        peer_closed: false,
+        client_hs_keys: hs_sec.client_hs_keys,
+        expected_client_finished,
+        app,
+        hs_buf: Vec::new(),
+        rec_buf: Vec::new(),
+        out: Vec::new(),
+        app_in: Vec::new(),
+    };
+    Ok((flight, session))
+}
+
+impl TlsServerSession {
+    #[total]
+    pub const fn phase(&self) -> TlsServerPhase
+        ensures { result ≡ self.now.phase }
+    {
+        self.phase
+    }
+
+    #[total]
+    pub const fn is_peer_closed(&self) -> bool {
+        match self.phase {
+            TlsServerPhase::Closed => true,
+            _ => self.peer_closed,
+        }
+    }
+
+    #[total]
+    pub fn poll_output(&mut self) -> Option<Vec<u8>> {
+        if self.out.is_empty() {
+            return None;
+        }
+        Some(self.out.remove(0))
+    }
+
+    #[total]
+    pub fn poll_app(&mut self) -> Option<Vec<u8>>
+        ensures { (d : _) → result ≡ Some d → self.old.phase ≡ TlsServerPhase.Connected }
+    {
+        if self.app_in.is_empty() {
+            if self.peer_closed && self.phase == TlsServerPhase::Connected {
+                self.phase = TlsServerPhase::Closed;
+            }
+            return None;
+        }
+        let chunk = self.app_in.remove(0);
+        if self.app_in.is_empty() && self.peer_closed && self.phase == TlsServerPhase::Connected {
+            self.phase = TlsServerPhase::Closed;
+        }
+        Some(chunk)
+    }
+
+    #[total]
+    pub fn encrypt_app_and_close(&mut self, data: &[u8]) -> Result<Vec<u8>, TlsError> {
+        if self.phase != TlsServerPhase::Connected {
+            return Err(TlsError::InvalidHandshakeMessage);
+        }
+        let mut out = Vec::with_capacity(data.len().saturating_add(64));
+        let mut oi: usize = 0;
+        'eac_out: while oi < self.out.len() {
+            out.extend_from_copies(self.out[oi].as_slice());
+            oi += 1;
+        }
+        self.out.clear();
+        encrypt_records_chunked(
+            &mut self.app.server_app_keys,
+            CONTENT_APPLICATION_DATA,
+            data,
+            &mut out,
+        )?;
+        let alert = self
+            .app
+            .server_app_keys
+            .encrypt_record(CONTENT_ALERT, &[1, 0])?;
+        out.extend_from_copies(alert.as_slice());
+        self.app_in.clear();
+        self.phase = TlsServerPhase::Closed;
+        Ok(out)
+    }
+
+    #[total]
+    fn fail(&mut self, err: TlsError) -> Result<(), TlsError> {
+        self.app_in.clear();
+        self.phase = TlsServerPhase::Failed;
+        Err(err)
+    }
+
+    #[total]
+    fn append_hs(&mut self, bytes: &[u8]) -> Result<(), TlsError> {
+        if self.hs_buf.len() > MAX_HANDSHAKE_BUF
+            || bytes.len() > MAX_HANDSHAKE_BUF - self.hs_buf.len()
+        {
+            return self.fail(TlsError::RecordTooLarge);
+        }
+        self.hs_buf.extend_from_copies(bytes);
+        Ok(())
+    }
+
+    #[total]
+    fn drain_handshake(&mut self) -> Result<(), TlsError> {
+        let mut guard: usize = 0;
+        'srv_dh: while guard < 16 {
+            guard += 1;
+            if self.phase != TlsServerPhase::AwaitClientFinished {
+                return Ok(());
+            }
+            let Some((ht, _raw, body)) = pop_handshake_message(&mut self.hs_buf) else {
+                return Ok(());
+            };
+            if ht != HS_FINISHED || body.len() != 32 || !self.hs_buf.is_empty() {
+                return self.fail(TlsError::BadServerFinished);
+            }
+            let mut got = [0u8; 32];
+            got.copy_from_slice(body.as_slice());
+            if !ct_eq_32(&self.expected_client_finished, &got) {
+                return self.fail(TlsError::BadServerFinished);
+            }
+            self.phase = TlsServerPhase::Connected;
+            return Ok(());
+        }
+        Ok(())
+    }
+
+    #[total]
+    fn drain_post_handshake(&mut self) -> Result<(), TlsError> {
+        let mut guard: usize = 0;
+        'srv_ph: while guard < 16 {
+            guard += 1;
+            if self.phase != TlsServerPhase::Connected {
+                return Ok(());
+            }
+            let Some((ht, _raw, body)) = pop_handshake_message(&mut self.hs_buf) else {
+                return Ok(());
+            };
+            if ht == HS_KEY_UPDATE {
+                if body.len() != 1 || body[0] > 1 || !self.hs_buf.is_empty() {
+                    return self.fail(TlsError::InvalidHandshakeMessage);
+                }
+                let req = body[0];
+                let (next_cli_sec, next_cli_keys) =
+                    update_traffic_secret(&self.app.client_app_traffic);
+                self.app.client_app_traffic = next_cli_sec;
+                self.app.client_app_keys = next_cli_keys;
+                if req == 1 {
+                    let ku = build_key_update(0);
+                    let rec = match self.app.server_app_keys.encrypt_record(CONTENT_HANDSHAKE, &ku) {
+                        Ok(v) => v,
+                        Err(e) => return self.fail(e),
+                    };
+                    self.out.push(rec);
+                    let (next_srv_sec, next_srv_keys) =
+                        update_traffic_secret(&self.app.server_app_traffic);
+                    self.app.server_app_traffic = next_srv_sec;
+                    self.app.server_app_keys = next_srv_keys;
+                }
+                continue;
+            }
+            return self.fail(TlsError::InvalidHandshakeMessage);
+        }
+        Ok(())
+    }
+
+    #[total]
+    fn process_record(&mut self, hdr: &[u8; 5], payload: &[u8]) -> Result<(), TlsError> {
+        if self.phase == TlsServerPhase::Closed || self.phase == TlsServerPhase::Failed {
+            return Ok(());
+        }
+        if hdr[0] == CONTENT_CHANGE_CIPHER_SPEC {
+            if self.phase != TlsServerPhase::Connected
+                && self.hs_buf.is_empty()
+                && payload.len() == 1
+                && payload[0] == 1
+            {
+                return Ok(());
+            }
+            return self.fail(TlsError::InvalidHandshakeMessage);
+        }
+        if hdr[0] == CONTENT_ALERT {
+            if self.phase == TlsServerPhase::Connected && payload.len() >= 2 && payload[1] == 0 {
+                self.peer_closed = true;
+                if self.app_in.is_empty() {
+                    self.phase = TlsServerPhase::Closed;
+                }
+                return Ok(());
+            }
+            return self.fail(TlsError::InvalidHandshakeMessage);
+        }
+        if hdr[0] != CONTENT_APPLICATION_DATA
+            || hdr[1] != 0x03
+            || hdr[2] != 0x03
+            || payload.len() > MAX_CIPHERTEXT_LEN
+        {
+            return self.fail(TlsError::InvalidHandshakeMessage);
+        }
+        if self.phase == TlsServerPhase::AwaitClientFinished {
+            let (ct, plain) = match self.client_hs_keys.decrypt_record(hdr, payload) {
+                Ok(v) => v,
+                Err(e) => return self.fail(e),
+            };
+            if plain.len() > MAX_PLAINTEXT_LEN {
+                return self.fail(TlsError::RecordTooLarge);
+            }
+            if ct == CONTENT_HANDSHAKE {
+                if plain.is_empty() {
+                    return self.fail(TlsError::InvalidHandshakeMessage);
+                }
+                self.append_hs(plain.as_slice())?;
+                return self.drain_handshake();
+            }
+            return self.fail(TlsError::InvalidHandshakeMessage);
+        }
+        let (ct, plain) = match self.app.client_app_keys.decrypt_record(hdr, payload) {
+            Ok(v) => v,
+            Err(e) => return self.fail(e),
+        };
+        if plain.len() > MAX_PLAINTEXT_LEN {
+            return self.fail(TlsError::RecordTooLarge);
+        }
+        if ct == CONTENT_APPLICATION_DATA {
+            if !self.hs_buf.is_empty() {
+                return self.fail(TlsError::InvalidHandshakeMessage);
+            }
+            if !plain.is_empty() {
+                self.app_in.push(plain);
+            }
+            Ok(())
+        } else if ct == CONTENT_HANDSHAKE {
+            if plain.is_empty() {
+                return self.fail(TlsError::InvalidHandshakeMessage);
+            }
+            self.append_hs(plain.as_slice())?;
+            self.drain_post_handshake()
+        } else if ct == CONTENT_ALERT {
+            if plain.len() != 2 {
+                return self.fail(TlsError::InvalidHandshakeMessage);
+            }
+            if plain[1] == 0 {
+                self.peer_closed = true;
+                if self.app_in.is_empty() {
+                    self.phase = TlsServerPhase::Closed;
+                }
+                Ok(())
+            } else if plain[1] == 90 {
+                Ok(())
+            } else {
+                self.fail(TlsError::InvalidHandshakeMessage)
+            }
+        } else {
+            self.fail(TlsError::InvalidHandshakeMessage)
+        }
+    }
+
+    #[total]
+    pub fn feed(&mut self, data: &[u8]) -> Result<(), TlsError> {
+        if self.phase == TlsServerPhase::Closed || self.phase == TlsServerPhase::Failed {
+            return Ok(());
+        }
+        let mut off: usize = 0;
+        'srv_fd: while off < data.len() {
+            if self.phase == TlsServerPhase::Closed || self.phase == TlsServerPhase::Failed {
+                return Ok(());
+            }
+            let prev_off = off;
+            if self.rec_buf.len() < 5 {
+                let need = 5 - self.rec_buf.len();
+                let rem = data.len() - off;
+                let take = if rem < need { rem } else { need };
+                self.rec_buf.extend_from_copies(&data[off..off + take]);
+                off += take;
+                if self.rec_buf.len() < 5 {
+                    return Ok(());
+                }
+            }
+            let rlen = ((self.rec_buf[3] as usize) << 8) | (self.rec_buf[4] as usize);
+            if rlen > MAX_RECORD_PAYLOAD {
+                self.rec_buf.clear();
+                return self.fail(TlsError::RecordTooLarge);
+            }
+            let total = 5 + rlen;
+            if self.rec_buf.len() > total {
+                self.rec_buf.clear();
+                return self.fail(TlsError::InvalidHandshakeMessage);
+            }
+            if self.rec_buf.len() < total {
+                let need = total - self.rec_buf.len();
+                let rem = data.len() - off;
+                let take = if rem < need { rem } else { need };
+                self.rec_buf.extend_from_copies(&data[off..off + take]);
+                off += take;
+            }
+            if self.rec_buf.len() == total {
+                let mut hdr = [0u8; 5];
+                hdr.copy_from_slice(&self.rec_buf.as_slice()[0..5]);
+                let mut payload = Vec::with_capacity(rlen);
+                payload.extend_from_copies(&self.rec_buf.as_slice()[5..total]);
+                self.rec_buf.clear();
+                self.process_record(&hdr, payload.as_slice())?;
+            }
+            if off == prev_off {
+                self.rec_buf.clear();
+                return self.fail(TlsError::InvalidHandshakeMessage);
+            }
+        }
+        Ok(())
+    }
+}

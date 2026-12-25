@@ -1,0 +1,165 @@
+use core::marker::Model;
+use core::mem;
+use std::collections::VecDeque;
+
+pub const PRUNE_AT: usize = 1024;
+
+#[derive(Drop)]
+pub struct RatelimiterCore<K> {
+    window_ms: u64,
+    entries: VecDeque<(K, u64)>,
+}
+
+impl<K> Model for RatelimiterCore<K> {
+    ghost Value = { specs.RatelimiterModel K };
+    ghost RatelimiterCore = {
+        λ window_ms entries. record {
+            window_ms = window_ms;
+            entries = entries;
+        }
+    };
+}
+
+fn is_active_ts(at: u64, now_ms: u64, window_ms: u64) -> bool
+    ensures { result ≡ ltb now_ms (at + window_ms) }
+{
+    (now_ms as u128) < (at as u128) + (window_ms as u128)
+}
+
+fn prune_active<K: Drop>(
+    mut entries: VecDeque<(K, u64)>,
+    window_ms: u64,
+    now_ms: u64,
+) -> VecDeque<(K, u64)>
+    ensures { result ≡ specs.filter_active window_ms now_ms entries }
+{
+    let mut rem = entries.len();
+    let mut kept = VecDeque::with_capacity(rem);
+    'prune: while !entries.is_empty() {
+        rem -= 1;
+        if let Some((k, at)) = entries.pop_front() {
+            if is_active_ts(at, now_ms, window_ms) {
+                kept.push_back((k, at));
+            }
+        }
+    }
+    kept
+}
+
+fn check_active<K: Eq>(
+    entries: &VecDeque<(K, u64)>,
+    key: &K,
+    window_ms: u64,
+    now_ms: u64,
+) -> bool
+    ensures { result ≡ specs.has_active_entry K-PartialEq.eq key.now window_ms now_ms entries.now }
+{
+    let len = entries.len();
+    let mut i: usize = 0;
+    'scan: while i < len {
+        if let Some((k, at)) = entries.get(i) {
+            if K::eq(k, key) && is_active_ts(*at, now_ms, window_ms) {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn remove_matching_key<K: Eq + Drop>(
+    mut entries: VecDeque<(K, u64)>,
+    key: &K,
+) -> VecDeque<(K, u64)>
+    ensures { result ≡ specs.remove_key K-PartialEq.eq key.now entries }
+{
+    let mut rem = entries.len();
+    let mut kept = VecDeque::with_capacity(rem);
+    'filter: while !entries.is_empty() {
+        rem -= 1;
+        if let Some((k, at)) = entries.pop_front() {
+            if !K::eq(&k, key) {
+                kept.push_back((k, at));
+            }
+        }
+    }
+    kept
+}
+
+impl<K> RatelimiterCore<K> {
+    pub fn create_with_milliseconds(ms: i32) -> RatelimiterCore<K>
+        ensures {
+            result ≡ record {
+                window_ms = specs.nonneg_ms ms;
+                entries = [];
+            }
+        }
+    {
+        let window_ms = if ms > 0 { ms as u64 } else { 0 };
+        RatelimiterCore {
+            window_ms,
+            entries: VecDeque::new(),
+        }
+    }
+
+    pub fn window_ms(&self) -> u64
+        ensures { result ≡ self.now.window_ms }
+    {
+        self.window_ms
+    }
+
+    pub fn len(&self) -> usize
+        ensures { result ≡ length self.now.entries }
+    {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool
+        ensures { result ≡ eqb (length self.now.entries) 0 }
+    {
+        self.entries.is_empty()
+    }
+
+    pub fn attempt_at(&mut self, key: K, now_ms: u64) -> bool
+    where
+        K: Eq + Drop,
+        ensures step {
+            (self.new, result) ≡ specs.ratelimiter_attempt K-PartialEq.eq self.old key now_ms
+        }
+        ensures unlimited {
+            self.old.window_ms ≡ 0 → (result ≡ true) × (self.new ≡ self.old)
+        }
+        ensures active_refused {
+            0 < self.old.window_ms
+            → specs.has_active_entry K-PartialEq.eq key self.old.window_ms now_ms self.old.entries ≡ true
+            → (result ≡ false)
+              × ((q : K) →
+                  specs.has_active_entry K-PartialEq.eq q self.new.window_ms now_ms self.new.entries
+                  ≡ specs.has_active_entry K-PartialEq.eq q self.old.window_ms now_ms self.old.entries)
+        }
+        ensures allowed_records {
+            0 < self.old.window_ms
+            → specs.has_active_entry K-PartialEq.eq key self.old.window_ms now_ms self.old.entries ≡ false
+            → (result ≡ true)
+              × (self.new.entries
+                 ≡ specs.upsert_entry K-PartialEq.eq key now_ms
+                     (specs.maybe_prune self.old.window_ms now_ms self.old.entries))
+        }
+    {
+        if self.window_ms == 0 {
+            return true;
+        }
+        if self.entries.len() >= PRUNE_AT {
+            let old_entries = mem::replace(&mut self.entries, VecDeque::new());
+            self.entries = prune_active(old_entries, self.window_ms, now_ms);
+        }
+        if check_active(&self.entries, &key, self.window_ms, now_ms) {
+            return false;
+        }
+        let cur_entries = mem::replace(&mut self.entries, VecDeque::new());
+        let mut updated = remove_matching_key(cur_entries, &key);
+        updated.push_back((key, now_ms));
+        self.entries = updated;
+        true
+    }
+}

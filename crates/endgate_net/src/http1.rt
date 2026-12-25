@@ -1,0 +1,581 @@
+use core::str;
+use endgate_formats::push_u64_dec;
+
+ghost { from native.List use get_elem? };
+
+pub const MAX_HTTP_RESPONSE: usize = 4 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HttpError {
+    MissingHeaderEnd,
+    InvalidUtf8Headers,
+    InvalidStatusLine,
+    TruncatedBody,
+    InvalidChunkedEncoding,
+    ResponseTooLarge,
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct Target {
+    pub tls: bool,
+    pub host: String,
+    pub port: u16,
+    pub authority: String,
+    pub path: String,
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct HttpResponse {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+#[total]
+const fn ascii_lower(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+#[total]
+fn eq_ascii_ci(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    'ci: while i < ab.len() {
+        if ascii_lower(ab[i]) != ascii_lower(bb[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[total]
+fn parse_u16_decimal(s: &str) -> Option<u16> {
+    let b = s.as_bytes();
+    if b.is_empty() || b.len() > 5 {
+        return None;
+    }
+    let mut acc: u32 = 0;
+    let mut i: usize = 0;
+    'pu16: while i < b.len() {
+        let ch = b[i];
+        if ch < 48 || ch > 57 {
+            return None;
+        }
+        acc = acc * 10 + ((ch - 48) as u32);
+        if acc > 65535 {
+            return None;
+        }
+        i += 1;
+    }
+    Some(acc as u16)
+}
+
+#[total]
+fn parse_usize_decimal(s: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    if b.is_empty() || b.len() > 12 {
+        return None;
+    }
+    let mut acc: usize = 0;
+    let mut i: usize = 0;
+    'pusz: while i < b.len() {
+        let ch = b[i];
+        if ch < 48 || ch > 57 {
+            return None;
+        }
+        let d = (ch - 48) as usize;
+        if acc > MAX_HTTP_RESPONSE {
+            return None;
+        }
+        acc = acc * 10 + d;
+        i += 1;
+    }
+    Some(acc)
+}
+
+#[total]
+fn parse_usize_hex(s: &[u8]) -> Option<usize> {
+    if s.is_empty() || s.len() > 8 {
+        return None;
+    }
+    let mut acc: usize = 0;
+    let mut i: usize = 0;
+    'phex: while i < s.len() {
+        let ch = s[i];
+        let d: usize = if ch >= 48 && ch <= 57 {
+            (ch - 48) as usize
+        } else if ch >= 97 && ch <= 102 {
+            (ch - 87) as usize
+        } else if ch >= 65 && ch <= 70 {
+            (ch - 55) as usize
+        } else {
+            return None;
+        };
+        if acc > MAX_HTTP_RESPONSE {
+            return None;
+        }
+        acc = acc * 16 + d;
+        i += 1;
+    }
+    Some(acc)
+}
+
+#[total]
+fn trim_ascii_bytes<'a>(b: &'a [u8]) -> &'a [u8] {
+    let mut s: usize = 0;
+    'tr_l: while s < b.len() && (b[s] == 32 || b[s] == 9 || b[s] == 13 || b[s] == 10) {
+        s += 1;
+    }
+    let mut e: usize = b.len();
+    'tr_r: while e > s && (b[e - 1] == 32 || b[e - 1] == 9 || b[e - 1] == 13 || b[e - 1] == 10) {
+        e -= 1;
+    }
+    &b[s..e]
+}
+
+#[total]
+fn trim_ascii_str<'a>(s: &'a str) -> &'a str {
+    let _ = s.is_char_boundary(0);
+    let b = s.as_bytes();
+    let mut lo: usize = 0;
+    'ts_l: while lo < b.len() && (b[lo] == 32 || b[lo] == 9 || b[lo] == 13 || b[lo] == 10) {
+        lo += 1;
+    }
+    let mut hi: usize = b.len();
+    'ts_r: while hi > lo && (b[hi - 1] == 32 || b[hi - 1] == 9 || b[hi - 1] == 13 || b[hi - 1] == 10) {
+        hi -= 1;
+    }
+    let (prefix, _) = s.split_at(hi);
+    let (_, trimmed) = prefix.split_at(lo);
+    trimmed
+}
+
+#[total]
+fn find_byte(b: &[u8], needle: u8) -> Option<usize>
+    ensures {
+        elim result [
+          | Some idx ↦ (idx < length b.now) × (get_elem? b.now idx ≡ Some needle)
+          | None ↦ ⊤
+        ]
+    }
+{
+    let mut i: usize = 0;
+    'fb: while i < b.len() {
+        if b[i] == needle {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+#[total]
+fn rfind_byte(b: &[u8], needle: u8) -> Option<usize>
+    ensures {
+        elim result [
+          | Some idx ↦ (idx < length b.now) × (get_elem? b.now idx ≡ Some needle)
+          | None ↦ ⊤
+        ]
+    }
+{
+    let mut i: usize = b.len();
+    'rfb: while i > 0 {
+        i -= 1;
+        if b[i] == needle {
+            return Some(i);
+        }
+    }
+    None
+}
+
+#[total]
+fn find_crlf(b: &[u8]) -> Option<usize>
+    ensures {
+        elim result [
+          | Some idx ↦ idx + 2 ≤ length b.now
+          | None ↦ ⊤
+        ]
+    }
+{
+    if b.len() < 2 {
+        return None;
+    }
+    let limit = b.len() - 1;
+    let mut i: usize = 0;
+    'fcrlf: while i < limit {
+        if b[i] == 13 && b[i + 1] == 10 {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+#[total]
+fn find_crlf_crlf(b: &[u8]) -> Option<usize>
+    ensures {
+        elim result [
+          | Some idx ↦ idx + 4 ≤ length b.now
+          | None ↦ ⊤
+        ]
+    }
+{
+    if b.len() < 4 {
+        return None;
+    }
+    let limit = b.len() - 3;
+    let mut i: usize = 0;
+    'fc2: while i < limit {
+        if b[i] == 13 && b[i + 1] == 10 && b[i + 2] == 13 && b[i + 3] == 10 {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+#[total]
+fn strip_ascii_prefix<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let sb = s.as_bytes();
+    let pb = prefix.as_bytes();
+    if sb.len() < pb.len() {
+        return None;
+    }
+    let mut i: usize = 0;
+    'sp: while i < pb.len() {
+        if sb[i] != pb[i] {
+            return None;
+        }
+        i += 1;
+    }
+    let _ = s.is_char_boundary(0);
+    if !s.is_char_boundary(pb.len()) {
+        return None;
+    }
+    let (_, rest) = s.split_at(pb.len());
+    Some(rest)
+}
+
+#[total]
+fn split_once_ascii<'a>(s: &'a str, idx: usize) -> Option<(&'a str, &'a str)> {
+    if !s.is_char_boundary(idx) {
+        return None;
+    }
+    let (a, b_incl) = s.split_at(idx);
+    if !b_incl.is_char_boundary(1) {
+        return None;
+    }
+    let (_, b) = b_incl.split_at(1);
+    Some((a, b))
+}
+
+impl Target {
+    #[total]
+    pub fn parse(uri: &str) -> Option<Target> {
+        let (tls, rest) = if let Some(r) = strip_ascii_prefix(uri, "https://") {
+            (true, r)
+        } else {
+            let r = strip_ascii_prefix(uri, "http://")?;
+            (false, r)
+        };
+        let rb = rest.as_bytes();
+        let (authority, path) = match find_byte(rb, 47) {
+            Some(slash) => {
+                if !rest.is_char_boundary(slash) {
+                    return None;
+                }
+                rest.split_at(slash)
+            }
+            None => (rest, "/"),
+        };
+        let default_port: u16 = if tls { 443 } else { 80 };
+        let ab = authority.as_bytes();
+        let (host, port) = if !ab.is_empty() && ab[0] == 91 {
+            let (_, after_lb) = split_once_ascii(authority, 0)?;
+            let close = find_byte(after_lb.as_bytes(), 93)?;
+            let (h, tail) = split_once_ascii(after_lb, close)?;
+            if tail.is_empty() {
+                (h, default_port)
+            } else if let Some(port_str) = strip_ascii_prefix(tail, ":") {
+                (h, parse_u16_decimal(port_str)?)
+            } else {
+                return None;
+            }
+        } else {
+            match rfind_byte(ab, 58) {
+                Some(colon) => {
+                    let (h, port_str) = split_once_ascii(authority, colon)?;
+                    (h, parse_u16_decimal(port_str)?)
+                }
+                None => (authority, default_port),
+            }
+        };
+        if host.is_empty() {
+            return None;
+        }
+        Some(Target {
+            tls,
+            host: String::from(host),
+            port,
+            authority: String::from(authority),
+            path: String::from(path),
+        })
+    }
+}
+
+#[total]
+pub fn build_get_request(target: &Target, headers: &[(&str, &str)]) -> Vec<u8> {
+    let mut req = String::from("GET ");
+    req.push_str(target.path.as_str());
+    req.push_str(" HTTP/1.1\r\nHost: ");
+    req.push_str(target.authority.as_str());
+    req.push_str("\r\nAccept: application/json\r\nConnection: close\r\n");
+    let mut i: usize = 0;
+    'hdr_b: while i < headers.len() {
+        req.push_str(headers[i].0);
+        req.push_str(": ");
+        req.push_str(headers[i].1);
+        req.push_str("\r\n");
+        i += 1;
+    }
+    req.push_str("\r\n");
+    let mut out = Vec::with_capacity(req.as_bytes().len());
+    out.extend_from_copies(req.as_bytes());
+    out
+}
+
+#[total]
+pub fn build_post_request(target: &Target, headers: &[(&str, &str)], body: &[u8]) -> Vec<u8> {
+    let mut req = String::from("POST ");
+    req.push_str(target.path.as_str());
+    req.push_str(" HTTP/1.1\r\nHost: ");
+    req.push_str(target.authority.as_str());
+    req.push_str("\r\nAccept: application/json\r\nConnection: close\r\nContent-Length: ");
+    push_u64_dec(&mut req, body.len() as u64);
+    req.push_str("\r\n");
+    let mut i: usize = 0;
+    'hdr_p: while i < headers.len() {
+        req.push_str(headers[i].0);
+        req.push_str(": ");
+        req.push_str(headers[i].1);
+        req.push_str("\r\n");
+        i += 1;
+    }
+    req.push_str("\r\n");
+    let head_bytes = req.as_bytes();
+    let mut out = Vec::with_capacity(head_bytes.len().saturating_add(body.len()));
+    out.extend_from_copies(head_bytes);
+    out.extend_from_copies(body);
+    out
+}
+
+impl HttpResponse {
+    #[total]
+    pub fn status_code(&self) -> u16 {
+        self.status
+    }
+
+    #[total]
+    pub fn first_value(&self, name: &str) -> Option<&str> {
+        let mut i: usize = 0;
+        'fv: while i < self.headers.len() {
+            if eq_ascii_ci(self.headers[i].0.as_str(), name) {
+                return Some(self.headers[i].1.as_str());
+            }
+            i += 1;
+        }
+        None
+    }
+
+    #[total]
+    pub fn body(&self) -> &[u8] {
+        self.body.as_slice()
+    }
+}
+
+#[total]
+pub fn dechunk(raw: &[u8]) -> Result<Vec<u8>, HttpError> {
+    let mut body: Vec<u8> = Vec::new();
+    let mut pos: usize = 0;
+    'dch: while pos < raw.len() {
+        let rem = &raw[pos..raw.len()];
+        let Some(line_end) = find_crlf(rem) else {
+            return Err(HttpError::InvalidChunkedEncoding);
+        };
+        let size_line = &rem[0..line_end];
+        let size_part = match find_byte(size_line, 59) {
+            Some(semi) => &size_line[0..semi],
+            None => size_line,
+        };
+        let Some(size) = parse_usize_hex(trim_ascii_bytes(size_part)) else {
+            return Err(HttpError::InvalidChunkedEncoding);
+        };
+        pos = pos + line_end + 2;
+        if size == 0 {
+            return Ok(body);
+        }
+        if size > raw.len() - pos {
+            return Err(HttpError::InvalidChunkedEncoding);
+        }
+        if body.len() > MAX_HTTP_RESPONSE || size > MAX_HTTP_RESPONSE - body.len() {
+            return Err(HttpError::ResponseTooLarge);
+        }
+        body.extend_from_copies(&raw[pos..pos + size]);
+        pos += size;
+        if raw.len() - pos >= 2 && raw[pos] == 13 && raw[pos + 1] == 10 {
+            pos += 2;
+        } else {
+            return Err(HttpError::InvalidChunkedEncoding);
+        }
+    }
+    Err(HttpError::InvalidChunkedEncoding)
+}
+
+#[total]
+fn parse_status_code(line: &str) -> Option<u16> {
+    let b = line.as_bytes();
+    let sp1 = find_byte(b, 32)?;
+    let (_, after1) = split_once_ascii(line, sp1)?;
+    let code_str = match find_byte(after1.as_bytes(), 32) {
+        Some(sp2) => {
+            if !after1.is_char_boundary(sp2) {
+                return None;
+            }
+            let (c, _) = after1.split_at(sp2);
+            c
+        }
+        None => after1,
+    };
+    parse_u16_decimal(code_str)
+}
+
+#[total]
+pub fn parse_http_response(raw: &[u8]) -> Result<HttpResponse, HttpError> {
+    if raw.len() > MAX_HTTP_RESPONSE {
+        return Err(HttpError::ResponseTooLarge);
+    }
+    let Some(split) = find_crlf_crlf(raw) else {
+        return Err(HttpError::MissingHeaderEnd);
+    };
+    let head_bytes = &raw[0..split];
+    let Ok(head) = str::from_utf8(head_bytes) else {
+        return Err(HttpError::InvalidUtf8Headers);
+    };
+    let mut headers: Vec<(String, String)> = Vec::new();
+    let mut line_start: usize = 0;
+    let mut status: Option<u16> = None;
+    let mut first = true;
+    'hline: while line_start <= head_bytes.len() {
+        let rest_b = &head_bytes[line_start..head_bytes.len()];
+        let (line_end, next_start) = match find_crlf(rest_b) {
+            Some(rel) => (line_start + rel, line_start + rel + 2),
+            None => (head_bytes.len(), head_bytes.len() + 1),
+        };
+        if head.is_char_boundary(line_start) && head.is_char_boundary(line_end) {
+            let (pref, _) = head.split_at(line_end);
+            let (_, line) = pref.split_at(line_start);
+            if first {
+                status = parse_status_code(line);
+                first = false;
+            } else if let Some(colon) = find_byte(line.as_bytes(), 58) {
+                if let Some((k, v)) = split_once_ascii(line, colon) {
+                    headers.push((
+                        String::from(trim_ascii_str(k)),
+                        String::from(trim_ascii_str(v)),
+                    ));
+                }
+            }
+        }
+        line_start = next_start;
+    }
+    let Some(status_code) = status else {
+        return Err(HttpError::InvalidStatusLine);
+    };
+    let resp_hdr = HttpResponse {
+        status: status_code,
+        headers,
+        body: Vec::new(),
+    };
+    let rest = &raw[split + 4..raw.len()];
+    let is_chunked = match resp_hdr.first_value("Transfer-Encoding") {
+        Some(enc) => eq_ascii_ci(enc, "chunked"),
+        None => false,
+    };
+    let body = if is_chunked {
+        dechunk(rest)?
+    } else if let Some(cl_str) = resp_hdr.first_value("Content-Length") {
+        if let Some(cl) = parse_usize_decimal(cl_str) {
+            if cl > rest.len() {
+                return Err(HttpError::TruncatedBody);
+            }
+            let mut v = Vec::with_capacity(cl);
+            v.extend_from_copies(&rest[0..cl]);
+            v
+        } else {
+            let mut v = Vec::with_capacity(rest.len());
+            v.extend_from_copies(rest);
+            v
+        }
+    } else {
+        let mut v = Vec::with_capacity(rest.len());
+        v.extend_from_copies(rest);
+        v
+    };
+    Ok(HttpResponse {
+        status: resp_hdr.status,
+        headers: resp_hdr.headers,
+        body,
+    })
+}
+
+pub fn http_response_complete(raw: &[u8]) -> bool {
+    let Some(split) = find_crlf_crlf(raw) else {
+        return false;
+    };
+    let head_bytes = &raw[0..split];
+    let Ok(head) = str::from_utf8(head_bytes) else {
+        return true;
+    };
+    let mut is_chunked = false;
+    let mut cl: Option<usize> = None;
+    let mut line_start: usize = 0;
+    let mut first = true;
+    'hcomp: while line_start <= head_bytes.len() {
+        let rest_b = &head_bytes[line_start..head_bytes.len()];
+        let (line_end, next_start) = match find_crlf(rest_b) {
+            Some(rel) => (line_start + rel, line_start + rel + 2),
+            None => (head_bytes.len(), head_bytes.len() + 1),
+        };
+        if head.is_char_boundary(line_start) && head.is_char_boundary(line_end) {
+            let (pref, _) = head.split_at(line_end);
+            let (_, line) = pref.split_at(line_start);
+            if first {
+                first = false;
+            } else if let Some(colon) = find_byte(line.as_bytes(), 58) {
+                if let Some((k, v)) = split_once_ascii(line, colon) {
+                    let kt = trim_ascii_str(k);
+                    let vt = trim_ascii_str(v);
+                    if eq_ascii_ci(kt, "transfer-encoding") && eq_ascii_ci(vt, "chunked") {
+                        is_chunked = true;
+                    } else if eq_ascii_ci(kt, "content-length") && cl.is_none() {
+                        cl = parse_usize_decimal(vt);
+                    }
+                }
+            }
+        }
+        line_start = next_start;
+    }
+    let rest = &raw[split + 4..raw.len()];
+    if is_chunked {
+        dechunk(rest).is_ok()
+    } else if let Some(need) = cl {
+        rest.len() >= need
+    } else {
+        false
+    }
+}

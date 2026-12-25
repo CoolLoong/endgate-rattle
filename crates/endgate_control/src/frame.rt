@@ -1,0 +1,184 @@
+use crate::{EGCP_VERSION, FRAME_HEADER_LEN, MAX_FRAME_PAYLOAD};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameError {
+    BadVersion,
+    PayloadTooLarge,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameHeader {
+    pub payload_len: u32,
+    pub msg_type: u16,
+    pub flags: u8,
+    pub version: u8,
+    pub req_id: u64,
+}
+
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub struct Frame {
+    pub header: FrameHeader,
+    pub payload: Vec<u8>,
+}
+
+pub fn encode_frame_header(hdr: &FrameHeader) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    let len_b = hdr.payload_len.to_le_bytes();
+    let ty_b = hdr.msg_type.to_le_bytes();
+    let req_b = hdr.req_id.to_le_bytes();
+    out[0] = len_b[0];
+    out[1] = len_b[1];
+    out[2] = len_b[2];
+    out[3] = len_b[3];
+    out[4] = ty_b[0];
+    out[5] = ty_b[1];
+    out[6] = hdr.flags;
+    out[7] = hdr.version;
+    out[8] = req_b[0];
+    out[9] = req_b[1];
+    out[10] = req_b[2];
+    out[11] = req_b[3];
+    out[12] = req_b[4];
+    out[13] = req_b[5];
+    out[14] = req_b[6];
+    out[15] = req_b[7];
+    out
+}
+
+pub fn decode_frame_header(raw: &[u8; 16]) -> Result<FrameHeader, FrameError>
+    ensures ok {
+        (h : _) → result ≡ Ok h →
+        (h.version ≡ 1) × (h.payload_len ≤ 4194304)
+    }
+{
+    let payload_len = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+    let msg_type = u16::from_le_bytes([raw[4], raw[5]]);
+    let flags = raw[6];
+    let version = raw[7];
+    let req_id = u64::from_le_bytes([
+        raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
+    ]);
+    if version != EGCP_VERSION {
+        return Err(FrameError::BadVersion);
+    }
+    if (payload_len as usize) > MAX_FRAME_PAYLOAD {
+        return Err(FrameError::PayloadTooLarge);
+    }
+    Ok(FrameHeader {
+        payload_len,
+        msg_type,
+        flags,
+        version,
+        req_id,
+    })
+}
+
+pub fn encode_frame(msg_type: u16, flags: u8, req_id: u64, payload: &[u8]) -> Option<Vec<u8>>
+    ensures ok {
+        (buf : _) → result ≡ Some buf →
+        (length payload.now ≤ 4194304) × (length buf ≡ 16 + length payload.now)
+    }
+{
+    if payload.len() > MAX_FRAME_PAYLOAD {
+        return None;
+    }
+    let hdr = FrameHeader {
+        payload_len: payload.len() as u32,
+        msg_type,
+        flags,
+        version: EGCP_VERSION,
+        req_id,
+    };
+    let raw_hdr = encode_frame_header(&hdr);
+    let mut out: Vec<u8> = Vec::with_capacity(FRAME_HEADER_LEN + payload.len());
+    out.extend_from_copies(raw_hdr.as_slice());
+    out.extend_from_copies(payload);
+    Some(out)
+}
+
+#[derive(Drop)]
+pub struct FrameReader {
+    buf: Vec<u8>,
+    head: usize,
+}
+
+impl FrameReader {
+    pub fn new() -> FrameReader {
+        FrameReader {
+            buf: Vec::new(),
+            head: 0,
+        }
+    }
+
+    pub fn push_bytes(&mut self, data: &[u8]) {
+        if self.head > 0 && self.head == self.buf.len() {
+            self.buf.clear();
+            self.head = 0;
+        } else if self.head >= 65536 && self.head <= self.buf.len() {
+            let rem = self.buf.len() - self.head;
+            let mut next: Vec<u8> = Vec::with_capacity(rem + data.len());
+            next.extend_from_copies(&self.buf.as_slice()[self.head..self.buf.len()]);
+            self.buf = next;
+            self.head = 0;
+        }
+        self.buf.extend_from_copies(data);
+    }
+
+    pub fn buffered_len(&self) -> usize {
+        if self.head <= self.buf.len() {
+            self.buf.len() - self.head
+        } else {
+            0
+        }
+    }
+
+    pub fn next_frame(&mut self) -> Result<Option<Frame>, FrameError> {
+        if self.head > self.buf.len() {
+            self.buf.clear();
+            self.head = 0;
+            return Ok(None);
+        }
+        let avail = self.buf.len() - self.head;
+        if avail < FRAME_HEADER_LEN {
+            return Ok(None);
+        }
+        let s = self.buf.as_slice();
+        let h = self.head;
+        let raw_hdr = [
+            s[h],
+            s[h + 1],
+            s[h + 2],
+            s[h + 3],
+            s[h + 4],
+            s[h + 5],
+            s[h + 6],
+            s[h + 7],
+            s[h + 8],
+            s[h + 9],
+            s[h + 10],
+            s[h + 11],
+            s[h + 12],
+            s[h + 13],
+            s[h + 14],
+            s[h + 15],
+        ];
+        let hdr = decode_frame_header(&raw_hdr)?;
+        let need = FRAME_HEADER_LEN + (hdr.payload_len as usize);
+        if avail < need {
+            return Ok(None);
+        }
+        let start = h + FRAME_HEADER_LEN;
+        let end = h + need;
+        let mut payload: Vec<u8> = Vec::with_capacity(hdr.payload_len as usize);
+        payload.extend_from_copies(&s[start..end]);
+        self.head = end;
+        if self.head == self.buf.len() {
+            self.buf.clear();
+            self.head = 0;
+        }
+        Ok(Some(Frame {
+            header: hdr,
+            payload,
+        }))
+    }
+}

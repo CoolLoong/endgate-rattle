@@ -1,0 +1,9 @@
+load("//bazel:defs.bzl", "endgate_test")
+
+endgate_test(
+    name = "net_nethernet_tests",
+    deps = [
+        "//crates/endgate_crypto",
+        "//crates/endgate_net",
+    ],
+)

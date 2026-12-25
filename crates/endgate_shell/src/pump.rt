@@ -1,0 +1,2202 @@
+use crate::addr::{remote_of, sockaddr_to_std, std_to_sockaddr};
+use crate::blackbox::BlackboxKind;
+use crate::cluster::{ClusterState, format_remote_ip_only, read_system_clock};
+use crate::compute_pool::{ComputePoolHandle, ShellComputeJob};
+use crate::control_plane::{
+    ControlMsg, ControlPlaneHandle, RPC_CONSOLE_TICKET_BIT, default_decision_for_event,
+};
+use crate::drivers::jwks::JwksThreadHandle;
+use crate::drivers::ping::PingDriver;
+use crate::inbox::{ShardInbox, ShardMsg};
+use crate::io_thread::{IoJob, IoThreadHandle};
+use crate::keyfile::fill_random_bytes;
+use crate::pack_store::PackStore;
+use crate::os::{
+    EINTR, EPOLLET, EPOLLIN, EpollEvent, EpollPoller, EventFd, TcpListenerOs, UdpSocketOs,
+};
+use crate::resolver::ResolverHandle;
+use crate::signaling_server::{PendingProbe, SignalingServer};
+use crate::tokens::{Token, decode_token, encode_token};
+use crate::transport::TransportArena;
+use endgate_auth::{OfferCheck, clean_vhost};
+use endgate_control::{HOOK_COMMAND_EXECUTE, HOOK_PROXY_PING};
+use endgate_crypto::P384SigningKey;
+use endgate_formats::{Level, push_u64_dec};
+use endgate_kernel::{
+    CommandAction, CommandManager, CommandSourceRole, Kernel, MSG_RELOAD_FAILED,
+    MSG_UNKNOWN_COMMAND,
+};
+use endgate_net::{HostDatagramAction, HostEvent, PeerId, is_gs4_query};
+use endgate_session::{
+    ClientLoginOutcome, Clock, ComputeResult, Effect, Event, LegCause, LoggerName, MotdTable,
+    OfferDecision, SetupError, TransportPeer,
+};
+use std::net::SocketAddr;
+use std::os::linux;
+use std::signal::{Signal, Signals};
+use std::sync::Arc;
+
+const DISCONNECT_GRACE_MS: u64 = 500;
+const RESEED_INTERVAL_MS: u64 = 600_000;
+const EPOLL_BATCH_EVENTS: usize = 128;
+const MAX_UDP_RECV_PER_POLL: usize = 256;
+const MAX_HOST_EVENTS_PER_POLL: usize = 512;
+const MAX_DEFERRED_ROUNDS: usize = 16;
+const SWEEP_INTERVAL_MS: u64 = 10;
+
+#[partial]
+#[unconfined]
+pub fn now_clock() -> Clock {
+    read_system_clock()
+}
+
+#[partial]
+#[unconfined]
+fn format_sockaddr_short(addr: SocketAddr) -> String {
+    let r = remote_of(std_to_sockaddr(addr));
+    let mut s = format_remote_ip_only(&r);
+    s.push_str(":");
+    push_u64_dec(&mut s, r.port as u64);
+    s
+}
+
+#[partial]
+fn contains_ascii_ci(hay: &str, needle: &[u8]) -> bool {
+    let h = hay.as_bytes();
+    if needle.is_empty() || needle.len() > h.len() {
+        return false;
+    }
+    let lim = h.len().saturating_sub(needle.len());
+    let mut i: usize = 0;
+    while i <= lim {
+        let mut ok = true;
+        let mut j: usize = 0;
+        while j < needle.len() && i.saturating_add(j) < h.len() {
+            let hb = h[i + j];
+            let hl = if hb >= b'A' && hb <= b'Z' { hb + 32 } else { hb };
+            if hl != needle[j] {
+                ok = false;
+                break;
+            }
+            j += 1;
+        }
+        if ok {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+#[partial]
+fn push_sctp_diag(out: &mut String, s: &endgate_net::SctpStats, unsent: usize, msgs: usize) {
+    out.push_str(" sctp(if=");
+    push_u64_dec(out, s.in_flight as u64);
+    out.push_str(" pt=");
+    push_u64_dec(out, s.pending_tx as u64);
+    out.push_str(" mr=");
+    push_u64_dec(out, s.marked_rtx as u64);
+    out.push_str(" ooo=");
+    push_u64_dec(out, s.ooo_recv as u64);
+    out.push_str(" reass=");
+    push_u64_dec(out, s.reass_bytes as u64);
+    out.push_str(" cwnd=");
+    push_u64_dec(out, s.cwnd as u64);
+    out.push_str(" fl=");
+    push_u64_dec(out, s.flightsize as u64);
+    out.push_str(" rwnd=");
+    push_u64_dec(out, s.peer_rwnd as u64);
+    out.push_str(" rto=");
+    push_u64_dec(out, s.consec_rto as u64);
+    out.push_str(" uns=");
+    push_u64_dec(out, unsent as u64);
+    out.push_str(" msg=");
+    push_u64_dec(out, msgs as u64);
+    out.push_str(")");
+}
+
+#[total]
+fn leg_cause_tag(cause: LegCause) -> &'static str {
+    match cause {
+        LegCause::SignalingFailed => "signaling_failed",
+        LegCause::AnswerInvalid => "answer_invalid",
+        LegCause::TransportClosed => "transport_closed",
+        LegCause::Setup(SetupError::BindUdp) => "setup_bind_udp",
+        LegCause::Setup(SetupError::QueryPort) => "setup_query_port",
+        LegCause::Setup(SetupError::IdentitySigning) => "setup_identity_signing",
+        LegCause::Setup(SetupError::Entropy) => "setup_entropy",
+        LegCause::Setup(SetupError::OfferCreation) => "setup_offer_creation",
+        LegCause::Setup(SetupError::EpollRegister) => "setup_epoll_register",
+        LegCause::Setup(SetupError::Resolve) => "setup_resolve",
+    }
+}
+
+#[partial]
+#[unconfined]
+pub fn handle_host_open_offer(transports: &mut TransportArena, peer: PeerId) -> Option<OfferCheck> {
+    let tp = TransportPeer(peer.0);
+    match transports.take_pending_offer(tp) {
+        Some(offer) => Some(offer),
+        None => {
+            transports.host.close(peer);
+            None
+        }
+    }
+}
+
+pub struct Reactor {
+    pub(crate) shard_idx: usize,
+    pub(crate) poller: EpollPoller,
+    pub(crate) wake: Arc<EventFd>,
+    pub(crate) signals: Option<Signals>,
+    pub(crate) signal_fd: Option<u32>,
+    pub(crate) tcp_listen: Arc<TcpListenerOs>,
+    pub(crate) tcp_listen_open: bool,
+    pub(crate) transports: TransportArena,
+    pub(crate) query_udp: Option<(u16, UdpSocketOs)>,
+    pub(crate) signal_conns: SignalingServer,
+    pub(crate) pings: Option<PingDriver>,
+    pub(crate) kernel: Option<Kernel>,
+    pub(crate) fx: Vec<Effect>,
+    pub(crate) deferred: Vec<Event>,
+    pub(crate) motd_ver: u64,
+    pub(crate) motd: MotdTable,
+    pub(crate) inbox: Arc<ShardInbox>,
+    pub(crate) cluster: Arc<ClusterState>,
+    pub(crate) jwks: Option<Arc<JwksThreadHandle>>,
+    pub(crate) io: Arc<IoThreadHandle>,
+    pub(crate) compute: Arc<ComputePoolHandle>,
+    pub(crate) resolver: Arc<ResolverHandle>,
+    pub(crate) control: Option<Arc<ControlPlaneHandle>>,
+    pub(crate) server_key: P384SigningKey,
+    pub(crate) local_addr: SocketAddr,
+    pub(crate) config_path: Option<String>,
+    pub(crate) next_reseed_ms: u64,
+    pub(crate) shutting_down: Option<u64>,
+    pub(crate) needs_more_work: bool,
+    pub(crate) client_udp_again: bool,
+    pub(crate) query_udp_again: bool,
+    pub(crate) listen_again: bool,
+    pub(crate) leg_udp_again: Vec<u32>,
+    pub(crate) leg_tcp_again: Vec<u32>,
+    pub(crate) signal_again: Vec<u32>,
+    pub(crate) pending_reload_console: Vec<u64>,
+    pub(crate) pending_reload_notify: bool,
+    pub(crate) leg_targets: Vec<(u64, String)>,
+    pub(crate) pack_snapshots: Vec<(endgate_session::PlayerId, Arc<PackStore>)>,
+    pub(crate) players_dirty: bool,
+}
+
+impl Reactor {
+    #[partial]
+    #[unconfined]
+    pub fn apply_initial_effects(&mut self, clock: Clock, initial_fx: Vec<Effect>) {
+        for e in initial_fx {
+            self.apply(clock, e);
+        }
+        self.sync_local_motd();
+        if self.shard_idx == 0 {
+            self.sync_query_listener(clock);
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    fn pin_pack_snapshot(&mut self, player: endgate_session::PlayerId) {
+        let store = self.cluster.pack_store_arc();
+        let mut i: usize = 0;
+        while i < self.pack_snapshots.len() {
+            if self.pack_snapshots[i].0 == player {
+                self.pack_snapshots[i].1 = store;
+                return;
+            }
+            i += 1;
+        }
+        self.pack_snapshots.push((player, store));
+    }
+
+    #[partial]
+    #[unconfined]
+    fn get_pack_snapshot(&self, player: endgate_session::PlayerId) -> Arc<PackStore> {
+        let mut i: usize = 0;
+        while i < self.pack_snapshots.len() {
+            if self.pack_snapshots[i].0 == player {
+                return Arc::clone(&self.pack_snapshots[i].1);
+            }
+            i += 1;
+        }
+        self.cluster.pack_store_arc()
+    }
+
+    #[partial]
+    #[unconfined]
+    fn unpin_pack_snapshot(&mut self, player: endgate_session::PlayerId) {
+        let mut i: usize = 0;
+        while i < self.pack_snapshots.len() {
+            if self.pack_snapshots[i].0 == player {
+                let _ = self.pack_snapshots.remove(i);
+                return;
+            }
+            i += 1;
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    fn close_query_udp(&mut self) {
+        if let Some((_, mut sock)) = self.query_udp.take() {
+            let _ = self.poller.delete(sock.raw_fd());
+            sock.close();
+        }
+        self.query_udp_again = false;
+    }
+
+    #[partial]
+    #[unconfined]
+    fn sync_query_listener(&mut self, clock: Clock) {
+        if self.shard_idx != 0 {
+            return;
+        }
+        let (enabled, q_port) = match &self.kernel {
+            Some(k) => {
+                let q = k.config().get_query();
+                let p = if q.port >= 0 && q.port <= 65535 {
+                    q.port as u16
+                } else {
+                    0
+                };
+                (q.enabled, p)
+            }
+            None => (false, 0),
+        };
+        let unix_u = if clock.unix_s > 0 {
+            clock.unix_s as u64
+        } else {
+            0
+        };
+        if !enabled {
+            self.cluster.set_query_on_game_port(false);
+            self.cluster.set_query_bound_port(None);
+            self.close_query_udp();
+            return;
+        }
+        if q_port == self.local_addr.port() {
+            self.close_query_udp();
+            let was_on = self.cluster.is_query_on_game_port();
+            self.cluster.set_query_on_game_port(true);
+            self.cluster.set_query_bound_port(Some(self.local_addr.port()));
+            if !was_on {
+                let mut msg = String::from("Listening for GS4 query on ");
+                msg.push_str(format_sockaddr_short(self.local_addr).as_str());
+                self.io.submit(IoJob::Log {
+                    unix_secs: unix_u,
+                    thread: "shard-0",
+                    level: Level::Info,
+                    logger: "ConnectionManager",
+                    message: msg,
+                });
+            }
+            return;
+        }
+        self.cluster.set_query_on_game_port(false);
+        if q_port != 0 {
+            if let Some((bound_port, _)) = &self.query_udp {
+                if *bound_port == q_port {
+                    self.cluster.set_query_bound_port(Some(*bound_port));
+                    return;
+                }
+            }
+        }
+        self.close_query_udp();
+        let bind_sa = std_to_sockaddr(SocketAddr::new(self.local_addr.ip(), q_port));
+        match UdpSocketOs::bind(bind_sa) {
+            Ok(mut sock) => {
+                let actual = match sock.local_addr() {
+                    Ok(sa) => sockaddr_to_std(sa),
+                    Err(_) => SocketAddr::new(self.local_addr.ip(), q_port),
+                };
+                if self
+                    .poller
+                    .add(
+                        sock.raw_fd(),
+                        EPOLLIN | EPOLLET,
+                        encode_token(Token::QueryUdp),
+                    )
+                    .is_err()
+                {
+                    sock.close();
+                    self.cluster.set_query_bound_port(None);
+                    return;
+                }
+                let actual_port = actual.port();
+                self.query_udp = Some((actual_port, sock));
+                self.cluster.set_query_bound_port(Some(actual_port));
+                let mut msg = String::from("Listening for GS4 query on ");
+                msg.push_str(format_sockaddr_short(actual).as_str());
+                self.io.submit(IoJob::Log {
+                    unix_secs: unix_u,
+                    thread: "shard-0",
+                    level: Level::Info,
+                    logger: "GameSpyQueryHandler",
+                    message: msg,
+                });
+            }
+            Err(_) => {
+                self.cluster.set_query_bound_port(None);
+                let mut msg = String::from("Can't bind GS4 query to ");
+                msg.push_str(
+                    format_sockaddr_short(SocketAddr::new(self.local_addr.ip(), q_port)).as_str(),
+                );
+                self.io.submit(IoJob::Log {
+                    unix_secs: unix_u,
+                    thread: "shard-0",
+                    level: Level::Error,
+                    logger: "GameSpyQueryHandler",
+                    message: msg,
+                });
+            }
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    fn sync_local_motd(&mut self) {
+        let ver = self.cluster.motd_version();
+        if ver != self.motd_ver {
+            self.motd = self.cluster.motd_clone();
+            self.motd_ver = ver;
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    fn flush_player_sync(&mut self) {
+        if !self.players_dirty {
+            return;
+        }
+        self.players_dirty = false;
+        let Some(ref k) = self.kernel else {
+            return;
+        };
+        let online_mode = k.config().is_online_mode();
+        let kick_existing = k.config().is_online_mode_kick_existing_players();
+        let snap = k.online_players_full_snapshot();
+        self.cluster
+            .sync_shard_players_full(self.shard_idx, snap, online_mode, kick_existing);
+        self.sync_local_motd();
+    }
+
+    #[partial]
+    #[unconfined]
+    fn ping_hook_settings(&self) -> (bool, u64) {
+        let enabled = self.control.is_some()
+            && (self.cluster.subscribed_events() & HOOK_PROXY_PING) != 0;
+        let timeout = match &self.kernel {
+            Some(k) => {
+                let v = k.config().get_plugins().ping_timeout_ms;
+                if v > 0 { v as u64 } else { 300 }
+            }
+            None => 300,
+        };
+        (enabled, timeout)
+    }
+
+    #[partial]
+    #[unconfined]
+    fn ping_log_settings(&self) -> (bool, bool) {
+        match &self.kernel {
+            Some(k) => (
+                k.config().is_show_ping_requests(),
+                k.config().is_enable_player_address_logging(),
+            ),
+            None => (false, true),
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    fn log_ping_requests(&self, clock: Clock, peers: Vec<SocketAddr>, log_addr: bool) {
+        if peers.is_empty() {
+            return;
+        }
+        let unix_u = if clock.unix_s > 0 {
+            clock.unix_s as u64
+        } else {
+            0
+        };
+        let mut i: usize = 0;
+        while i < peers.len() {
+            let mut msg = String::from("[initial connection] ");
+            if log_addr {
+                msg.push_str("/");
+                msg.push_str(format_sockaddr_short(peers[i]).as_str());
+            } else {
+                msg.push_str("<ip address withheld>");
+            }
+            msg.push_str(" is pinging the server");
+            self.io.submit(IoJob::Log {
+                unix_secs: unix_u,
+                thread: "Reactor",
+                level: Level::Info,
+                logger: "StatusSessionHandler",
+                message: msg,
+            });
+            i += 1;
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    fn dispatch_pending_probes(&self, probes: Vec<PendingProbe>) {
+        let Some(ref ctrl) = self.control else {
+            return;
+        };
+        let mut i: usize = 0;
+        while i < probes.len() {
+            let p = &probes[i];
+            let (ping, _) = self.cluster.initial_ping_for_host(p.host.as_str());
+            let r = remote_of(std_to_sockaddr(p.peer));
+            ctrl.submit(ControlMsg::PingProbe {
+                shard: self.shard_idx,
+                ticket: p.ticket,
+                remote_ip: format_remote_ip_only(&r),
+                remote_port: r.port,
+                virtual_host: clean_vhost(p.host.as_str()),
+                ping,
+            });
+            i += 1;
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    fn finish_console_reply(&self, ticket: u64, lines: Vec<String>) {
+        if (ticket & RPC_CONSOLE_TICKET_BIT) != 0 {
+            if let Some(ref ctrl) = self.control {
+                ctrl.submit(ControlMsg::RpcConsoleDone { ticket, lines });
+            }
+        } else {
+            self.cluster.complete_console(ticket, lines);
+        }
+    }
+
+    #[total]
+    fn has_active_timers(&self) -> bool {
+        if self.shutting_down.is_some()
+            || self.transports.host.has_active_peers()
+            || self.transports.has_active_legs()
+            || self.signal_conns.has_active()
+        {
+            return true;
+        }
+        if let Some(ref p) = self.pings {
+            if p.deadline_ms().is_some() {
+                return true;
+            }
+        }
+        if let Some(ref k) = self.kernel {
+            if k.live_player_count() > 0 {
+                return true;
+            }
+            if self.shard_idx == 0 && k.next_deadline().is_some() {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn run(mut self) {
+        let mut events = [EpollEvent::new(0, 0); EPOLL_BATCH_EVENTS];
+        let mut last_sweep_ms = self.cluster.clock.now().mono_ms;
+        loop {
+            let flush_hit_cap = self
+                .transports
+                .flush_transmits(self.cluster.clock.now().mono_ms, &*self.cluster.blackbox);
+            self.inbox.set_has_timers(self.has_active_timers());
+            let timeout = if self.needs_more_work
+                || flush_hit_cap
+                || self.transports.has_pending_work()
+                || self.client_udp_again
+                || self.query_udp_again
+                || self.listen_again
+                || !self.leg_udp_again.is_empty()
+                || !self.leg_tcp_again.is_empty()
+                || !self.signal_again.is_empty()
+            {
+                Some(0)
+            } else {
+                None
+            };
+            self.needs_more_work = false;
+            let ready = match self.poller.wait(&mut events, timeout) {
+                Ok(n) => n,
+                Err(_) => 0,
+            };
+            let clock = self.cluster.clock.now();
+            self.sync_local_motd();
+
+            let mut i: usize = 0;
+            while i < ready && i < events.len() {
+                self.dispatch(events[i], clock);
+                i += 1;
+            }
+
+            self.run_continuations(clock);
+            self.signal_conns.reclaim_freed();
+            self.transports.reclaim_freed();
+
+            if self.collect_transport_events(clock) {
+                self.needs_more_work = true;
+            }
+            self.drain_deferred(clock);
+            if self.transports.flush_transmits(clock.mono_ms, &*self.cluster.blackbox) {
+                self.needs_more_work = true;
+            }
+            self.flush_player_sync();
+
+            let ticked = self.inbox.take_tick_pending();
+            if clock.mono_ms >= last_sweep_ms.saturating_add(SWEEP_INTERVAL_MS)
+                || (ticked && self.shutting_down.is_some())
+            {
+                last_sweep_ms = clock.mono_ms;
+                self.drive_transports(clock);
+                if self.shard_idx == 0 {
+                    let expired_peers = self.cluster.pending_peers.expire(clock.mono_ms);
+                    let mut epi: usize = 0;
+                    while epi < expired_peers.len() {
+                        let (pid, addr_opt) = expired_peers[epi];
+                        self.cluster.blackbox.note_handshake_timeout();
+                        let mut detail = String::from("peer=");
+                        push_u64_dec(&mut detail, pid.0);
+                        if let Some(sa) = addr_opt {
+                            detail.push_str(" ip=");
+                            detail.push_str(format_sockaddr_short(sa).as_str());
+                        }
+                        self.cluster.blackbox.record(
+                            clock,
+                            -1,
+                            BlackboxKind::Transport,
+                            "handshake_timeout",
+                            detail,
+                        );
+                        epi += 1;
+                    }
+                }
+                self.drain_deferred(clock);
+                if self.kernel_deadline_due(clock) {
+                    self.step(clock, Event::Tick);
+                    self.drain_deferred(clock);
+                }
+                self.flush_player_sync();
+                self.maybe_reseed(clock);
+            }
+            if self.finished_shutdown(clock) {
+                break;
+            }
+        }
+        self.teardown();
+    }
+
+    #[partial]
+    #[unconfined]
+    fn run_continuations(&mut self, clock: Clock) {
+        if self.client_udp_again {
+            self.client_udp_again = false;
+            self.drain_client_udp(clock);
+        }
+        if self.query_udp_again {
+            self.query_udp_again = false;
+            self.drain_query_udp(clock);
+        }
+        if self.listen_again {
+            self.listen_again = false;
+            self.drain_accepts(clock);
+        }
+        if !self.leg_udp_again.is_empty() {
+            let slots = core::mem::replace(&mut self.leg_udp_again, Vec::new());
+            let mut i: usize = 0;
+            while i < slots.len() {
+                if self
+                    .transports
+                    .on_leg_udp(slots[i], clock, &*self.compute)
+                {
+                    self.leg_udp_again.push(slots[i]);
+                }
+                i += 1;
+            }
+        }
+        if !self.leg_tcp_again.is_empty() {
+            let slots = core::mem::replace(&mut self.leg_tcp_again, Vec::new());
+            let mut i: usize = 0;
+            while i < slots.len() {
+                if self.transports.on_leg_tcp(
+                    slots[i],
+                    0,
+                    &self.poller,
+                    &*self.compute,
+                    clock,
+                    &mut self.deferred,
+                ) {
+                    self.leg_tcp_again.push(slots[i]);
+                }
+                i += 1;
+            }
+        }
+        if !self.signal_again.is_empty() {
+            let slots = core::mem::replace(&mut self.signal_again, Vec::new());
+            let (hook_ping, ping_timeout_ms) = self.ping_hook_settings();
+            let (show_ping_requests, log_addr) = self.ping_log_settings();
+            let mut i: usize = 0;
+            while i < slots.len() {
+                let mut evs = Vec::new();
+                let mut probes = Vec::new();
+                let mut ping_peers = Vec::new();
+                if self.signal_conns.on_ready(
+                    slots[i],
+                    0,
+                    &self.poller,
+                    &*self.compute,
+                    &self.motd,
+                    clock.mono_ms,
+                    hook_ping,
+                    ping_timeout_ms,
+                    show_ping_requests,
+                    &mut evs,
+                    &mut probes,
+                    &mut ping_peers,
+                ) {
+                    self.signal_again.push(slots[i]);
+                }
+                self.log_ping_requests(clock, ping_peers, log_addr);
+                self.dispatch_pending_probes(probes);
+                for ke in evs {
+                    self.step(clock, ke);
+                }
+                i += 1;
+            }
+        }
+    }
+
+    #[partial]
+    fn set_leg_target_label(&mut self, leg_id: u64, label: String) {
+        let mut i: usize = 0;
+        while i < self.leg_targets.len() {
+            if self.leg_targets[i].0 == leg_id {
+                self.leg_targets[i].1 = label;
+                return;
+            }
+            i += 1;
+        }
+        if self.leg_targets.len() < 4096 {
+            self.leg_targets.push((leg_id, label));
+        }
+    }
+
+    #[partial]
+    fn peek_leg_target_label(&self, leg_id: u64) -> Option<String> {
+        let mut i: usize = 0;
+        while i < self.leg_targets.len() {
+            if self.leg_targets[i].0 == leg_id {
+                return Some(self.leg_targets[i].1.clone());
+            }
+            i += 1;
+        }
+        None
+    }
+
+    #[partial]
+    fn take_leg_target_label(&mut self, leg_id: u64) -> Option<String> {
+        let mut i: usize = 0;
+        while i < self.leg_targets.len() {
+            if self.leg_targets[i].0 == leg_id {
+                return Some(self.leg_targets.swap_remove(i).1);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    #[partial]
+    #[unconfined]
+    fn step(&mut self, clock: Clock, ev: Event) {
+        if let Event::LegDown { player, leg, cause } = &ev {
+            let pctx = self.cluster.format_player_ctx(self.shard_idx, *player);
+            let target_lbl = self.take_leg_target_label(leg.0);
+            let mut detail = pctx;
+            detail.push_str(" leg=");
+            push_u64_dec(&mut detail, leg.0);
+            if let Some(tl) = target_lbl {
+                detail.push_str(" target=");
+                detail.push_str(tl.as_str());
+            }
+            detail.push_str(" cause=");
+            detail.push_str(leg_cause_tag(*cause));
+            let is_err = !matches!(cause, LegCause::TransportClosed);
+            self.cluster.blackbox.record(
+                clock,
+                self.shard_i16(),
+                if is_err {
+                    BlackboxKind::Transport
+                } else {
+                    BlackboxKind::Lifecycle
+                },
+                "leg_down",
+                detail,
+            );
+            if is_err {
+                self.io
+                    .maybe_auto_dump(&*self.cluster, clock.mono_ms, "backend_leg_fail");
+            }
+        }
+        let hook_mask = self.cluster.subscribed_events();
+        let Some(ref mut k) = self.kernel else {
+            return;
+        };
+        k.step_with_hooks(clock, hook_mask, ev, &mut self.fx);
+        let batch = core::mem::replace(&mut self.fx, Vec::new());
+        for e in batch {
+            self.apply(clock, e);
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    fn drain_deferred(&mut self, clock: Clock) {
+        let mut guard: usize = 0;
+        while !self.deferred.is_empty() && guard < MAX_DEFERRED_ROUNDS {
+            guard += 1;
+            let batch = core::mem::replace(&mut self.deferred, Vec::new());
+            for ev in batch {
+                self.step(clock, ev);
+            }
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    fn execute_global_console(&mut self, clock: Clock, ticket: u64, line: String) {
+        let (log_cmds, cmd_timeout_ms) = match &self.kernel {
+            Some(k) => (k.config().is_log_command_executions(), k.command_timeout_ms()),
+            None => (false, 1000),
+        };
+        if log_cmds {
+            let mut m = String::from("CONSOLE -> executed command /");
+            m.push_str(line.as_str());
+            let unix_u = if clock.unix_s > 0 {
+                clock.unix_s as u64
+            } else {
+                0
+            };
+            self.io.submit(IoJob::Log {
+                unix_secs: unix_u,
+                thread: "Reactor",
+                level: Level::Info,
+                logger: LoggerName::CommandManager.as_str(),
+                message: m,
+            });
+        }
+        if (self.cluster.subscribed_events() & HOOK_COMMAND_EXECUTE) != 0 {
+            if let Some(ref ctrl) = self.control {
+                let is_proxy = self.cluster.matches_plugin_command(line.as_str()).is_some()
+                    || CommandManager::has_command(
+                        line.split(' ').next().unwrap_or(""),
+                        &CommandSourceRole::Console,
+                    );
+                ctrl.submit(ControlMsg::ConsoleCommandHook {
+                    ticket,
+                    line,
+                    is_proxy_command: is_proxy,
+                    deadline_ms: clock.mono_ms.saturating_add(cmd_timeout_ms),
+                });
+                return;
+            }
+        }
+        self.execute_global_console_now(clock, ticket, line);
+    }
+
+    #[partial]
+    #[unconfined]
+    fn execute_global_console_now(&mut self, clock: Clock, ticket: u64, line: String) {
+        let ctx = self.cluster.build_command_context(clock);
+        match CommandManager::execute(&ctx, &CommandSourceRole::Console, line.as_str()) {
+            None => {
+                if let Some((alias, arguments)) = self.cluster.matches_plugin_command(line.as_str())
+                {
+                    if let Some(ref ctrl) = self.control {
+                        ctrl.submit(ControlMsg::ShardExecPluginCmd {
+                            shard: self.shard_idx,
+                            player: None,
+                            console_ticket: Some(ticket),
+                            uuid: None,
+                            username: String::from("CONSOLE"),
+                            is_admin: true,
+                            alias,
+                            arguments,
+                        });
+                        return;
+                    }
+                }
+                let mut lines = Vec::with_capacity(1);
+                lines.push(String::from(MSG_UNKNOWN_COMMAND));
+                self.finish_console_reply(ticket, lines);
+            }
+            Some(actions) => {
+                let mut console_lines: Vec<String> = Vec::new();
+                let mut defer_reply = false;
+                let mut i: usize = 0;
+                while i < actions.len() {
+                    match &actions[i] {
+                        CommandAction::SendMessage(m) => {
+                            console_lines.push(m.clone());
+                        }
+                        CommandAction::SwitchPlayer { player, server } => {
+                            if let Some((target_shard, pid)) =
+                                self.cluster.find_player_shard(player.as_str())
+                            {
+                                self.cluster.post_shard(
+                                    target_shard,
+                                    ShardMsg::SwitchPlayer {
+                                        player: pid,
+                                        server: server.clone(),
+                                    },
+                                );
+                            }
+                        }
+                        CommandAction::ReloadConfig => {
+                            let was_empty = self.pending_reload_console.is_empty();
+                            self.pending_reload_console.push(ticket);
+                            defer_reply = true;
+                            if was_empty {
+                                match &self.config_path {
+                                    Some(p) => {
+                                        self.io.submit(IoJob::ReadConfig { path: p.clone() });
+                                    }
+                                    None => {
+                                        self.cluster.broadcast_config(None);
+                                    }
+                                }
+                            }
+                        }
+                        CommandAction::DumpBlackbox => {
+                            defer_reply = true;
+                            self.cluster.blackbox.record(
+                                clock,
+                                self.shard_i16(),
+                                BlackboxKind::System,
+                                "manual_dump",
+                                String::from("source=console"),
+                            );
+                            self.io.submit(IoJob::DumpBlackbox {
+                                reason: String::from("manual"),
+                                manual: true,
+                                reply_console: Some(ticket),
+                                reply_player: None,
+                            });
+                        }
+                        CommandAction::Shutdown => {
+                            self.cluster.broadcast_shutdown();
+                            self.begin_shutdown(clock);
+                        }
+                    }
+                    i += 1;
+                }
+                if !defer_reply {
+                    self.finish_console_reply(ticket, console_lines);
+                }
+            }
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    fn apply(&mut self, clock: Clock, eff: Effect) {
+        match eff {
+            Effect::Admit { peer, player } => {
+                self.transports.bind_player(peer, player);
+                let mut detail = String::from("peer=");
+                push_u64_dec(&mut detail, peer.0);
+                detail.push_str(" pid=");
+                push_u64_dec(&mut detail, player.index as u64);
+                detail.push_str("#");
+                push_u64_dec(&mut detail, player.generation as u64);
+                if let Some(sa) = self.transports.host.remote_addr(PeerId(peer.0)) {
+                    detail.push_str(" ip=");
+                    detail.push_str(format_sockaddr_short(sa).as_str());
+                }
+                self.cluster.blackbox.record(
+                    clock,
+                    self.shard_i16(),
+                    BlackboxKind::Lifecycle,
+                    "client_admit",
+                    detail,
+                );
+            }
+            Effect::Refuse { peer } => {
+                let mut detail = String::from("peer=");
+                push_u64_dec(&mut detail, peer.0);
+                if let Some(sa) = self.transports.host.remote_addr(PeerId(peer.0)) {
+                    detail.push_str(" ip=");
+                    detail.push_str(format_sockaddr_short(sa).as_str());
+                }
+                self.cluster.blackbox.record(
+                    clock,
+                    self.shard_i16(),
+                    BlackboxKind::Signaling,
+                    "peer_refuse",
+                    detail,
+                );
+                self.transports.host.close(PeerId(peer.0));
+            }
+            Effect::SendClient { player, batch } => {
+                if self.io.capture_enabled() {
+                    let unix_u = if clock.unix_s > 0 {
+                        clock.unix_s as u64
+                    } else {
+                        0
+                    };
+                    self.io.submit(IoJob::Capture {
+                        protocol: 0,
+                        player_name: String::from("client"),
+                        unix_secs: unix_u,
+                        c2s: false,
+                        frame: batch.clone(),
+                    });
+                }
+                if let Some(peer) = self.transports.peer_of(player) {
+                    self.transports
+                        .host
+                        .enqueue_send(PeerId(peer.0), batch);
+                }
+            }
+            Effect::PinPackStore { player } => {
+                self.pin_pack_snapshot(player);
+            }
+            Effect::SendPackChunk {
+                player,
+                version,
+                compression,
+                uuid,
+                pack_version,
+                resource_name,
+                chunk_id,
+                chunk_size,
+            } => {
+                let store = self.get_pack_snapshot(player);
+                self.compute.submit(ShellComputeJob::EncodePackChunk {
+                    shard: self.shard_idx,
+                    player,
+                    version,
+                    compression,
+                    store,
+                    uuid,
+                    pack_version,
+                    resource_name,
+                    chunk_id,
+                    chunk_size,
+                });
+            }
+            Effect::PrepareReconnect {
+                uuid,
+                ip,
+                target_server,
+            } => {
+                self.cluster
+                    .prepare_reconnect(uuid, ip, target_server, clock.mono_ms);
+            }
+            Effect::CloseClient { player } => {
+                self.unpin_pack_snapshot(player);
+                let detail = self.cluster.format_player_ctx(self.shard_idx, player);
+                self.cluster.blackbox.record(
+                    clock,
+                    self.shard_i16(),
+                    BlackboxKind::Lifecycle,
+                    "client_kick_close",
+                    detail,
+                );
+                if let Some(peer) = self.transports.peer_of(player) {
+                    self.transports.host.close(PeerId(peer.0));
+                }
+            }
+            Effect::OpenLeg {
+                player,
+                leg,
+                target,
+                protocol,
+                connect_timeout_ms,
+            } => {
+                self.unpin_pack_snapshot(player);
+                let mut tlabel = target.name.clone();
+                tlabel.push_str("(");
+                tlabel.push_str(target.host.as_str());
+                tlabel.push_str(":");
+                push_u64_dec(&mut tlabel, target.port as u64);
+                tlabel.push_str(") proto=");
+                let proto_num = protocol.get_protocol();
+                if proto_num >= 0 {
+                    push_u64_dec(&mut tlabel, proto_num as u64);
+                } else {
+                    tlabel.push_str("0");
+                }
+                self.set_leg_target_label(leg.0, tlabel.clone());
+                let mut open_detail = self.cluster.format_player_ctx(self.shard_idx, player);
+                open_detail.push_str(" -> ");
+                open_detail.push_str(tlabel.as_str());
+                open_detail.push_str(" leg=");
+                push_u64_dec(&mut open_detail, leg.0);
+                self.cluster.blackbox.record(
+                    clock,
+                    self.shard_i16(),
+                    BlackboxKind::Lifecycle,
+                    "leg_open",
+                    open_detail,
+                );
+                if let Err(cause) = self.transports.open_leg(
+                    player,
+                    leg,
+                    target,
+                    connect_timeout_ms,
+                    &self.poller,
+                    &*self.resolver,
+                    &self.server_key,
+                    clock,
+                ) {
+                    self.deferred.push(Event::LegDown { player, leg, cause });
+                }
+            }
+            Effect::SendLeg { leg, batch } => {
+                if !self.transports.send_leg(leg, batch, clock.mono_ms) {
+                    self.cluster.blackbox.note_send_drop();
+                }
+            }
+            Effect::CloseLeg { leg, graceful } => {
+                let tlabel = self.take_leg_target_label(leg.0);
+                let mut detail = String::from("leg=");
+                push_u64_dec(&mut detail, leg.0);
+                if let Some(tl) = tlabel {
+                    detail.push_str(" target=");
+                    detail.push_str(tl.as_str());
+                }
+                detail.push_str(if graceful {
+                    " graceful=true"
+                } else {
+                    " graceful=false"
+                });
+                if let Some((st, uns, msgs)) = self.transports.leg_sctp_stats(leg) {
+                    push_sctp_diag(&mut detail, &st, uns, msgs);
+                }
+                self.cluster.blackbox.record(
+                    clock,
+                    self.shard_i16(),
+                    BlackboxKind::Lifecycle,
+                    "leg_close",
+                    detail,
+                );
+                self.transports.close_leg(leg, &self.poller, graceful);
+                self.players_dirty = true;
+            }
+            Effect::OfferVerdict { ticket, decision } => {
+                if matches!(decision, OfferDecision::Reject) {
+                    let mut detail = String::from("ticket=");
+                    push_u64_dec(&mut detail, ticket);
+                    self.cluster.blackbox.record(
+                        clock,
+                        self.shard_i16(),
+                        BlackboxKind::Signaling,
+                        "offer_reject",
+                        detail,
+                    );
+                }
+                self.signal_conns.complete_offer(
+                    ticket,
+                    decision,
+                    &mut self.transports,
+                    &*self.cluster,
+                    &*self.compute,
+                    self.local_addr,
+                    &self.poller,
+                    clock,
+                );
+            }
+            Effect::Reply { ticket, lines } => {
+                self.finish_console_reply(ticket, lines);
+            }
+            Effect::Log(rec) => {
+                let unix_u = if clock.unix_s > 0 {
+                    clock.unix_s as u64
+                } else {
+                    0
+                };
+                if rec.level == Level::Warn || rec.level == Level::Error {
+                    if contains_ascii_ci(rec.message.as_str(), b"rate limit") {
+                        self.cluster.blackbox.note_rate_limit_kick();
+                    }
+                    let mut detail = String::from(rec.logger.as_str());
+                    detail.push_str(": ");
+                    detail.push_str(rec.message.as_str());
+                    self.cluster.blackbox.record(
+                        clock,
+                        self.shard_i16(),
+                        BlackboxKind::Session,
+                        if rec.level == Level::Error {
+                            "kernel_err"
+                        } else {
+                            "kernel_warn"
+                        },
+                        detail,
+                    );
+                    if rec.level == Level::Error {
+                        self.io
+                            .maybe_auto_dump(&*self.cluster, clock.mono_ms, "kernel_error");
+                    }
+                } else if rec.level == Level::Info
+                    && (rec.logger == LoggerName::ConnectedPlayer
+                        || rec.logger == LoggerName::ServerConnection)
+                {
+                    let mut detail = String::from(rec.logger.as_str());
+                    detail.push_str(": ");
+                    detail.push_str(rec.message.as_str());
+                    self.cluster.blackbox.record(
+                        clock,
+                        self.shard_i16(),
+                        BlackboxKind::Lifecycle,
+                        "lifecycle",
+                        detail,
+                    );
+                }
+                self.io.submit(IoJob::Log {
+                    unix_secs: unix_u,
+                    thread: "Reactor",
+                    level: rec.level,
+                    logger: rec.logger.as_str(),
+                    message: rec.message,
+                });
+            }
+            Effect::Compute(job) => {
+                self.compute.submit(ShellComputeJob::Session {
+                    shard: self.shard_idx,
+                    job,
+                });
+            }
+            Effect::FetchKeys => match &self.jwks {
+                Some(j) => {
+                    j.request();
+                }
+                None => self.deferred.push(Event::KeysFailed),
+            },
+            Effect::RefreshPings(targets) => {
+                if let Some(ref mut pings) = self.pings {
+                    pings.start(targets, &self.poller, &*self.resolver, clock.mono_ms);
+                }
+            }
+            Effect::Motd(_) => {
+                if self.shard_idx == 0 {
+                    if let Some(ref k) = self.kernel {
+                        let cached = k.cached_pings();
+                        let mut cp = Vec::with_capacity(cached.len());
+                        let mut i: usize = 0;
+                        while i < cached.len() {
+                            cp.push(cached[i].clone());
+                            i += 1;
+                        }
+                        self.cluster.update_pings(cp);
+                    }
+                }
+            }
+            Effect::ReloadConfig => match &self.config_path {
+                Some(p) => {
+                    self.io.submit(IoJob::ReadConfig { path: p.clone() });
+                }
+                None => {
+                    self.cluster.broadcast_config(None);
+                }
+            },
+            Effect::Stats { online: _ } => {
+                self.players_dirty = true;
+            }
+            Effect::EmitPluginHook {
+                hook_id,
+                deadline_ms,
+                event,
+            } => {
+                if self.players_dirty {
+                    self.flush_player_sync();
+                }
+                match &self.control {
+                    Some(ctrl) => {
+                        ctrl.submit(ControlMsg::ShardHook {
+                            shard: self.shard_idx,
+                            hook_id,
+                            deadline_ms,
+                            event,
+                        });
+                    }
+                    None => {
+                        let decision = default_decision_for_event(&event);
+                        self.deferred
+                            .push(Event::PluginDecision { hook_id, decision });
+                    }
+                }
+            }
+            Effect::EmitPluginNotify { event } => {
+                if self.players_dirty {
+                    self.flush_player_sync();
+                }
+                if let Some(ref ctrl) = self.control {
+                    ctrl.submit(ControlMsg::ShardNotify { event });
+                }
+            }
+            Effect::ExecutePluginCommand {
+                player,
+                console_ticket,
+                uuid,
+                username,
+                is_admin,
+                alias,
+                arguments,
+            } => match &self.control {
+                Some(ctrl) => {
+                    ctrl.submit(ControlMsg::ShardExecPluginCmd {
+                        shard: self.shard_idx,
+                        player,
+                        console_ticket,
+                        uuid,
+                        username,
+                        is_admin,
+                        alias,
+                        arguments,
+                    });
+                }
+                None => {
+                    if let Some(ticket) = console_ticket {
+                        let mut lines = Vec::with_capacity(1);
+                        lines.push(String::from(MSG_UNKNOWN_COMMAND));
+                        self.finish_console_reply(ticket, lines);
+                    }
+                }
+            },
+            Effect::NotifyReload => {
+                if self.shard_idx == 0 {
+                    self.pending_reload_notify = true;
+                }
+            }
+            Effect::DumpBlackbox {
+                player,
+                console_ticket,
+            } => {
+                self.cluster.blackbox.record(
+                    clock,
+                    self.shard_i16(),
+                    BlackboxKind::System,
+                    "manual_dump",
+                    String::from(if player.is_some() {
+                        "source=player"
+                    } else {
+                        "source=console"
+                    }),
+                );
+                let reply_player = match player {
+                    Some(pid) => Some((self.shard_idx, pid)),
+                    None => None,
+                };
+                self.io.submit(IoJob::DumpBlackbox {
+                    reason: String::from("manual"),
+                    manual: true,
+                    reply_console: console_ticket,
+                    reply_player,
+                });
+            }
+            Effect::Shutdown => {
+                self.cluster.broadcast_shutdown();
+                self.begin_shutdown(clock);
+            }
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    fn drain_accepts(&mut self, clock: Clock) {
+        if self.shutting_down.is_some() || !self.tcp_listen_open {
+            return;
+        }
+        let (hook_ping, ping_timeout_ms) = self.ping_hook_settings();
+        let (show_ping_requests, log_addr) = self.ping_log_settings();
+        let mut evs = Vec::new();
+        let mut probes = Vec::new();
+        let mut ping_peers = Vec::new();
+        if self.signal_conns.accept_all(
+            &*self.tcp_listen,
+            &self.poller,
+            &*self.compute,
+            &self.motd,
+            clock.mono_ms,
+            hook_ping,
+            ping_timeout_ms,
+            show_ping_requests,
+            &mut evs,
+            &mut probes,
+            &mut ping_peers,
+        ) {
+            self.listen_again = true;
+        }
+        self.log_ping_requests(clock, ping_peers, log_addr);
+        self.dispatch_pending_probes(probes);
+        for ke in evs {
+            self.step(clock, ke);
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    fn offload_host_dtls(&self, action: HostDatagramAction, now_ms: u64) {
+        if let HostDatagramAction::OffloadDtls {
+            peer,
+            conn,
+            source,
+            data,
+        } = action
+        {
+            self.compute.submit(ShellComputeJob::HostDtlsStep {
+                shard: self.shard_idx,
+                peer,
+                conn,
+                source,
+                data,
+                now_ms,
+            });
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    fn drain_client_udp(&mut self, clock: Clock) {
+        let mut buf = core::mem::replace(&mut self.transports.udp_buf, Vec::new());
+        let mut rg: usize = 0;
+        let mut got_eagain = false;
+        while rg < MAX_UDP_RECV_PER_POLL {
+            rg += 1;
+            match self.transports.host_udp.recvfrom(buf.as_mut_slice()) {
+                Ok((n, src)) => {
+                    let lim = if n <= buf.len() { n } else { buf.len() };
+                    let src_std = sockaddr_to_std(src);
+                    if self.cluster.is_query_on_game_port()
+                        && is_gs4_query(&buf.as_slice()[0..lim])
+                    {
+                        if let Some(resp) = self.cluster.handle_gs4_query(
+                            clock.mono_ms,
+                            src_std.ip(),
+                            &buf.as_slice()[0..lim],
+                            self.local_addr.port(),
+                        ) {
+                            let _ = self.transports.host_udp.sendto(resp.as_slice(), src);
+                        }
+                        continue;
+                    }
+                    let action = self.transports.host.handle_datagram_or_offload_mut(
+                        clock.mono_ms,
+                        src_std,
+                        &mut buf.as_mut_slice()[0..lim],
+                    );
+                    match action {
+                        HostDatagramAction::NotFound => {
+                            if let Some(pending) = self
+                                .cluster
+                                .pending_peers
+                                .claim_by_datagram(src_std, &buf.as_slice()[0..lim])
+                            {
+                                let tp = TransportPeer(pending.peer_id.0);
+                                if self
+                                    .transports
+                                    .insert_pending_offer(tp, pending.offer_check)
+                                    && self.transports.host.adopt_peer(
+                                        pending.peer_id,
+                                        pending.conn,
+                                        src_std,
+                                        pending.open_by_ms,
+                                    )
+                                {
+                                    let retry = self.transports.host.handle_datagram_or_offload_mut(
+                                        clock.mono_ms,
+                                        src_std,
+                                        &mut buf.as_mut_slice()[0..lim],
+                                    );
+                                    self.offload_host_dtls(retry, clock.mono_ms);
+                                } else {
+                                    self.transports.drop_pending_offer(tp);
+                                }
+                            }
+                        }
+                        other => self.offload_host_dtls(other, clock.mono_ms),
+                    }
+                }
+                Err(e) => {
+                    if e == EINTR {
+                        continue;
+                    }
+                    got_eagain = true;
+                    break;
+                }
+            }
+        }
+        self.transports.udp_buf = buf;
+        if !got_eagain && rg >= MAX_UDP_RECV_PER_POLL {
+            self.client_udp_again = true;
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    fn drain_query_udp(&mut self, clock: Clock) {
+        let mut buf = [0u8; 2048];
+        let mut rg: usize = 0;
+        let mut got_eagain = false;
+        while rg < MAX_UDP_RECV_PER_POLL {
+            rg += 1;
+            let recv_res = match &self.query_udp {
+                Some((_, sock)) => sock.recvfrom(&mut buf),
+                None => return,
+            };
+            match recv_res {
+                Ok((n, src)) => {
+                    let lim = if n <= buf.len() { n } else { buf.len() };
+                    let src_std = sockaddr_to_std(src);
+                    if let Some(resp) = self.cluster.handle_gs4_query(
+                        clock.mono_ms,
+                        src_std.ip(),
+                        &buf[0..lim],
+                        self.local_addr.port(),
+                    ) {
+                        if let Some((_, ref sock)) = self.query_udp {
+                            let _ = sock.sendto(resp.as_slice(), src);
+                        }
+                    }
+                }
+                Err(e) => {
+                    if e == EINTR {
+                        continue;
+                    }
+                    got_eagain = true;
+                    break;
+                }
+            }
+        }
+        if !got_eagain && rg >= MAX_UDP_RECV_PER_POLL {
+            self.query_udp_again = true;
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    fn dispatch(&mut self, ev: EpollEvent, clock: Clock) {
+        let Some(tok) = decode_token(ev.token) else {
+            return;
+        };
+        match tok {
+            Token::Wake => {
+                let _ = self.wake.drain();
+                let msgs = self.inbox.take_all();
+                for msg in msgs {
+                    match msg {
+                        ShardMsg::Console { ticket, line } => {
+                            self.execute_global_console(clock, ticket, line);
+                        }
+                        ShardMsg::Keys(snap) => {
+                            self.step(clock, Event::Keys(snap));
+                        }
+                        ShardMsg::KeysFailed => {
+                            if self.shard_idx == 0 {
+                                self.cluster.blackbox.record(
+                                    clock,
+                                    -1,
+                                    BlackboxKind::Auth,
+                                    "jwks_fail",
+                                    String::from("failed to fetch Mojang JWKS"),
+                                );
+                                self.io
+                                    .maybe_auto_dump(&*self.cluster, clock.mono_ms, "jwks_fail");
+                            }
+                            self.step(clock, Event::KeysFailed);
+                        }
+                        ShardMsg::ConfigText(text) => {
+                            let reply_ok = match &text {
+                                Some(raw) => match endgate_kernel::ProxyConfig::from_toml_str(
+                                    raw.as_str(),
+                                ) {
+                                    Ok(c) => c.validate().is_valid(),
+                                    Err(_) => false,
+                                },
+                                None => false,
+                            };
+                            self.step(clock, Event::ConfigText(text));
+                            if self.shard_idx == 0 {
+                                if let Some(ref k) = self.kernel {
+                                    self.cluster.update_config(k.config().clone());
+                                }
+                                if self.pending_reload_notify {
+                                    self.pending_reload_notify = false;
+                                    if let Some(ref ctrl) = self.control {
+                                        ctrl.submit(ControlMsg::ProxyReload);
+                                    }
+                                }
+                                self.sync_query_listener(clock);
+                                let waiters =
+                                    core::mem::replace(&mut self.pending_reload_console, Vec::new());
+                                let reply_msg = if reply_ok {
+                                    endgate_kernel::MSG_RELOAD_SUCCESS
+                                } else {
+                                    MSG_RELOAD_FAILED
+                                };
+                                let mut wi: usize = 0;
+                                while wi < waiters.len() {
+                                    let mut lines = Vec::with_capacity(1);
+                                    lines.push(String::from(reply_msg));
+                                    self.finish_console_reply(waiters[wi], lines);
+                                    wi += 1;
+                                }
+                            }
+                        }
+                        ShardMsg::LegResolved { leg, addr } => {
+                            if addr.is_none() {
+                                let mut detail = String::from("leg=");
+                                push_u64_dec(&mut detail, leg.0);
+                                if let Some(tl) = self.peek_leg_target_label(leg.0) {
+                                    detail.push_str(" target=");
+                                    detail.push_str(tl.as_str());
+                                }
+                                self.cluster.blackbox.record(
+                                    clock,
+                                    self.shard_i16(),
+                                    BlackboxKind::Transport,
+                                    "dns_fail",
+                                    detail,
+                                );
+                                self.io
+                                    .maybe_auto_dump(&*self.cluster, clock.mono_ms, "dns_fail");
+                            }
+                            self.transports.on_leg_resolved(
+                                leg,
+                                addr,
+                                &self.poller,
+                                clock,
+                                &mut self.deferred,
+                            );
+                        }
+                        ShardMsg::PingResolved { slot, addr } => {
+                            if let Some(ref mut pings) = self.pings {
+                                pings.on_resolved(slot, addr, &self.poller, clock.mono_ms);
+                            }
+                        }
+                        ShardMsg::PackCatalog(entries) => {
+                            self.step(clock, Event::PackCatalog(entries));
+                        }
+                        ShardMsg::Computed(mut res) => {
+                            if let ComputeResult::ClientLogin {
+                                outcome:
+                                    ClientLoginOutcome::Ready {
+                                        ref identity,
+                                        ref mut reconnect_target,
+                                        ..
+                                    },
+                                ..
+                            } = res
+                            {
+                                *reconnect_target = self
+                                    .cluster
+                                    .take_reconnect_target(*identity.id.as_bytes(), clock.mono_ms);
+                            }
+                            self.step(clock, Event::Computed(res));
+                        }
+                        ShardMsg::AnswerPrepared {
+                            ticket,
+                            peer_id,
+                            result,
+                            check,
+                            open_by_ms,
+                        } => {
+                            if result.is_err() {
+                                let mut detail = String::from("ticket=");
+                                push_u64_dec(&mut detail, ticket);
+                                self.cluster.blackbox.record(
+                                    clock,
+                                    self.shard_i16(),
+                                    BlackboxKind::Signaling,
+                                    "answer_prepare_fail",
+                                    detail,
+                                );
+                            }
+                            self.signal_conns.finish_prepared_answer(
+                                ticket,
+                                peer_id,
+                                result,
+                                check,
+                                open_by_ms,
+                                &mut self.transports,
+                                &*self.cluster,
+                                &self.poller,
+                            );
+                        }
+                        ShardMsg::TlsHandshakeReady { ticket, result } => {
+                            if result.is_err() {
+                                let mut detail = String::from("ticket=");
+                                push_u64_dec(&mut detail, ticket);
+                                self.cluster.blackbox.record(
+                                    clock,
+                                    self.shard_i16(),
+                                    BlackboxKind::Signaling,
+                                    "tls_handshake_fail",
+                                    detail,
+                                );
+                            }
+                            let (hook_ping, ping_timeout_ms) = self.ping_hook_settings();
+                            let (show_ping_requests, log_addr) = self.ping_log_settings();
+                            let mut evs = Vec::new();
+                            let mut probes = Vec::new();
+                            let mut ping_peers = Vec::new();
+                            self.signal_conns.finish_tls_handshake(
+                                ticket,
+                                result,
+                                &self.poller,
+                                &*self.compute,
+                                &self.motd,
+                                clock.mono_ms,
+                                hook_ping,
+                                ping_timeout_ms,
+                                show_ping_requests,
+                                &mut evs,
+                                &mut probes,
+                                &mut ping_peers,
+                            );
+                            self.log_ping_requests(clock, ping_peers, log_addr);
+                            self.dispatch_pending_probes(probes);
+                            for ke in evs {
+                                self.step(clock, ke);
+                            }
+                        }
+                        ShardMsg::HostDtlsDone { peer, conn } => {
+                            if let Some(next) =
+                                self.transports.host.complete_dtls_step(peer, conn, clock.mono_ms)
+                            {
+                                self.offload_host_dtls(next, clock.mono_ms);
+                            }
+                        }
+                        ShardMsg::BackendAnswerReady {
+                            slot,
+                            leg,
+                            conn,
+                            ok,
+                        } => {
+                            if !ok {
+                                let mut detail = String::from("leg=");
+                                push_u64_dec(&mut detail, leg.0);
+                                if let Some(tl) = self.peek_leg_target_label(leg.0) {
+                                    detail.push_str(" target=");
+                                    detail.push_str(tl.as_str());
+                                }
+                                self.cluster.blackbox.record(
+                                    clock,
+                                    self.shard_i16(),
+                                    BlackboxKind::Transport,
+                                    "backend_answer_fail",
+                                    detail,
+                                );
+                                self.io.maybe_auto_dump(
+                                    &*self.cluster,
+                                    clock.mono_ms,
+                                    "backend_connect_fail",
+                                );
+                            }
+                            self.transports.on_backend_answer_ready(
+                                slot,
+                                leg,
+                                conn,
+                                ok,
+                                &self.poller,
+                                &mut self.deferred,
+                            );
+                        }
+                        ShardMsg::LegDtlsDone { slot, leg, conn } => {
+                            self.transports.on_leg_dtls_done(
+                                slot,
+                                leg,
+                                conn,
+                                clock,
+                                &*self.compute,
+                                &self.poller,
+                                &mut self.deferred,
+                            );
+                        }
+                        ShardMsg::KickDuplicate {
+                            player,
+                            already_connected,
+                        } => {
+                            if let Some(ref mut k) = self.kernel {
+                                k.kick_external_duplicate(
+                                    player,
+                                    already_connected,
+                                    clock,
+                                    &mut self.fx,
+                                );
+                                let batch = core::mem::replace(&mut self.fx, Vec::new());
+                                for e in batch {
+                                    self.apply(clock, e);
+                                }
+                            }
+                        }
+                        ShardMsg::SwitchPlayer { player, server } => {
+                            if let Some(ref mut k) = self.kernel {
+                                k.switch_player(player, server.as_str(), clock, &mut self.fx);
+                                let batch = core::mem::replace(&mut self.fx, Vec::new());
+                                for e in batch {
+                                    self.apply(clock, e);
+                                }
+                            }
+                        }
+                        ShardMsg::PluginDecision { hook_id, decision } => {
+                            self.step(clock, Event::PluginDecision { hook_id, decision });
+                        }
+                        ShardMsg::PluginCommand(cmd) => {
+                            self.step(clock, Event::PluginCommand(cmd));
+                        }
+                        ShardMsg::PingDecision { ticket, json_body } => {
+                            self.signal_conns
+                                .complete_ping(ticket, json_body, &self.poller);
+                        }
+                        ShardMsg::ConsoleHookResolved {
+                            ticket,
+                            action,
+                            command_line,
+                        } => {
+                            if action == 1 {
+                                self.finish_console_reply(ticket, Vec::new());
+                            } else {
+                                self.execute_global_console_now(clock, ticket, command_line);
+                            }
+                        }
+                        ShardMsg::ExecutePlayerCommand {
+                            player,
+                            command_line,
+                        } => {
+                            if let Some(ref mut k) = self.kernel {
+                                k.execute_player_command(
+                                    player,
+                                    command_line.as_str(),
+                                    clock,
+                                    &mut self.fx,
+                                );
+                                let batch = core::mem::replace(&mut self.fx, Vec::new());
+                                for e in batch {
+                                    self.apply(clock, e);
+                                }
+                            }
+                        }
+                        ShardMsg::PackChunkReady { player, batch } => {
+                            if let Some(encoded) = batch {
+                                if let Some(peer) = self.transports.peer_of(player) {
+                                    self.transports
+                                        .host
+                                        .enqueue_send(PeerId(peer.0), encoded);
+                                }
+                            }
+                        }
+                        ShardMsg::Shutdown => {
+                            self.begin_shutdown(clock);
+                        }
+                    }
+                }
+            }
+            Token::Timer => {}
+            Token::SignalFd => {
+                let mut sig_opt: Option<Signal> = None;
+                if let Some(sfd) = self.signal_fd {
+                    let mut siginfo = [0u8; 128];
+                    let n = linux::read(sfd, &mut siginfo);
+                    if n >= 4 {
+                        let signo =
+                            u32::from_le_bytes([siginfo[0], siginfo[1], siginfo[2], siginfo[3]]);
+                        sig_opt = Signal::from_number(signo);
+                    }
+                }
+                if sig_opt == Some(Signal::User1) {
+                    self.cluster.blackbox.record(
+                        clock,
+                        -1,
+                        BlackboxKind::System,
+                        "sigusr1",
+                        String::from("blackbox dump requested by SIGUSR1"),
+                    );
+                    self.io.submit(IoJob::DumpBlackbox {
+                        reason: String::from("sigusr1"),
+                        manual: true,
+                        reply_console: None,
+                        reply_player: None,
+                    });
+                } else {
+                    self.cluster.blackbox.record(
+                        clock,
+                        -1,
+                        BlackboxKind::System,
+                        "signal_stop",
+                        String::from("shutdown signal received"),
+                    );
+                    self.cluster.broadcast_shutdown();
+                    self.begin_shutdown(clock);
+                }
+            }
+            Token::Listen => {
+                self.drain_accepts(clock);
+            }
+            Token::ClientUdp => {
+                self.drain_client_udp(clock);
+            }
+            Token::SignalConn(slot) => {
+                let (hook_ping, ping_timeout_ms) = self.ping_hook_settings();
+                let (show_ping_requests, log_addr) = self.ping_log_settings();
+                let mut evs = Vec::new();
+                let mut probes = Vec::new();
+                let mut ping_peers = Vec::new();
+                if self.signal_conns.on_ready(
+                    slot,
+                    ev.events,
+                    &self.poller,
+                    &*self.compute,
+                    &self.motd,
+                    clock.mono_ms,
+                    hook_ping,
+                    ping_timeout_ms,
+                    show_ping_requests,
+                    &mut evs,
+                    &mut probes,
+                    &mut ping_peers,
+                ) {
+                    self.signal_again.push(slot);
+                }
+                self.log_ping_requests(clock, ping_peers, log_addr);
+                self.dispatch_pending_probes(probes);
+                for ke in evs {
+                    self.step(clock, ke);
+                }
+            }
+            Token::LegUdp(slot) => {
+                if self.transports.on_leg_udp(slot, clock, &*self.compute) {
+                    self.leg_udp_again.push(slot);
+                }
+            }
+            Token::LegTcp(slot) => {
+                if self.transports.on_leg_tcp(
+                    slot,
+                    ev.events,
+                    &self.poller,
+                    &*self.compute,
+                    clock,
+                    &mut self.deferred,
+                ) {
+                    self.leg_tcp_again.push(slot);
+                }
+            }
+            Token::PingTcp(slot) => {
+                if let Some(ref mut pings) = self.pings {
+                    pings.on_ready(slot, ev.events, &self.poller);
+                }
+            }
+            Token::QueryUdp => {
+                self.drain_query_udp(clock);
+            }
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    fn drive_transports(&mut self, clock: Clock) {
+        self.transports
+            .drive_timeouts(&self.poller, clock, &mut self.deferred);
+        let timed_out_sigs = self.signal_conns.expire(clock.mono_ms, &self.poller);
+        let mut sti: usize = 0;
+        while sti < timed_out_sigs.len() {
+            let (tid, peer_sa, stage_tag) = timed_out_sigs[sti];
+            let mut detail = String::from("ticket=");
+            push_u64_dec(&mut detail, tid);
+            detail.push_str(" ip=");
+            detail.push_str(format_sockaddr_short(peer_sa).as_str());
+            detail.push_str(" stage=");
+            detail.push_str(stage_tag);
+            self.cluster.blackbox.record(
+                clock,
+                self.shard_i16(),
+                BlackboxKind::Signaling,
+                "signal_timeout",
+                detail,
+            );
+            sti += 1;
+        }
+        if let Some(ref mut pings) = self.pings {
+            if let Some(results) = pings.expire(clock.mono_ms, &self.poller) {
+                self.deferred.push(Event::Pings(results));
+            }
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    fn collect_transport_events(&mut self, clock: Clock) -> bool {
+        let mut hit_cap = false;
+        let mut hg: usize = 0;
+        while hg < MAX_HOST_EVENTS_PER_POLL {
+            let Some(hev) = self.transports.host.poll_event() else {
+                break;
+            };
+            hg += 1;
+            match hev {
+                HostEvent::Open(peer) => {
+                    let tp = TransportPeer(peer.0);
+                    let Some(offer) = handle_host_open_offer(&mut self.transports, peer) else {
+                        continue;
+                    };
+                    let remote_std = match self.transports.host.remote_addr(peer) {
+                        Some(sa) => sa,
+                        None => self.local_addr,
+                    };
+                    let remote = remote_of(std_to_sockaddr(remote_std));
+                    let reconnect_exempt =
+                        self.cluster.consume_reconnect_ip(remote.ip, clock.mono_ms);
+                    self.step(
+                        clock,
+                        Event::ClientOpened {
+                            peer: tp,
+                            remote,
+                            offer,
+                            reconnect_exempt,
+                        },
+                    );
+                }
+                HostEvent::Message(peer, msg) => {
+                    let tp = TransportPeer(peer.0);
+                    if let Some(player) = self.transports.player_of(tp) {
+                        if self.io.capture_enabled() {
+                            let unix_u = if clock.unix_s > 0 {
+                                clock.unix_s as u64
+                            } else {
+                                0
+                            };
+                            self.io.submit(IoJob::Capture {
+                                protocol: 0,
+                                player_name: String::from("client"),
+                                unix_secs: unix_u,
+                                c2s: true,
+                                frame: msg.clone(),
+                            });
+                        }
+                        self.step(
+                            clock,
+                            Event::ClientBatch {
+                                player,
+                                batch: msg,
+                            },
+                        );
+                    }
+                }
+                HostEvent::Closed(peer) => {
+                    let tp = TransportPeer(peer.0);
+                    let peer_ip = self.transports.host.remote_addr(peer);
+                    let closed_st = self.transports.host.take_closed_stats(peer);
+                    self.transports.drop_pending_offer(tp);
+                    if let Some(player) = self.transports.unbind_peer(tp) {
+                        self.unpin_pack_snapshot(player);
+                        let mut detail = self.cluster.format_player_ctx(self.shard_idx, player);
+                        detail.push_str(" peer=");
+                        push_u64_dec(&mut detail, peer.0);
+                        if let Some((st, uns, msgs)) = closed_st {
+                            push_sctp_diag(&mut detail, &st, uns, msgs);
+                        }
+                        self.cluster.blackbox.record(
+                            clock,
+                            self.shard_i16(),
+                            BlackboxKind::Lifecycle,
+                            "client_close",
+                            detail,
+                        );
+                        self.step(clock, Event::ClientClosed { player });
+                    } else {
+                        let mut detail = String::from("peer=");
+                        push_u64_dec(&mut detail, peer.0);
+                        if let Some(sa) = peer_ip {
+                            detail.push_str(" ip=");
+                            detail.push_str(format_sockaddr_short(sa).as_str());
+                        }
+                        self.cluster.blackbox.record(
+                            clock,
+                            self.shard_i16(),
+                            BlackboxKind::Transport,
+                            "handshake_close",
+                            detail,
+                        );
+                    }
+                }
+            }
+        }
+        if hg >= MAX_HOST_EVENTS_PER_POLL && self.transports.host.has_pending_work() {
+            hit_cap = true;
+        }
+        let mut leg_evs = Vec::new();
+        if self
+            .transports
+            .collect_leg_events(&self.poller, &mut leg_evs)
+        {
+            hit_cap = true;
+        }
+        for ev in leg_evs {
+            self.step(clock, ev);
+        }
+        hit_cap
+    }
+
+    #[partial]
+    #[unconfined]
+    fn kernel_deadline_due(&self, clock: Clock) -> bool {
+        let Some(ref k) = self.kernel else {
+            return false;
+        };
+        match k.next_deadline() {
+            Some(d) => clock.mono_ms >= d,
+            None => false,
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    fn maybe_reseed(&mut self, clock: Clock) {
+        if clock.mono_ms < self.next_reseed_ms {
+            return;
+        }
+        self.next_reseed_ms = clock.mono_ms.saturating_add(RESEED_INTERVAL_MS);
+        let mut seed = [0u8; 48];
+        if fill_random_bytes(&mut seed) {
+            self.step(clock, Event::Reseed(seed));
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    fn begin_shutdown(&mut self, clock: Clock) {
+        if self.shutting_down.is_some() {
+            return;
+        }
+        let had_active = match &self.kernel {
+            Some(k) => k.live_player_count() > 0 || self.transports.has_active_legs(),
+            None => self.transports.has_active_legs(),
+        };
+        let grace = if had_active { DISCONNECT_GRACE_MS } else { 0 };
+        self.shutting_down = Some(clock.mono_ms.saturating_add(grace));
+        if self.tcp_listen_open {
+            let _ = self.poller.delete(self.tcp_listen.raw_fd());
+            self.tcp_listen_open = false;
+        }
+        self.close_query_udp();
+        self.cluster.set_query_on_game_port(false);
+        self.cluster.set_query_bound_port(None);
+        self.signal_conns.close_all(&self.poller);
+        if let Some(ref mut pings) = self.pings {
+            pings.clear(&self.poller);
+        }
+        if self.shard_idx == 0 {
+            if let Some(ref ctrl) = self.control {
+                ctrl.submit(ControlMsg::Shutdown);
+            }
+        }
+        let waiters = core::mem::replace(&mut self.pending_reload_console, Vec::new());
+        let mut wi: usize = 0;
+        while wi < waiters.len() {
+            let mut lines = Vec::with_capacity(1);
+            lines.push(String::from(MSG_RELOAD_FAILED));
+            self.finish_console_reply(waiters[wi], lines);
+            wi += 1;
+        }
+        if let Some(k) = self.kernel.take() {
+            k.shutdown(clock, &mut self.fx);
+            let batch = core::mem::replace(&mut self.fx, Vec::new());
+            for e in batch {
+                self.apply(clock, e);
+            }
+        }
+    }
+
+    #[total]
+    fn shard_i16(&self) -> i16 {
+        if self.shard_idx <= (i16::MAX as usize) {
+            self.shard_idx as i16
+        } else {
+            -1
+        }
+    }
+
+    #[total]
+    fn finished_shutdown(&self, clock: Clock) -> bool {
+        match self.shutting_down {
+            Some(deadline) => clock.mono_ms >= deadline,
+            None => false,
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    fn teardown(self) {
+        let Reactor {
+            shard_idx: _,
+            poller,
+            wake: _,
+            signals: _,
+            signal_fd: _,
+            tcp_listen,
+            tcp_listen_open,
+            transports,
+            query_udp,
+            mut signal_conns,
+            pings,
+            kernel,
+            mut fx,
+            deferred: _,
+            motd_ver: _,
+            motd: _,
+            inbox,
+            cluster: _,
+            jwks: _,
+            io: _,
+            compute: _,
+            resolver: _,
+            control: _,
+            server_key: _,
+            local_addr: _,
+            config_path: _,
+            next_reseed_ms: _,
+            shutting_down: _,
+            needs_more_work: _,
+            client_udp_again: _,
+            query_udp_again: _,
+            listen_again: _,
+            leg_udp_again: _,
+            leg_tcp_again: _,
+            signal_again: _,
+            pending_reload_console: _,
+            pending_reload_notify: _,
+            leg_targets: _,
+            pack_snapshots: _,
+            players_dirty: _,
+        } = self;
+        inbox.set_has_timers(false);
+        if let Some(k) = kernel {
+            k.shutdown(now_clock(), &mut fx);
+        }
+        if tcp_listen_open {
+            let _ = poller.delete(tcp_listen.raw_fd());
+        }
+        if let Some((_, mut qsock)) = query_udp {
+            let _ = poller.delete(qsock.raw_fd());
+            qsock.close();
+        }
+        signal_conns.close_all(&poller);
+        if let Some(mut p) = pings {
+            p.clear(&poller);
+        }
+        transports.destroy(&poller);
+    }
+}

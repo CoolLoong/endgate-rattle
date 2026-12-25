@@ -1,0 +1,1884 @@
+use core::str;
+use crate::frame::{FrameError, MAX_PACKET};
+use endgate_formats::{crc32c, crc32c_continue};
+use std::collections::VecDeque;
+
+pub const SCTP_PORT: u16 = 5000;
+pub const PPID_DCEP: u32 = 50;
+pub const PPID_BINARY: u32 = 53;
+pub const PPID_BINARY_EMPTY: u32 = 57;
+
+pub const RELIABLE_LABEL: &str = "ReliableDataChannel";
+pub const UNRELIABLE_LABEL: &str = "UnreliableDataChannel";
+
+const CHUNK_DATA: u8 = 0;
+const CHUNK_INIT: u8 = 1;
+const CHUNK_INIT_ACK: u8 = 2;
+const CHUNK_SACK: u8 = 3;
+const CHUNK_HEARTBEAT: u8 = 4;
+const CHUNK_HEARTBEAT_ACK: u8 = 5;
+const CHUNK_ABORT: u8 = 6;
+const CHUNK_SHUTDOWN: u8 = 7;
+const CHUNK_SHUTDOWN_ACK: u8 = 8;
+const CHUNK_COOKIE_ECHO: u8 = 10;
+const CHUNK_COOKIE_ACK: u8 = 11;
+const CHUNK_SHUTDOWN_COMPLETE: u8 = 14;
+const CHUNK_FORWARD_TSN: u8 = 192;
+
+const FLAG_E: u8 = 0x01;
+const FLAG_B: u8 = 0x02;
+const FLAG_U: u8 = 0x04;
+
+const DCEP_ACK: u8 = 0x02;
+const DCEP_OPEN: u8 = 0x03;
+
+pub const SCTP_PMTU: usize = 1188;
+const MAX_CHUNK_USER_DATA: usize = 1144;
+const MAX_REASS_MSG: usize = 262144;
+const A_RWND: u32 = 1048576;
+const MAX_OOO_RECV: usize = 1024;
+const MAX_OOO_DRAIN_PER_CALL: usize = 1024;
+pub const SCTP_CWND_INIT: usize = 10 * SCTP_PMTU;
+pub const SCTP_CWND_MAX: usize = 1024 * 1024;
+const SCTP_CWND_MIN_LOSS: usize = 4 * SCTP_PMTU;
+const SCTP_CWND_MIN_RTO: usize = 2 * SCTP_PMTU;
+const SCTP_MAX_IN_FLIGHT_CAP: usize = 2048;
+const SCTP_MAX_PENDING_CAP: usize = 8192;
+const SCTP_RTO_INIT_MS: u64 = 500;
+const SCTP_RTO_MIN_MS: u64 = 400;
+const SCTP_RTO_MAX_MS: u64 = 2000;
+const SCTP_SACK_EVERY: u8 = 2;
+const SCTP_SACK_DELAY_MS: u64 = 10;
+const SCTP_MAX_RETRANS: u8 = 10;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SctpRole {
+    Client,
+    Server,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SctpState {
+    Init,
+    CookieWait,
+    CookieEchoed,
+    Established,
+    Closed,
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub enum SctpEvent {
+    ChannelsOpen,
+    Data {
+        stream_id: u16,
+        reliable: bool,
+        payload: Vec<u8>,
+    },
+    FramedData {
+        reliable: bool,
+        remaining: u8,
+        payload: Vec<u8>,
+    },
+    Closed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SctpStats {
+    pub in_flight: usize,
+    pub pending_tx: usize,
+    pub ooo_recv: usize,
+    pub reass_bytes: usize,
+    pub marked_rtx: usize,
+    pub cwnd: usize,
+    pub flightsize: usize,
+    pub peer_rwnd: usize,
+    pub next_tx_tsn: u32,
+    pub peer_cum_tsn: u32,
+    pub consec_rto: u8,
+    pub rto_ms: u64,
+}
+
+#[derive(Drop)]
+pub enum SendFramedResult {
+    Queued,
+    Backpressure(Vec<u8>),
+    Error(FrameError),
+}
+
+fn push_u16_be(out: &mut Vec<u8>, v: u16)
+    ensures { length out.new ≡ length out.old + 2 }
+{
+    out.push(((v >> 8) & 0xff) as u8);
+    out.push((v & 0xff) as u8);
+}
+
+fn push_u32_be(out: &mut Vec<u8>, v: u32)
+    ensures { length out.new ≡ length out.old + 4 }
+{
+    out.push(((v >> 24) & 0xff) as u8);
+    out.push(((v >> 16) & 0xff) as u8);
+    out.push(((v >> 8) & 0xff) as u8);
+    out.push((v & 0xff) as u8);
+}
+
+fn read_u16_be(b: &[u8], off: usize) -> Option<u16>
+    ensures {
+        elim result [
+          | Some _ ↦ off + 2 ≤ length b.now
+          | None ↦ ⊤
+        ]
+    }
+{
+    if off > b.len() || b.len() - off < 2 {
+        return None;
+    }
+    Some(((b[off] as u16) << 8) | (b[off + 1] as u16))
+}
+
+fn read_u32_be(b: &[u8], off: usize) -> Option<u32>
+    ensures {
+        elim result [
+          | Some _ ↦ off + 4 ≤ length b.now
+          | None ↦ ⊤
+        ]
+    }
+{
+    if off > b.len() || b.len() - off < 4 {
+        return None;
+    }
+    Some(
+        ((b[off] as u32) << 24)
+            | ((b[off + 1] as u32) << 16)
+            | ((b[off + 2] as u32) << 8)
+            | (b[off + 3] as u32),
+    )
+}
+
+fn read_u32_le(b: &[u8], off: usize) -> Option<u32> {
+    if off > b.len() || b.len() - off < 4 {
+        return None;
+    }
+    Some(
+        (b[off] as u32)
+            | ((b[off + 1] as u32) << 8)
+            | ((b[off + 2] as u32) << 16)
+            | ((b[off + 3] as u32) << 24),
+    )
+}
+
+fn tsn_gt(a: u32, b: u32) -> bool {
+    let diff = a.wrapping_sub(b);
+    diff != 0 && diff < 0x8000_0000
+}
+
+fn tsn_le(a: u32, b: u32) -> bool {
+    a == b || tsn_gt(b, a)
+}
+
+fn pad4(len: usize) -> usize
+    ensures { len ≤ result }
+{
+    let r = len % 4;
+    if r == 0 { len } else { len.saturating_add(4 - r) }
+}
+
+fn loss_floor(v: usize) -> usize {
+    if v < SCTP_CWND_MIN_LOSS { SCTP_CWND_MIN_LOSS } else { v }
+}
+
+fn cwnd_capped(v: usize) -> usize {
+    if v > SCTP_CWND_MAX { SCTP_CWND_MAX } else { v }
+}
+
+fn read_init_fields(body: &[u8]) -> Option<(u32, u32, u32)>
+    ensures {
+        elim result [
+          | Some _ ↦ 16 ≤ length body.now
+          | None ↦ ⊤
+        ]
+    }
+{
+    if body.len() < 16 {
+        return None;
+    }
+    let Some(init_tag) = read_u32_be(body, 0) else {
+        return None;
+    };
+    let Some(a_rwnd) = read_u32_be(body, 4) else {
+        return None;
+    };
+    let Some(init_tsn) = read_u32_be(body, 12) else {
+        return None;
+    };
+    Some((init_tag, a_rwnd, init_tsn))
+}
+
+pub fn build_sctp_packet(vtag: u32, chunks: &[u8]) -> Vec<u8> {
+    let mut pkt = Vec::with_capacity(12 + chunks.len());
+    push_u16_be(&mut pkt, SCTP_PORT);
+    push_u16_be(&mut pkt, SCTP_PORT);
+    push_u32_be(&mut pkt, vtag);
+    pkt.extend_with_copies(0u8, 4);
+    pkt.extend_from_copies(chunks);
+    let csum = crc32c(pkt.as_slice());
+    let cb = csum.to_le_bytes();
+    pkt[8] = cb[0];
+    pkt[9] = cb[1];
+    pkt[10] = cb[2];
+    pkt[11] = cb[3];
+    pkt
+}
+
+pub fn verify_sctp_checksum(pkt: &[u8]) -> bool
+    ensures { result ≡ true → 12 ≤ length pkt.now }
+{
+    if pkt.len() < 12 {
+        return false;
+    }
+    let Some(got) = read_u32_le(pkt, 8) else {
+        return false;
+    };
+    let zeros = [0u8; 4];
+    let c = crc32c_continue(0, &pkt[0..8]);
+    let c = crc32c_continue(c, &zeros);
+    let c = crc32c_continue(c, &pkt[12..pkt.len()]);
+    c == got
+}
+
+fn append_chunk(buf: &mut Vec<u8>, ctype: u8, flags: u8, body: &[u8]) {
+    let clen = 4usize.saturating_add(body.len());
+    buf.push(ctype);
+    buf.push(flags);
+    push_u16_be(buf, (clen & 0xffff) as u16);
+    buf.extend_from_copies(body);
+    let pad = (4 - (clen % 4)) % 4;
+    buf.extend_with_copies(0u8, pad);
+}
+
+fn build_init_body(init_tag: u32, init_tsn: u32, cookie: Option<&[u8]>) -> Vec<u8> {
+    let mut body = Vec::with_capacity(32);
+    push_u32_be(&mut body, init_tag);
+    push_u32_be(&mut body, A_RWND);
+    push_u16_be(&mut body, 1024);
+    push_u16_be(&mut body, 1024);
+    push_u32_be(&mut body, init_tsn);
+    if let Some(ck) = cookie {
+        let plen = 4usize.saturating_add(ck.len());
+        push_u16_be(&mut body, 0x0007);
+        push_u16_be(&mut body, (plen & 0xffff) as u16);
+        body.extend_from_copies(ck);
+        let pad = (4 - (plen % 4)) % 4;
+        body.extend_with_copies(0u8, pad);
+    }
+    push_u16_be(&mut body, 0xc000);
+    push_u16_be(&mut body, 4);
+    body
+}
+
+fn build_dcep_open(channel_type: u8, label: &str) -> Vec<u8> {
+    let lb = label.as_bytes();
+    let mut msg = Vec::with_capacity(12 + lb.len());
+    msg.push(DCEP_OPEN);
+    msg.push(channel_type);
+    push_u16_be(&mut msg, 0);
+    push_u32_be(&mut msg, 0);
+    push_u16_be(&mut msg, (lb.len() & 0xffff) as u16);
+    push_u16_be(&mut msg, 0);
+    msg.extend_from_copies(lb);
+    msg
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChunkState {
+    Outstanding,
+    MarkedRtx,
+    GapAcked,
+}
+
+#[derive(Clone, Copy, Drop)]
+struct SentDataChunk {
+    tsn: u32,
+    msg: u64,
+    off: u32,
+    len: u16,
+    frame_hdr: u8,
+    has_frame_hdr: bool,
+    stream_id: u16,
+    ssn: u16,
+    ppid: u32,
+    flags: u8,
+    state: ChunkState,
+    sent_at_ms: u64,
+    miss_count: u8,
+    tx_count: u16,
+}
+
+fn chunk_user_len(c: &SentDataChunk) -> usize {
+    (c.len as usize).saturating_add(if c.has_frame_hdr { 1 } else { 0 })
+}
+
+fn chunk_wire_bytes(c: &SentDataChunk) -> usize {
+    pad4(16usize.saturating_add(chunk_user_len(c)))
+}
+
+#[derive(Clone, Drop)]
+struct SendMsgEntry {
+    data: Vec<u8>,
+    last_tsn: u32,
+}
+
+#[derive(Clone, Drop)]
+struct RecvDataChunk {
+    tsn: u32,
+    flags: u8,
+    stream_id: u16,
+    ppid: u32,
+    data: Vec<u8>,
+}
+
+#[derive(Clone, Drop)]
+struct StreamReass {
+    stream_id: u16,
+    ppid: u32,
+    frame_hdr: Option<u8>,
+    unordered: bool,
+    buf: Vec<u8>,
+}
+
+fn forward_tsn_lists_stream(body: &[u8], stream_id: u16) -> bool {
+    if body.len() < 8 {
+        return false;
+    }
+    let pairs = (body.len() - 4) / 4;
+    for i in 0..pairs {
+        let pos = 4usize.saturating_add(i.saturating_mul(4));
+        if let Some(sid) = read_u16_be(body, pos) {
+            if sid == stream_id {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[derive(Clone, Drop)]
+pub struct SctpEngine {
+    role: SctpRole,
+    open_channels: bool,
+    reliable_framing: bool,
+    state: SctpState,
+    local_vtag: u32,
+    peer_vtag: u32,
+    next_tx_tsn: u32,
+    peer_cum_tsn: u32,
+    has_peer_tsn: bool,
+    reliable_stream: Option<u16>,
+    unreliable_stream: Option<u16>,
+    reliable_open: bool,
+    unreliable_open: bool,
+    opened_emitted: bool,
+    next_ssn_rel: u16,
+    next_ssn_unrel: u16,
+    send_msgs: VecDeque<SendMsgEntry>,
+    send_msgs_base: u64,
+    send_msgs_bytes: usize,
+    in_flight: VecDeque<SentDataChunk>,
+    pending_tx: VecDeque<SentDataChunk>,
+    flightsize: usize,
+    marked_rtx_count: usize,
+    cwnd: usize,
+    ssthresh: usize,
+    peer_rwnd: usize,
+    partial_bytes_acked: usize,
+    in_fast_recovery: bool,
+    fast_recovery_exit: u32,
+    fast_rtx_immediate: bool,
+    t3_rtx_immediate: bool,
+    has_cum_ack: bool,
+    last_cum_ack: u32,
+    last_tx_ms: u64,
+    last_now_ms: u64,
+    consec_rto: u8,
+    ooo_recv: Vec<RecvDataChunk>,
+    ooo_bytes: usize,
+    stream_reass: Vec<StreamReass>,
+    reass_bytes: usize,
+    control_outbound: VecDeque<Vec<u8>>,
+    events: VecDeque<SctpEvent>,
+    retransmit_at_ms: Option<u64>,
+    sack_due_ms: Option<u64>,
+    last_init_pkt: Option<Vec<u8>>,
+    srtt_ms: u64,
+    rttvar_ms: u64,
+    has_rtt: bool,
+    rto_ms: u64,
+    unacked_data: u8,
+    sack_pending: bool,
+    sack_immediate: bool,
+}
+
+impl SctpEngine {
+    pub fn new(role: SctpRole, vtag_seed: u32, tsn_seed: u32) -> SctpEngine {
+        SctpEngine::new_internal(role, role == SctpRole::Client, false, vtag_seed, tsn_seed)
+    }
+
+    pub fn new_for_connection(
+        role: SctpRole,
+        open_channels: bool,
+        vtag_seed: u32,
+        tsn_seed: u32,
+    ) -> SctpEngine {
+        SctpEngine::new_internal(role, open_channels, true, vtag_seed, tsn_seed)
+    }
+
+    fn new_internal(
+        role: SctpRole,
+        open_channels: bool,
+        reliable_framing: bool,
+        vtag_seed: u32,
+        tsn_seed: u32,
+    ) -> SctpEngine {
+        let local_vtag = if vtag_seed == 0 { 0x1234_5678 } else { vtag_seed };
+        SctpEngine {
+            role,
+            open_channels,
+            reliable_framing,
+            state: SctpState::Init,
+            local_vtag,
+            peer_vtag: 0,
+            next_tx_tsn: tsn_seed,
+            peer_cum_tsn: 0,
+            has_peer_tsn: false,
+            reliable_stream: None,
+            unreliable_stream: None,
+            reliable_open: false,
+            unreliable_open: false,
+            opened_emitted: false,
+            next_ssn_rel: 0,
+            next_ssn_unrel: 0,
+            send_msgs: VecDeque::new(),
+            send_msgs_base: 0,
+            send_msgs_bytes: 0,
+            in_flight: VecDeque::new(),
+            pending_tx: VecDeque::new(),
+            flightsize: 0,
+            marked_rtx_count: 0,
+            cwnd: SCTP_CWND_INIT,
+            ssthresh: A_RWND as usize,
+            peer_rwnd: A_RWND as usize,
+            partial_bytes_acked: 0,
+            in_fast_recovery: false,
+            fast_recovery_exit: 0,
+            fast_rtx_immediate: false,
+            t3_rtx_immediate: false,
+            has_cum_ack: false,
+            last_cum_ack: 0,
+            last_tx_ms: 0,
+            last_now_ms: 0,
+            consec_rto: 0,
+            ooo_recv: Vec::new(),
+            ooo_bytes: 0,
+            stream_reass: Vec::new(),
+            reass_bytes: 0,
+            control_outbound: VecDeque::new(),
+            events: VecDeque::new(),
+            retransmit_at_ms: None,
+            sack_due_ms: None,
+            last_init_pkt: None,
+            srtt_ms: SCTP_RTO_INIT_MS,
+            rttvar_ms: 20,
+            has_rtt: false,
+            rto_ms: SCTP_RTO_INIT_MS,
+            unacked_data: 0,
+            sack_pending: false,
+            sack_immediate: false,
+        }
+    }
+
+    pub fn set_role(&mut self, role: SctpRole) {
+        if self.state == SctpState::Init {
+            self.role = role;
+        }
+    }
+
+    pub fn state(&self) -> SctpState {
+        self.state
+    }
+
+    pub fn channels_open(&self) -> bool {
+        self.reliable_open && self.unreliable_open
+    }
+
+    pub fn buffered_bytes(&self) -> usize {
+        self.send_msgs_bytes
+    }
+
+    fn cwnd_allows_tx(&self) -> bool {
+        self.flightsize == 0 || (self.cwnd > SCTP_PMTU && self.flightsize < self.cwnd)
+    }
+
+    fn can_send_rtx(&self) -> bool {
+        self.marked_rtx_count > 0
+            && (self.fast_rtx_immediate || self.t3_rtx_immediate || self.cwnd_allows_tx())
+    }
+
+    fn can_send_new(&self) -> bool {
+        !self.pending_tx.is_empty()
+            && self.in_flight.len() < SCTP_MAX_IN_FLIGHT_CAP
+            && (self.flightsize == 0 || (self.cwnd_allows_tx() && self.peer_rwnd > 0))
+    }
+
+    pub fn has_pending_tx(&self) -> bool {
+        !self.control_outbound.is_empty()
+            || (self.state == SctpState::Established
+                && (self.sack_immediate || self.can_send_rtx() || self.can_send_new()))
+    }
+
+    pub fn has_pending_events(&self) -> bool {
+        !self.events.is_empty()
+    }
+
+    pub fn stats(&self) -> SctpStats {
+        SctpStats {
+            in_flight: self.in_flight.len(),
+            pending_tx: self.pending_tx.len(),
+            ooo_recv: self.ooo_recv.len(),
+            reass_bytes: self.reass_bytes,
+            marked_rtx: self.marked_rtx_count,
+            cwnd: self.cwnd,
+            flightsize: self.flightsize,
+            peer_rwnd: self.peer_rwnd,
+            next_tx_tsn: self.next_tx_tsn,
+            peer_cum_tsn: self.peer_cum_tsn,
+            consec_rto: self.consec_rto,
+            rto_ms: self.rto_ms,
+        }
+    }
+
+    fn update_rtt(&mut self, sample_ms: u64) {
+        let s = if sample_ms < 1 {
+            1
+        } else if sample_ms > 2000 {
+            2000
+        } else {
+            sample_ms
+        };
+        if !self.has_rtt {
+            self.srtt_ms = s;
+            self.rttvar_ms = if s / 2 < 10 { 10 } else { s / 2 };
+            self.has_rtt = true;
+        } else {
+            let diff = if s >= self.srtt_ms {
+                s - self.srtt_ms
+            } else {
+                self.srtt_ms - s
+            };
+            self.rttvar_ms = (self.rttvar_ms.saturating_mul(3).saturating_add(diff)) / 4;
+            self.srtt_ms = (self.srtt_ms.saturating_mul(7).saturating_add(s)) / 8;
+        }
+        let raw_rto = self.srtt_ms.saturating_add(self.rttvar_ms.saturating_mul(4));
+        self.rto_ms = if raw_rto < SCTP_RTO_MIN_MS {
+            SCTP_RTO_MIN_MS
+        } else if raw_rto > SCTP_RTO_MAX_MS {
+            SCTP_RTO_MAX_MS
+        } else {
+            raw_rto
+        };
+    }
+
+    fn append_data_chunk(&self, pkt: &mut Vec<u8>, chunk: &SentDataChunk) {
+        let ulen = chunk_user_len(chunk);
+        let clen = 16usize.saturating_add(ulen);
+        let pad = (4 - (clen % 4)) % 4;
+        pkt.push(CHUNK_DATA);
+        pkt.push(chunk.flags);
+        push_u16_be(pkt, (clen & 0xffff) as u16);
+        push_u32_be(pkt, chunk.tsn);
+        push_u16_be(pkt, chunk.stream_id);
+        push_u16_be(pkt, chunk.ssn);
+        push_u32_be(pkt, chunk.ppid);
+        if chunk.has_frame_hdr {
+            pkt.push(chunk.frame_hdr);
+        }
+        if chunk.len > 0 && chunk.msg >= self.send_msgs_base {
+            let slot = (chunk.msg - self.send_msgs_base) as usize;
+            if slot < self.send_msgs.len() {
+                let src = self.send_msgs[slot].data.as_slice();
+                let start = chunk.off as usize;
+                let end = start.saturating_add(chunk.len as usize);
+                if start <= end && end <= src.len() {
+                    pkt.extend_from_copies(&src[start..end]);
+                }
+            }
+        }
+        pkt.extend_with_copies(0u8, pad);
+    }
+
+    fn append_sack_chunk(&self, pkt: &mut Vec<u8>) -> usize {
+        let mut offs: Vec<u16> = Vec::with_capacity(self.ooo_recv.len());
+        let mut oi: usize = 0;
+        'sk_c: while oi < self.ooo_recv.len() {
+            let diff = self.ooo_recv[oi].tsn.wrapping_sub(self.peer_cum_tsn);
+            if diff >= 1 && diff <= 65535 {
+                let d16 = diff as u16;
+                let mut pos: usize = offs.len();
+                offs.push(d16);
+                'sk_s: while pos > 0 && offs[pos - 1] > offs[pos] {
+                    let tmp = offs[pos - 1];
+                    offs[pos - 1] = offs[pos];
+                    offs[pos] = tmp;
+                    pos -= 1;
+                }
+            }
+            oi += 1;
+        }
+        let mut gap_starts: Vec<u16> = Vec::new();
+        let mut gap_ends: Vec<u16> = Vec::new();
+        let mut gi: usize = 0;
+        'sk_g: while gi < offs.len() && gap_starts.len() < 32 {
+            let cur = offs[gi];
+            if gap_starts.is_empty() {
+                gap_starts.push(cur);
+                gap_ends.push(cur);
+            } else {
+                let last = gap_ends.len() - 1;
+                if cur == gap_ends[last].wrapping_add(1) {
+                    gap_ends[last] = cur;
+                } else if cur != gap_ends[last] {
+                    gap_starts.push(cur);
+                    gap_ends.push(cur);
+                }
+            }
+            gi += 1;
+        }
+        let num_gaps = gap_starts.len();
+        let used_usize = self.ooo_bytes.saturating_add(self.reass_bytes);
+        let used: u32 = if used_usize >= (A_RWND as usize) {
+            A_RWND
+        } else {
+            used_usize as u32
+        };
+        let rwnd = A_RWND - used;
+        let clen = 16usize.saturating_add(num_gaps.saturating_mul(4));
+        pkt.push(CHUNK_SACK);
+        pkt.push(0);
+        push_u16_be(pkt, (clen & 0xffff) as u16);
+        push_u32_be(pkt, self.peer_cum_tsn);
+        push_u32_be(pkt, rwnd);
+        push_u16_be(pkt, (num_gaps & 0xffff) as u16);
+        push_u16_be(pkt, 0);
+        let mut bi: usize = 0;
+        'sk_w: while bi < num_gaps {
+            push_u16_be(pkt, gap_starts[bi]);
+            push_u16_be(pkt, gap_ends[bi]);
+            bi += 1;
+        }
+        clen
+    }
+
+    pub fn build_next_tx_packet(
+        &mut self,
+        prefix_len: usize,
+        tail_reserve: usize,
+        now_ms: u64,
+    ) -> Option<Vec<u8>>
+        requires { prefix_len + tail_reserve ≤ 64 }
+    {
+        self.last_now_ms = now_ms;
+        if let Some(raw) = self.control_outbound.pop_front() {
+            if prefix_len == 0 && tail_reserve == 0 {
+                return Some(raw);
+            }
+            let cap = prefix_len
+                .saturating_add(raw.len())
+                .saturating_add(tail_reserve);
+            let mut pkt = Vec::with_capacity(cap);
+            pkt.extend_with_copies(0u8, prefix_len);
+            pkt.extend_from_copies(raw.as_slice());
+            return Some(pkt);
+        }
+        if self.state != SctpState::Established {
+            return None;
+        }
+        let can_rtx = self.can_send_rtx();
+        let can_new = self.can_send_new();
+        let want_sack_only = self.sack_immediate;
+        if !can_rtx && !can_new && !want_sack_only {
+            if self.sack_pending && self.sack_due_ms.is_none() {
+                self.sack_due_ms = Some(now_ms.saturating_add(SCTP_SACK_DELAY_MS));
+            }
+            return None;
+        }
+
+        if self.in_flight.is_empty() && (can_rtx || can_new) && self.last_tx_ms > 0 {
+            let rto = if self.rto_ms > 0 { self.rto_ms } else { SCTP_RTO_MIN_MS };
+            if now_ms > self.last_tx_ms.saturating_add(rto) {
+                let mut idle_periods = (now_ms - self.last_tx_ms) / rto;
+                if idle_periods > 16 {
+                    idle_periods = 16;
+                }
+                let mut shifts: u64 = 0;
+                'idle_d: while shifts < idle_periods && self.cwnd > SCTP_CWND_MIN_LOSS {
+                    self.cwnd = loss_floor(self.cwnd / 2);
+                    shifts += 1;
+                }
+            }
+        }
+
+        let mut pkt = Vec::with_capacity(
+            prefix_len
+                .saturating_add(SCTP_PMTU)
+                .saturating_add(tail_reserve),
+        );
+        pkt.extend_with_copies(0u8, prefix_len);
+        push_u16_be(&mut pkt, SCTP_PORT);
+        push_u16_be(&mut pkt, SCTP_PORT);
+        push_u32_be(&mut pkt, self.peer_vtag);
+        pkt.extend_with_copies(0u8, 4);
+        let mut sctp_len: usize = 12;
+
+        if self.sack_pending || self.sack_immediate {
+            let sack_len = self.append_sack_chunk(&mut pkt);
+            sctp_len = sctp_len.saturating_add(sack_len);
+            self.sack_pending = false;
+            self.sack_immediate = false;
+            self.unacked_data = 0;
+            self.sack_due_ms = None;
+        }
+
+        if self.marked_rtx_count == 0 {
+            self.fast_rtx_immediate = false;
+            self.t3_rtx_immediate = false;
+        }
+        let rtx_only = self.fast_rtx_immediate || self.t3_rtx_immediate;
+        if can_rtx {
+            let mut sent_rtx = false;
+            let mut saw_rtx = false;
+            let mut i: usize = 0;
+            'tx_rtx: while i < self.in_flight.len() {
+                if self.in_flight[i].state == ChunkState::MarkedRtx {
+                    saw_rtx = true;
+                    let wb = chunk_wire_bytes(&self.in_flight[i]);
+                    if sctp_len <= SCTP_PMTU && wb <= SCTP_PMTU - sctp_len {
+                        let ch = self.in_flight[i];
+                        self.append_data_chunk(&mut pkt, &ch);
+                        sctp_len = sctp_len.saturating_add(wb);
+                        self.in_flight[i].state = ChunkState::Outstanding;
+                        self.in_flight[i].sent_at_ms = now_ms;
+                        self.in_flight[i].miss_count = 0;
+                        self.in_flight[i].tx_count = self.in_flight[i].tx_count.saturating_add(1);
+                        self.marked_rtx_count = self.marked_rtx_count.saturating_sub(1);
+                        self.flightsize = self.flightsize.saturating_add(wb);
+                        self.last_tx_ms = now_ms;
+                        sent_rtx = true;
+                        if self.retransmit_at_ms.is_none() {
+                            self.retransmit_at_ms = Some(now_ms.saturating_add(self.rto_ms));
+                        }
+                    } else if sctp_len > 12 {
+                        break;
+                    }
+                }
+                i += 1;
+            }
+            if sent_rtx {
+                self.fast_rtx_immediate = false;
+                self.t3_rtx_immediate = false;
+            } else if !saw_rtx {
+                self.marked_rtx_count = 0;
+                self.fast_rtx_immediate = false;
+                self.t3_rtx_immediate = false;
+            }
+        }
+
+        if !rtx_only && self.marked_rtx_count == 0 {
+            'tx_new: while !self.pending_tx.is_empty() {
+                if self.in_flight.len() >= SCTP_MAX_IN_FLIGHT_CAP {
+                    break;
+                }
+                let allow_win =
+                    self.flightsize == 0 || (self.cwnd_allows_tx() && self.peer_rwnd > 0);
+                if !allow_win {
+                    break;
+                }
+                let wb = chunk_wire_bytes(&self.pending_tx[0]);
+                if sctp_len > SCTP_PMTU || wb > SCTP_PMTU - sctp_len {
+                    break;
+                }
+                let Some(mut item) = self.pending_tx.pop_front() else {
+                    break;
+                };
+                self.append_data_chunk(&mut pkt, &item);
+                sctp_len = sctp_len.saturating_add(wb);
+                item.state = ChunkState::Outstanding;
+                item.sent_at_ms = now_ms;
+                item.tx_count = 1;
+                self.in_flight.push_back(item);
+                self.flightsize = self.flightsize.saturating_add(wb);
+                self.peer_rwnd = self.peer_rwnd.saturating_sub(wb);
+                self.last_tx_ms = now_ms;
+                if self.retransmit_at_ms.is_none() {
+                    self.retransmit_at_ms = Some(now_ms.saturating_add(self.rto_ms));
+                }
+            }
+        }
+
+        if sctp_len <= 12 || pkt.len() < prefix_len + 12 {
+            return None;
+        }
+        let csum = crc32c(&pkt.as_slice()[prefix_len..pkt.len()]);
+        let cb = csum.to_le_bytes();
+        pkt[prefix_len + 8] = cb[0];
+        pkt[prefix_len + 9] = cb[1];
+        pkt[prefix_len + 10] = cb[2];
+        pkt[prefix_len + 11] = cb[3];
+        Some(pkt)
+    }
+
+    pub fn poll_transmit(&mut self) -> Option<Vec<u8>> {
+        let now = self.last_now_ms;
+        self.build_next_tx_packet(0, 0, now)
+    }
+
+    pub fn poll_event(&mut self) -> Option<SctpEvent> {
+        self.events.pop_front()
+    }
+
+    pub fn poll_timeout_ms(&self) -> Option<u64> {
+        match (self.retransmit_at_ms, self.sack_due_ms) {
+            (Some(a), Some(b)) => Some(if a < b { a } else { b }),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    pub fn start(&mut self, now_ms: u64) {
+        self.last_now_ms = now_ms;
+        if self.state != SctpState::Init {
+            return;
+        }
+        if self.role == SctpRole::Client {
+            let body = build_init_body(self.local_vtag, self.next_tx_tsn, None);
+            let mut chunks = Vec::with_capacity(body.len() + 8);
+            append_chunk(&mut chunks, CHUNK_INIT, 0, body.as_slice());
+            let pkt = build_sctp_packet(0, chunks.as_slice());
+            let mut copy = Vec::with_capacity(pkt.len());
+            copy.extend_from_copies(pkt.as_slice());
+            self.last_init_pkt = Some(copy);
+            self.control_outbound.push_back(pkt);
+            self.state = SctpState::CookieWait;
+            self.consec_rto = 0;
+            self.retransmit_at_ms = Some(now_ms.saturating_add(250));
+        }
+    }
+
+    pub fn handle_timeout(&mut self, now_ms: u64) {
+        self.last_now_ms = now_ms;
+        if self.state == SctpState::Established {
+            if let Some(sdue) = self.sack_due_ms {
+                if now_ms >= sdue {
+                    self.sack_due_ms = None;
+                    if self.sack_pending {
+                        self.sack_immediate = true;
+                    }
+                }
+            }
+        }
+        let Some(due) = self.retransmit_at_ms else {
+            return;
+        };
+        if now_ms < due {
+            return;
+        }
+        if self.state == SctpState::CookieWait || self.state == SctpState::CookieEchoed {
+            self.consec_rto = self.consec_rto.saturating_add(1);
+            if self.consec_rto >= SCTP_MAX_RETRANS {
+                self.state = SctpState::Closed;
+                self.retransmit_at_ms = None;
+                self.events.push_back(SctpEvent::Closed);
+                return;
+            }
+            if let Some(ref pkt) = self.last_init_pkt {
+                let mut copy = Vec::with_capacity(pkt.len());
+                copy.extend_from_copies(pkt.as_slice());
+                self.control_outbound.push_back(copy);
+                self.retransmit_at_ms = Some(now_ms.saturating_add(500));
+            }
+            return;
+        }
+        if self.state == SctpState::Established {
+            if self.in_flight.is_empty() {
+                self.retransmit_at_ms = None;
+                return;
+            }
+            self.consec_rto = self.consec_rto.saturating_add(1);
+            if self.consec_rto >= SCTP_MAX_RETRANS {
+                self.enter_closed();
+                return;
+            }
+            self.ssthresh = loss_floor(self.cwnd / 2);
+            self.cwnd = SCTP_CWND_MIN_RTO;
+            self.partial_bytes_acked = 0;
+            self.in_fast_recovery = false;
+            let next_rto = self.rto_ms.saturating_mul(2);
+            self.rto_ms = if next_rto > SCTP_RTO_MAX_MS {
+                SCTP_RTO_MAX_MS
+            } else {
+                next_rto
+            };
+            let mut marked_any = false;
+            let mut i: usize = 0;
+            'rt_if: while i < self.in_flight.len() {
+                match self.in_flight[i].state {
+                    ChunkState::Outstanding => {
+                        let wb = chunk_wire_bytes(&self.in_flight[i]);
+                        self.flightsize = self.flightsize.saturating_sub(wb);
+                        self.in_flight[i].state = ChunkState::MarkedRtx;
+                        self.in_flight[i].miss_count = 0;
+                        self.marked_rtx_count = self.marked_rtx_count.saturating_add(1);
+                        marked_any = true;
+                    }
+                    ChunkState::GapAcked => {
+                        self.in_flight[i].state = ChunkState::MarkedRtx;
+                        self.in_flight[i].miss_count = 0;
+                        self.marked_rtx_count = self.marked_rtx_count.saturating_add(1);
+                        marked_any = true;
+                    }
+                    ChunkState::MarkedRtx => {}
+                }
+                i += 1;
+            }
+            if marked_any || self.marked_rtx_count > 0 {
+                self.t3_rtx_immediate = true;
+            }
+            self.retransmit_at_ms = Some(now_ms.saturating_add(self.rto_ms));
+        }
+    }
+
+    pub fn send_reliable(&mut self, payload: &[u8], now_ms: u64) -> bool {
+        self.last_now_ms = now_ms;
+        if !self.reliable_open {
+            return false;
+        }
+        let Some(sid) = self.reliable_stream else {
+            return false;
+        };
+        if payload.is_empty() {
+            let mut v = Vec::with_capacity(1);
+            v.push(0);
+            self.send_data_msg_owned(sid, false, PPID_BINARY_EMPTY, v, now_ms)
+        } else {
+            let mut v = Vec::with_capacity(payload.len());
+            v.extend_from_copies(payload);
+            self.send_data_msg_owned(sid, false, PPID_BINARY, v, now_ms)
+        }
+    }
+
+    pub fn send_reliable_framed_msg(
+        &mut self,
+        msg: Vec<u8>,
+        max_frame: usize,
+        now_ms: u64,
+    ) -> SendFramedResult {
+        self.last_now_ms = now_ms;
+        if !self.reliable_open {
+            return SendFramedResult::Backpressure(msg);
+        }
+        let Some(sid) = self.reliable_stream else {
+            return SendFramedResult::Backpressure(msg);
+        };
+        let frame_body_cap = if max_frame == 0 {
+            MAX_PACKET
+        } else if max_frame > 1 {
+            max_frame - 1
+        } else {
+            1
+        };
+        let total = msg.len();
+        if total > MAX_PACKET {
+            return SendFramedResult::Error(FrameError::MessageTooLarge);
+        }
+        let frame_count = if total == 0 {
+            1
+        } else {
+            (total - 1) / frame_body_cap + 1
+        };
+        if frame_count > 256 {
+            return SendFramedResult::Error(FrameError::TooManyFragments);
+        }
+
+        let mut needed_chunks: usize = 0;
+        let mut c_fi: usize = 0;
+        let mut c_off: usize = 0;
+        'fr_cnt: while c_fi < frame_count {
+            let rem_b = total - c_off;
+            let f_len = if rem_b < frame_body_cap { rem_b } else { frame_body_cap };
+            let f_wire_user = f_len.saturating_add(1);
+            let f_chunks = (f_wire_user - 1) / MAX_CHUNK_USER_DATA + 1;
+            needed_chunks = needed_chunks.saturating_add(f_chunks);
+            c_off += f_len;
+            c_fi += 1;
+        }
+
+        if self.pending_tx.len() > SCTP_MAX_PENDING_CAP
+            || needed_chunks > SCTP_MAX_PENDING_CAP - self.pending_tx.len()
+        {
+            return SendFramedResult::Backpressure(msg);
+        }
+
+        let msg_seq = self.send_msgs_base.wrapping_add(self.send_msgs.len() as u64);
+        let msg_len = msg.len();
+        let last_tsn = self.next_tx_tsn.wrapping_add((needed_chunks as u32).wrapping_sub(1));
+        self.send_msgs.push_back(SendMsgEntry {
+            data: msg,
+            last_tsn,
+        });
+        self.send_msgs_bytes = self.send_msgs_bytes.saturating_add(msg_len);
+
+        let mut fi: usize = 0;
+        let mut f_off: usize = 0;
+        'fr_enq: while fi < frame_count {
+            let remaining = (frame_count - 1 - fi) as u8;
+            let rem_b = total - f_off;
+            let f_len = if rem_b < frame_body_cap { rem_b } else { frame_body_cap };
+            let ssn = self.next_ssn_rel;
+            self.next_ssn_rel = self.next_ssn_rel.wrapping_add(1);
+            let f_wire_user = f_len.saturating_add(1);
+            let f_chunks = (f_wire_user - 1) / MAX_CHUNK_USER_DATA + 1;
+            let mut cidx: usize = 0;
+            let mut sub_off: usize = 0;
+            'fr_ch: while cidx < f_chunks {
+                let has_hdr = cidx == 0;
+                let max_body = if has_hdr {
+                    MAX_CHUNK_USER_DATA - 1
+                } else {
+                    MAX_CHUNK_USER_DATA
+                };
+                let rem_sub = f_len - sub_off;
+                let take = if rem_sub > max_body { max_body } else { rem_sub };
+                let mut flags: u8 = 0;
+                if cidx == 0 {
+                    flags = flags | FLAG_B;
+                }
+                if cidx + 1 == f_chunks {
+                    flags = flags | FLAG_E;
+                }
+                let tsn = self.next_tx_tsn;
+                self.next_tx_tsn = self.next_tx_tsn.wrapping_add(1);
+                self.pending_tx.push_back(SentDataChunk {
+                    tsn,
+                    msg: msg_seq,
+                    off: (f_off + sub_off) as u32,
+                    len: take as u16,
+                    frame_hdr: if has_hdr { remaining } else { 0 },
+                    has_frame_hdr: has_hdr,
+                    stream_id: sid,
+                    ssn,
+                    ppid: PPID_BINARY,
+                    flags,
+                    state: ChunkState::Outstanding,
+                    sent_at_ms: now_ms,
+                    miss_count: 0,
+                    tx_count: 0,
+                });
+                sub_off += take;
+                cidx += 1;
+            }
+            f_off += f_len;
+            fi += 1;
+        }
+        SendFramedResult::Queued
+    }
+
+    pub fn close(&mut self) {
+        if self.state == SctpState::Closed {
+            return;
+        }
+        if self.state == SctpState::Established {
+            let body = self.peer_cum_tsn.to_be_bytes();
+            self.queue_control_chunk(CHUNK_SHUTDOWN, &body);
+        }
+        self.enter_closed();
+    }
+
+    fn enter_closed(&mut self) {
+        self.state = SctpState::Closed;
+        self.retransmit_at_ms = None;
+        self.sack_due_ms = None;
+        self.events.push_back(SctpEvent::Closed);
+    }
+
+    fn queue_control_chunk(&mut self, ctype: u8, body: &[u8]) {
+        let mut chunks = Vec::with_capacity(body.len() + 8);
+        append_chunk(&mut chunks, ctype, 0, body);
+        let pkt = build_sctp_packet(self.peer_vtag, chunks.as_slice());
+        self.control_outbound.push_back(pkt);
+    }
+
+    fn adopt_peer_init(&mut self, init_tag: u32, a_rwnd: u32, init_tsn: u32) {
+        self.peer_vtag = init_tag;
+        self.peer_cum_tsn = init_tsn.wrapping_sub(1);
+        self.has_peer_tsn = true;
+        self.peer_rwnd = a_rwnd as usize;
+        self.ssthresh = loss_floor(a_rwnd as usize);
+    }
+
+    fn send_data_msg_owned(
+        &mut self,
+        stream_id: u16,
+        unordered: bool,
+        ppid: u32,
+        payload: Vec<u8>,
+        now_ms: u64,
+    ) -> bool {
+        let total = payload.len();
+        let total_chunks = if total == 0 {
+            1
+        } else {
+            (total - 1) / MAX_CHUNK_USER_DATA + 1
+        };
+        if self.pending_tx.len() > SCTP_MAX_PENDING_CAP
+            || total_chunks > SCTP_MAX_PENDING_CAP - self.pending_tx.len()
+        {
+            return false;
+        }
+        let ssn = if unordered {
+            0
+        } else if Some(stream_id) == self.reliable_stream {
+            let s = self.next_ssn_rel;
+            self.next_ssn_rel = self.next_ssn_rel.wrapping_add(1);
+            s
+        } else {
+            let s = self.next_ssn_unrel;
+            self.next_ssn_unrel = self.next_ssn_unrel.wrapping_add(1);
+            s
+        };
+        let msg_seq = self.send_msgs_base.wrapping_add(self.send_msgs.len() as u64);
+        let last_tsn = self
+            .next_tx_tsn
+            .wrapping_add((total_chunks as u32).wrapping_sub(1));
+        self.send_msgs.push_back(SendMsgEntry {
+            data: payload,
+            last_tsn,
+        });
+        self.send_msgs_bytes = self.send_msgs_bytes.saturating_add(total);
+
+        let mut idx: usize = 0;
+        let mut off: usize = 0;
+        'sd_ch: while idx < total_chunks {
+            let rem = total - off;
+            let take = if rem > MAX_CHUNK_USER_DATA {
+                MAX_CHUNK_USER_DATA
+            } else {
+                rem
+            };
+            let mut flags: u8 = if unordered { FLAG_U } else { 0 };
+            if idx == 0 {
+                flags = flags | FLAG_B;
+            }
+            if idx + 1 == total_chunks {
+                flags = flags | FLAG_E;
+            }
+            let tsn = self.next_tx_tsn;
+            self.next_tx_tsn = self.next_tx_tsn.wrapping_add(1);
+            self.pending_tx.push_back(SentDataChunk {
+                tsn,
+                msg: msg_seq,
+                off: off as u32,
+                len: take as u16,
+                frame_hdr: 0,
+                has_frame_hdr: false,
+                stream_id,
+                ssn,
+                ppid,
+                flags,
+                state: ChunkState::Outstanding,
+                sent_at_ms: now_ms,
+                miss_count: 0,
+                tx_count: 0,
+            });
+            off += take;
+            idx += 1;
+        }
+        true
+    }
+
+    fn maybe_emit_open(&mut self) {
+        if !self.opened_emitted && self.reliable_open && self.unreliable_open {
+            self.opened_emitted = true;
+            self.events.push_back(SctpEvent::ChannelsOpen);
+        }
+    }
+
+    fn open_client_channels(&mut self, now_ms: u64) {
+        let (rel_id, unrel_id) = if self.role == SctpRole::Client {
+            (0u16, 2u16)
+        } else {
+            (1u16, 3u16)
+        };
+        self.reliable_stream = Some(rel_id);
+        self.unreliable_stream = Some(unrel_id);
+        let open_rel = build_dcep_open(0x00, RELIABLE_LABEL);
+        let open_unrel = build_dcep_open(0x81, UNRELIABLE_LABEL);
+        let _ = self.send_data_msg_owned(rel_id, false, PPID_DCEP, open_rel, now_ms);
+        let _ = self.send_data_msg_owned(unrel_id, false, PPID_DCEP, open_unrel, now_ms);
+    }
+
+    fn deliver_user_message(&mut self, stream_id: u16, ppid: u32, msg: Vec<u8>, now_ms: u64) {
+        if ppid == PPID_DCEP {
+            if msg.is_empty() {
+                return;
+            }
+            if msg[0] == DCEP_OPEN && msg.len() >= 12 {
+                let Some(label_len_u16) = read_u16_be(msg.as_slice(), 8) else {
+                    return;
+                };
+                let label_len = label_len_u16 as usize;
+                if 12 + label_len <= msg.len() {
+                    if let Ok(label) = str::from_utf8(&msg.as_slice()[12..12 + label_len]) {
+                        if label == RELIABLE_LABEL {
+                            self.reliable_stream = Some(stream_id);
+                            self.reliable_open = true;
+                        } else if label == UNRELIABLE_LABEL {
+                            self.unreliable_stream = Some(stream_id);
+                            self.unreliable_open = true;
+                        }
+                    }
+                }
+                let mut ack = Vec::with_capacity(1);
+                ack.push(DCEP_ACK);
+                let _ = self.send_data_msg_owned(stream_id, false, PPID_DCEP, ack, now_ms);
+                self.maybe_emit_open();
+            } else if msg[0] == DCEP_ACK {
+                if Some(stream_id) == self.reliable_stream {
+                    self.reliable_open = true;
+                } else if Some(stream_id) == self.unreliable_stream {
+                    self.unreliable_open = true;
+                }
+                self.maybe_emit_open();
+            }
+            return;
+        }
+        if ppid == PPID_BINARY || ppid == PPID_BINARY_EMPTY {
+            let payload = if ppid == PPID_BINARY { msg } else { Vec::new() };
+            self.events.push_back(SctpEvent::Data {
+                stream_id,
+                reliable: Some(stream_id) == self.reliable_stream,
+                payload,
+            });
+        }
+    }
+
+    fn process_ordered_slice(
+        &mut self,
+        flags: u8,
+        stream_id: u16,
+        ppid: u32,
+        data: &[u8],
+        now_ms: u64,
+    ) {
+        let is_b = (flags & FLAG_B) != 0;
+        let is_e = (flags & FLAG_E) != 0;
+        let is_rel = Some(stream_id) == self.reliable_stream;
+        if is_b && is_e {
+            if self.reliable_framing && ppid == PPID_BINARY && !data.is_empty() {
+                if is_rel || data[0] == 0 {
+                    let mut body = Vec::with_capacity(data.len() - 1);
+                    body.extend_from_copies(&data[1..data.len()]);
+                    self.events.push_back(SctpEvent::FramedData {
+                        reliable: is_rel,
+                        remaining: data[0],
+                        payload: body,
+                    });
+                }
+                return;
+            }
+            let mut owned = Vec::with_capacity(data.len());
+            owned.extend_from_copies(data);
+            self.deliver_user_message(stream_id, ppid, owned, now_ms);
+            return;
+        }
+        let mut slot: Option<usize> = None;
+        let mut i: usize = 0;
+        'sr_f: while i < self.stream_reass.len() {
+            if self.stream_reass[i].stream_id == stream_id {
+                slot = Some(i);
+                break;
+            }
+            i += 1;
+        }
+        if is_b {
+            let (frame_hdr, slice) = if self.reliable_framing
+                && ppid == PPID_BINARY
+                && is_rel
+                && !data.is_empty()
+            {
+                (Some(data[0]), &data[1..data.len()])
+            } else {
+                (None, data)
+            };
+            let mut buf = Vec::with_capacity(slice.len());
+            buf.extend_from_copies(slice);
+            let blen = buf.len();
+            let unordered = (flags & FLAG_U) != 0;
+            if let Some(idx) = slot {
+                let old_len = self.stream_reass[idx].buf.len();
+                self.reass_bytes = self.reass_bytes.saturating_sub(old_len).saturating_add(blen);
+                self.stream_reass[idx].ppid = ppid;
+                self.stream_reass[idx].frame_hdr = frame_hdr;
+                self.stream_reass[idx].unordered = unordered;
+                self.stream_reass[idx].buf = buf;
+            } else if self.stream_reass.len() < 16 {
+                self.reass_bytes = self.reass_bytes.saturating_add(blen);
+                self.stream_reass.push(StreamReass {
+                    stream_id,
+                    ppid,
+                    frame_hdr,
+                    unordered,
+                    buf,
+                });
+            }
+            return;
+        }
+        let Some(idx) = slot else {
+            return;
+        };
+        if self.stream_reass[idx].buf.len() <= MAX_REASS_MSG
+            && data.len() <= MAX_REASS_MSG - self.stream_reass[idx].buf.len()
+        {
+            self.stream_reass[idx].buf.extend_from_copies(data);
+            self.reass_bytes = self.reass_bytes.saturating_add(data.len());
+        } else {
+            let old = self.stream_reass.remove(idx);
+            self.reass_bytes = self.reass_bytes.saturating_sub(old.buf.len());
+            return;
+        }
+        if is_e {
+            let done = self.stream_reass.remove(idx);
+            self.reass_bytes = self.reass_bytes.saturating_sub(done.buf.len());
+            if let Some(rem) = done.frame_hdr {
+                self.events.push_back(SctpEvent::FramedData {
+                    reliable: true,
+                    remaining: rem,
+                    payload: done.buf,
+                });
+            } else {
+                self.deliver_user_message(done.stream_id, done.ppid, done.buf, now_ms);
+            }
+        }
+    }
+
+    fn purge_stream_reass_on_forward_tsn(&mut self, body: &[u8]) {
+        let no_pairs = body.len() < 8;
+        let mut kept: Vec<StreamReass> = Vec::new();
+        let mut new_bytes: usize = 0;
+        for entry in self.stream_reass.as_slice() {
+            let drop_entry = entry.unordered
+                || forward_tsn_lists_stream(body, entry.stream_id)
+                || (no_pairs && Some(entry.stream_id) != self.reliable_stream);
+            if !drop_entry {
+                new_bytes = new_bytes.saturating_add(entry.buf.len());
+                kept.push(entry.clone());
+            }
+        }
+        self.stream_reass = kept;
+        self.reass_bytes = new_bytes;
+    }
+
+    fn drain_ooo(&mut self, now_ms: u64) {
+        let mut guard: usize = 0;
+        'dr_o: while guard < MAX_OOO_DRAIN_PER_CALL {
+            guard += 1;
+            let expected = self.peer_cum_tsn.wrapping_add(1);
+            let mut found: Option<usize> = None;
+            let mut i: usize = 0;
+            'sc_o: while i < self.ooo_recv.len() {
+                if self.ooo_recv[i].tsn == expected {
+                    found = Some(i);
+                    break;
+                }
+                i += 1;
+            }
+            let Some(idx) = found else {
+                break;
+            };
+            let item = self.ooo_recv.remove(idx);
+            self.ooo_bytes = self.ooo_bytes.saturating_sub(item.data.len());
+            self.peer_cum_tsn = expected;
+            self.process_ordered_slice(
+                item.flags,
+                item.stream_id,
+                item.ppid,
+                item.data.as_slice(),
+                now_ms,
+            );
+        }
+    }
+
+    pub fn handle_packet(&mut self, pkt: &[u8], now_ms: u64) {
+        self.handle_packet_batched(pkt, now_ms, false);
+    }
+
+    pub fn handle_packet_batched(&mut self, pkt: &[u8], now_ms: u64, defer_sack: bool) {
+        self.last_now_ms = now_ms;
+        if self.state == SctpState::Closed || !verify_sctp_checksum(pkt) {
+            return;
+        }
+        let Some(vtag) = read_u32_be(pkt, 4) else {
+            return;
+        };
+        let mut pos: usize = 12;
+        'ch_lp: while pos + 4 <= pkt.len() {
+            let ctype = pkt[pos];
+            let cflags = pkt[pos + 1];
+            let Some(clen_u16) = read_u16_be(pkt, pos + 2) else {
+                break;
+            };
+            let clen = clen_u16 as usize;
+            if clen < 4 || clen > pkt.len() - pos {
+                break;
+            }
+            let body = &pkt[pos + 4..pos + clen];
+            let step = pad4(clen);
+            pos = if step <= pkt.len() - pos { pos + step } else { pkt.len() };
+
+            match ctype {
+                CHUNK_INIT => {
+                    if vtag != 0
+                        || (self.state != SctpState::Init && self.state != SctpState::CookieWait)
+                    {
+                        continue;
+                    }
+                    let Some((peer_init_tag, peer_a_rwnd, peer_init_tsn)) = read_init_fields(body) else {
+                        continue;
+                    };
+                    if peer_init_tag == 0 {
+                        continue;
+                    }
+                    self.adopt_peer_init(peer_init_tag, peer_a_rwnd, peer_init_tsn);
+                    let mut cookie = [0u8; 8];
+                    let tb = peer_init_tag.to_be_bytes();
+                    let nb = peer_init_tsn.to_be_bytes();
+                    cookie[0..4].copy_from_slice(&tb);
+                    cookie[4..8].copy_from_slice(&nb);
+                    let ack_body = build_init_body(self.local_vtag, self.next_tx_tsn, Some(&cookie));
+                    self.queue_control_chunk(CHUNK_INIT_ACK, ack_body.as_slice());
+                }
+                CHUNK_INIT_ACK => {
+                    if self.state != SctpState::CookieWait || vtag != self.local_vtag {
+                        continue;
+                    }
+                    let Some((peer_init_tag, peer_a_rwnd, peer_init_tsn)) = read_init_fields(body) else {
+                        continue;
+                    };
+                    let mut cookie_val: Option<Vec<u8>> = None;
+                    let mut ppos: usize = 16;
+                    'ia_pm: while ppos + 4 <= body.len() {
+                        let Some(pt) = read_u16_be(body, ppos) else {
+                            break;
+                        };
+                        let Some(pl_u16) = read_u16_be(body, ppos + 2) else {
+                            break;
+                        };
+                        let pl = pl_u16 as usize;
+                        if pl < 4 || pl > body.len() - ppos {
+                            break;
+                        }
+                        if pt == 0x0007 {
+                            let mut cv = Vec::with_capacity(pl - 4);
+                            cv.extend_from_copies(&body[ppos + 4..ppos + pl]);
+                            cookie_val = Some(cv);
+                        }
+                        let pstep = pad4(pl);
+                        ppos = if pstep <= body.len() - ppos {
+                            ppos + pstep
+                        } else {
+                            body.len()
+                        };
+                    }
+                    if let Some(ck) = cookie_val {
+                        self.adopt_peer_init(peer_init_tag, peer_a_rwnd, peer_init_tsn);
+                        let mut chunks = Vec::with_capacity(ck.len() + 8);
+                        append_chunk(&mut chunks, CHUNK_COOKIE_ECHO, 0, ck.as_slice());
+                        let ce = build_sctp_packet(self.peer_vtag, chunks.as_slice());
+                        let mut copy = Vec::with_capacity(ce.len());
+                        copy.extend_from_copies(ce.as_slice());
+                        self.last_init_pkt = Some(copy);
+                        self.control_outbound.push_back(ce);
+                        self.state = SctpState::CookieEchoed;
+                        self.consec_rto = 0;
+                        self.retransmit_at_ms = Some(now_ms.saturating_add(250));
+                    }
+                }
+                CHUNK_COOKIE_ECHO => {
+                    if vtag != self.local_vtag {
+                        continue;
+                    }
+                    self.queue_control_chunk(CHUNK_COOKIE_ACK, &[]);
+                    let was_est = self.state == SctpState::Established;
+                    self.state = SctpState::Established;
+                    self.consec_rto = 0;
+                    self.retransmit_at_ms = None;
+                    if !was_est && self.open_channels {
+                        self.open_client_channels(now_ms);
+                    }
+                }
+                CHUNK_COOKIE_ACK => {
+                    if self.state == SctpState::CookieEchoed && vtag == self.local_vtag {
+                        self.state = SctpState::Established;
+                        self.last_init_pkt = None;
+                        self.consec_rto = 0;
+                        self.retransmit_at_ms = None;
+                        if self.open_channels {
+                            self.open_client_channels(now_ms);
+                        }
+                    }
+                }
+                CHUNK_DATA => {
+                    if self.state != SctpState::Established
+                        || vtag != self.local_vtag
+                        || body.len() < 12
+                    {
+                        continue;
+                    }
+                    let Some(tsn) = read_u32_be(body, 0) else {
+                        continue;
+                    };
+                    let Some(stream_id) = read_u16_be(body, 4) else {
+                        continue;
+                    };
+                    let Some(ppid) = read_u32_be(body, 8) else {
+                        continue;
+                    };
+                    if !self.has_peer_tsn || tsn_le(tsn, self.peer_cum_tsn) {
+                        self.sack_pending = true;
+                        self.sack_immediate = true;
+                        continue;
+                    }
+                    let udata_slice = &body[12..body.len()];
+                    let expected = self.peer_cum_tsn.wrapping_add(1);
+                    if tsn == expected {
+                        self.peer_cum_tsn = tsn;
+                        self.process_ordered_slice(cflags, stream_id, ppid, udata_slice, now_ms);
+                        self.drain_ooo(now_ms);
+                        self.sack_pending = true;
+                        if !defer_sack || !self.ooo_recv.is_empty() {
+                            self.sack_immediate = true;
+                        } else {
+                            self.unacked_data = self.unacked_data.saturating_add(1);
+                            if self.unacked_data >= SCTP_SACK_EVERY {
+                                self.sack_immediate = true;
+                            } else if self.sack_due_ms.is_none() {
+                                self.sack_due_ms = Some(now_ms.saturating_add(SCTP_SACK_DELAY_MS));
+                            }
+                        }
+                    } else {
+                        self.sack_pending = true;
+                        self.sack_immediate = true;
+                        let mut dup = false;
+                        let mut di: usize = 0;
+                        'dp_o: while di < self.ooo_recv.len() {
+                            if self.ooo_recv[di].tsn == tsn {
+                                dup = true;
+                                break;
+                            }
+                            di += 1;
+                        }
+                        if !dup
+                            && self.ooo_recv.len() < MAX_OOO_RECV
+                            && self.ooo_bytes <= (A_RWND as usize)
+                            && udata_slice.len() <= (A_RWND as usize) - self.ooo_bytes
+                        {
+                            let mut udata = Vec::with_capacity(udata_slice.len());
+                            udata.extend_from_copies(udata_slice);
+                            self.ooo_bytes = self.ooo_bytes.saturating_add(udata.len());
+                            self.ooo_recv.push(RecvDataChunk {
+                                tsn,
+                                flags: cflags,
+                                stream_id,
+                                ppid,
+                                data: udata,
+                            });
+                        }
+                    }
+                }
+                CHUNK_SACK => {
+                    if self.state != SctpState::Established
+                        || vtag != self.local_vtag
+                        || body.len() < 12
+                    {
+                        continue;
+                    }
+                    let Some(cum_ack) = read_u32_be(body, 0) else {
+                        continue;
+                    };
+                    let Some(peer_a_rwnd) = read_u32_be(body, 4) else {
+                        continue;
+                    };
+                    let num_gaps = match read_u16_be(body, 8) {
+                        Some(g) => g as usize,
+                        None => 0,
+                    };
+                    if self.has_cum_ack && tsn_gt(self.last_cum_ack, cum_ack) {
+                        continue;
+                    }
+                    let flightsize_before = self.flightsize;
+                    let mut rtt_sample: Option<u64> = None;
+                    let mut total_newly_acked: usize = 0;
+                    let mut cum_advanced = false;
+                    let mut has_newly_acked = false;
+                    let mut htna = cum_ack;
+
+                    'ak_pop: while !self.in_flight.is_empty() {
+                        if tsn_gt(self.in_flight[0].tsn, cum_ack) {
+                            break;
+                        }
+                        if let Some(acked) = self.in_flight.pop_front() {
+                            cum_advanced = true;
+                            let wb = chunk_wire_bytes(&acked);
+                            match acked.state {
+                                ChunkState::Outstanding => {
+                                    self.flightsize = self.flightsize.saturating_sub(wb);
+                                    total_newly_acked = total_newly_acked.saturating_add(wb);
+                                    has_newly_acked = true;
+                                    if acked.tx_count == 1 && rtt_sample.is_none() {
+                                        rtt_sample = Some(now_ms.saturating_sub(acked.sent_at_ms));
+                                    }
+                                }
+                                ChunkState::MarkedRtx => {
+                                    self.marked_rtx_count = self.marked_rtx_count.saturating_sub(1);
+                                    total_newly_acked = total_newly_acked.saturating_add(wb);
+                                    has_newly_acked = true;
+                                }
+                                ChunkState::GapAcked => {}
+                            }
+                        }
+                    }
+                    self.last_cum_ack = cum_ack;
+                    self.has_cum_ack = true;
+
+                    if cum_advanced {
+                        self.consec_rto = 0;
+                        'sm_pop: while !self.send_msgs.is_empty() {
+                            if tsn_le(self.send_msgs[0].last_tsn, cum_ack) {
+                                if let Some(popped) = self.send_msgs.pop_front() {
+                                    self.send_msgs_bytes =
+                                        self.send_msgs_bytes.saturating_sub(popped.data.len());
+                                    self.send_msgs_base = self.send_msgs_base.wrapping_add(1);
+                                }
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+
+                    let mut gi: usize = 0;
+                    let mut fi_hint: usize = 0;
+                    let mut prev_gs: u16 = 0;
+                    'ak_gap: while gi < num_gaps {
+                        let goff = 12usize.saturating_add(gi.saturating_mul(4));
+                        if goff > body.len() || body.len() - goff < 4 {
+                            break;
+                        }
+                        let Some(gs) = read_u16_be(body, goff) else {
+                            break;
+                        };
+                        let Some(ge) = read_u16_be(body, goff + 2) else {
+                            break;
+                        };
+                        if gs >= 1 && gs <= ge {
+                            if gs < prev_gs {
+                                fi_hint = 0;
+                            }
+                            prev_gs = gs;
+                            let start_tsn = cum_ack.wrapping_add(gs as u32);
+                            let end_tsn = cum_ack.wrapping_add(ge as u32);
+                            'ak_gin: while fi_hint < self.in_flight.len() {
+                                let ctsn = self.in_flight[fi_hint].tsn;
+                                if tsn_gt(ctsn, end_tsn) {
+                                    break;
+                                }
+                                if tsn_le(start_tsn, ctsn) {
+                                    let wb = chunk_wire_bytes(&self.in_flight[fi_hint]);
+                                    match self.in_flight[fi_hint].state {
+                                        ChunkState::Outstanding => {
+                                            self.flightsize = self.flightsize.saturating_sub(wb);
+                                            if self.in_flight[fi_hint].tx_count == 1
+                                                && rtt_sample.is_none()
+                                            {
+                                                rtt_sample = Some(
+                                                    now_ms.saturating_sub(
+                                                        self.in_flight[fi_hint].sent_at_ms,
+                                                    ),
+                                                );
+                                            }
+                                            self.in_flight[fi_hint].state = ChunkState::GapAcked;
+                                            total_newly_acked = total_newly_acked.saturating_add(wb);
+                                            has_newly_acked = true;
+                                            if tsn_gt(ctsn, htna) {
+                                                htna = ctsn;
+                                            }
+                                        }
+                                        ChunkState::MarkedRtx => {
+                                            self.marked_rtx_count =
+                                                self.marked_rtx_count.saturating_sub(1);
+                                            self.in_flight[fi_hint].state = ChunkState::GapAcked;
+                                            total_newly_acked = total_newly_acked.saturating_add(wb);
+                                            has_newly_acked = true;
+                                            if tsn_gt(ctsn, htna) {
+                                                htna = ctsn;
+                                            }
+                                        }
+                                        ChunkState::GapAcked => {
+                                            if tsn_gt(ctsn, htna) {
+                                                htna = ctsn;
+                                            }
+                                        }
+                                    }
+                                }
+                                fi_hint += 1;
+                            }
+                        }
+                        gi += 1;
+                    }
+
+                    if let Some(s) = rtt_sample {
+                        self.update_rtt(s);
+                    }
+
+                    let mut fast_rtx_triggered = false;
+                    if num_gaps > 0 && has_newly_acked {
+                        let mut mi: usize = 0;
+                        'ak_miss: while mi < self.in_flight.len() {
+                            if !tsn_gt(htna, self.in_flight[mi].tsn) {
+                                break;
+                            }
+                            if self.in_flight[mi].state == ChunkState::Outstanding {
+                                self.in_flight[mi].miss_count =
+                                    self.in_flight[mi].miss_count.saturating_add(1);
+                                if self.in_flight[mi].miss_count >= 3 {
+                                    let wb = chunk_wire_bytes(&self.in_flight[mi]);
+                                    self.flightsize = self.flightsize.saturating_sub(wb);
+                                    self.in_flight[mi].state = ChunkState::MarkedRtx;
+                                    self.in_flight[mi].miss_count = 0;
+                                    self.marked_rtx_count = self.marked_rtx_count.saturating_add(1);
+                                    fast_rtx_triggered = true;
+                                }
+                            }
+                            mi += 1;
+                        }
+                    }
+
+                    if fast_rtx_triggered {
+                        if !self.in_fast_recovery {
+                            self.ssthresh = loss_floor(self.cwnd / 2);
+                            self.cwnd = self.ssthresh;
+                            self.partial_bytes_acked = 0;
+                            self.in_fast_recovery = true;
+                            self.fast_recovery_exit = self.next_tx_tsn.wrapping_sub(1);
+                        }
+                        self.fast_rtx_immediate = true;
+                    }
+
+                    if self.in_fast_recovery && tsn_le(self.fast_recovery_exit, cum_ack) {
+                        self.in_fast_recovery = false;
+                    }
+
+                    if cum_advanced
+                        && total_newly_acked > 0
+                        && !fast_rtx_triggered
+                        && !self.in_fast_recovery
+                    {
+                        let cwnd_used = flightsize_before.saturating_add(SCTP_PMTU) >= self.cwnd;
+                        if self.cwnd <= self.ssthresh {
+                            if cwnd_used {
+                                let cap_inc = SCTP_PMTU.saturating_mul(2);
+                                let inc = if total_newly_acked < cap_inc {
+                                    total_newly_acked
+                                } else {
+                                    cap_inc
+                                };
+                                self.cwnd = cwnd_capped(self.cwnd.saturating_add(inc));
+                            }
+                        } else {
+                            self.partial_bytes_acked =
+                                self.partial_bytes_acked.saturating_add(total_newly_acked);
+                            if self.partial_bytes_acked >= self.cwnd && cwnd_used {
+                                self.partial_bytes_acked -= self.cwnd;
+                                self.cwnd = cwnd_capped(self.cwnd.saturating_add(SCTP_PMTU));
+                            }
+                        }
+                    }
+
+                    self.peer_rwnd = (peer_a_rwnd as usize).saturating_sub(self.flightsize);
+
+                    if self.marked_rtx_count == 0 {
+                        self.fast_rtx_immediate = false;
+                        self.t3_rtx_immediate = false;
+                    }
+                    if self.in_flight.is_empty() {
+                        self.retransmit_at_ms = None;
+                        self.partial_bytes_acked = 0;
+                    } else if cum_advanced {
+                        self.retransmit_at_ms = Some(now_ms.saturating_add(self.rto_ms));
+                    }
+                }
+                CHUNK_HEARTBEAT => {
+                    if vtag == self.local_vtag {
+                        self.queue_control_chunk(CHUNK_HEARTBEAT_ACK, body);
+                    }
+                }
+                CHUNK_FORWARD_TSN => {
+                    if self.state == SctpState::Established
+                        && vtag == self.local_vtag
+                        && body.len() >= 4
+                    {
+                        if let Some(new_cum) = read_u32_be(body, 0) {
+                            if tsn_gt(new_cum, self.peer_cum_tsn) {
+                                self.peer_cum_tsn = new_cum;
+                                let mut kept: Vec<RecvDataChunk> = Vec::new();
+                                let mut new_ooo_bytes: usize = 0;
+                                let mut fi: usize = 0;
+                                'ft_f: while fi < self.ooo_recv.len() {
+                                    if tsn_gt(self.ooo_recv[fi].tsn, new_cum) {
+                                        new_ooo_bytes =
+                                            new_ooo_bytes.saturating_add(self.ooo_recv[fi].data.len());
+                                        kept.push(self.ooo_recv[fi].clone());
+                                    }
+                                    fi += 1;
+                                }
+                                self.ooo_recv = kept;
+                                self.ooo_bytes = new_ooo_bytes;
+                                self.purge_stream_reass_on_forward_tsn(body);
+                                self.drain_ooo(now_ms);
+                            }
+                            self.sack_pending = true;
+                            self.sack_immediate = true;
+                        }
+                    }
+                }
+                CHUNK_SHUTDOWN => {
+                    if vtag == self.local_vtag {
+                        self.queue_control_chunk(CHUNK_SHUTDOWN_ACK, &[]);
+                        self.enter_closed();
+                        return;
+                    }
+                }
+                CHUNK_SHUTDOWN_ACK => {
+                    if vtag == self.local_vtag {
+                        self.queue_control_chunk(CHUNK_SHUTDOWN_COMPLETE, &[]);
+                        self.enter_closed();
+                        return;
+                    }
+                }
+                CHUNK_ABORT | CHUNK_SHUTDOWN_COMPLETE => {
+                    if vtag == self.local_vtag {
+                        self.enter_closed();
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}

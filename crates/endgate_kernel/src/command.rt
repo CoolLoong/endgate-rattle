@@ -1,0 +1,839 @@
+use crate::limits::{ProxyVersion, Tristate};
+use crate::messages::{
+    AQUA, BOLD, DARK_AQUA, GRAY, GREEN, RED, RESET, YELLOW, player_not_found_msg,
+    players_only_msg, push_i64_dec, server_does_not_exist_msg,
+};
+use crate::util::{eq_ci, sorted_names};
+use endgate_protocol::{
+    CMD_PERM_ENDGATE_DUMP, CMD_PERM_ENDGATE_INFO, CMD_PERM_ENDGATE_PLUGINS,
+    CMD_PERM_ENDGATE_RELOAD, CMD_PERM_GLIST, CMD_PERM_SEND, CMD_PERM_SERVER, InjectSpec,
+    PluginCommandDecl, eq_ascii_ci,
+};
+use endgate_session::PluginInfoSummary;
+
+const MAX_SERVERS_TO_LIST: usize = 50;
+const COPYRIGHT_SINCE: i32 = 2026;
+
+pub const fn tristate_from_i8(v: i8) -> Tristate {
+    match v {
+        1 => Tristate::True,
+        -1 => Tristate::False,
+        _ => Tristate::Undefined,
+    }
+}
+
+pub fn lookup_permission(perms: &[(String, i8)], perm: &str) -> Tristate {
+    let pb = perm.as_bytes();
+    let mut i: usize = 0;
+    'lp_p: while i < perms.len() {
+        if perms[i].0.as_bytes() == pb {
+            return tristate_from_i8(perms[i].1);
+        }
+        i += 1;
+    }
+    Tristate::Undefined
+}
+
+pub fn builtin_command_mask_for_permissions(perms: &[(String, i8)]) -> u8 {
+    let mut mask: u8 = 0;
+    if lookup_permission(perms, "endgate.command.dump") == Tristate::True {
+        mask = mask | CMD_PERM_ENDGATE_DUMP;
+    }
+    if lookup_permission(perms, "endgate.command.info") == Tristate::True {
+        mask = mask | CMD_PERM_ENDGATE_INFO;
+    }
+    if lookup_permission(perms, "endgate.command.plugins") == Tristate::True {
+        mask = mask | CMD_PERM_ENDGATE_PLUGINS;
+    }
+    if lookup_permission(perms, "endgate.command.reload") == Tristate::True {
+        mask = mask | CMD_PERM_ENDGATE_RELOAD;
+    }
+    if lookup_permission(perms, "endgate.command.server") != Tristate::False {
+        mask = mask | CMD_PERM_SERVER;
+    }
+    if lookup_permission(perms, "endgate.command.glist") == Tristate::True {
+        mask = mask | CMD_PERM_GLIST;
+    }
+    if lookup_permission(perms, "endgate.command.send") == Tristate::True {
+        mask = mask | CMD_PERM_SEND;
+    }
+    mask
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub enum CommandSourceRole {
+    Console,
+    Player {
+        name: String,
+        current_server: Option<String>,
+        permissions: Vec<(String, i8)>,
+    },
+}
+
+impl CommandSourceRole {
+    pub fn is_console(&self) -> bool {
+        match self {
+            CommandSourceRole::Console => true,
+            CommandSourceRole::Player { .. } => false,
+        }
+    }
+
+    pub fn permission(&self, perm: &str) -> Tristate {
+        match self {
+            CommandSourceRole::Console => Tristate::True,
+            CommandSourceRole::Player { permissions, .. } => {
+                lookup_permission(permissions.as_slice(), perm)
+            }
+        }
+    }
+
+    pub fn builtin_command_mask(&self) -> u8 {
+        match self {
+            CommandSourceRole::Console => {
+                CMD_PERM_ENDGATE_DUMP
+                    | CMD_PERM_ENDGATE_INFO
+                    | CMD_PERM_ENDGATE_PLUGINS
+                    | CMD_PERM_ENDGATE_RELOAD
+                    | CMD_PERM_GLIST
+                    | CMD_PERM_SEND
+            }
+            CommandSourceRole::Player { permissions, .. } => {
+                builtin_command_mask_for_permissions(permissions.as_slice())
+            }
+        }
+    }
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct CommandPlayerView {
+    pub name: String,
+    pub server: Option<String>,
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct CommandServerView {
+    pub name: String,
+    pub players: Vec<String>,
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct CommandContext {
+    pub version: ProxyVersion,
+    pub current_year: i32,
+    pub servers: Vec<CommandServerView>,
+    pub players: Vec<CommandPlayerView>,
+    pub plugins: Vec<PluginInfoSummary>,
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub enum CommandAction {
+    SendMessage(String),
+    SwitchPlayer { player: String, server: String },
+    ReloadConfig,
+    DumpBlackbox,
+    Shutdown,
+}
+
+fn split_words<'a>(line: &'a str) -> Vec<&'a str> {
+    let b = line.as_bytes();
+    let mut out = Vec::new();
+    let mut pos: usize = 0;
+    'sw_lp: while pos < b.len() {
+        'sw_ws: while pos < b.len()
+            && (b[pos] == 32 || b[pos] == 9 || b[pos] == 10 || b[pos] == 13)
+        {
+            pos += 1;
+        }
+        if pos >= b.len() {
+            break;
+        }
+        let start = pos;
+        pos += 1;
+        'sw_wd: while pos < b.len()
+            && b[pos] != 32
+            && b[pos] != 9
+            && b[pos] != 10
+            && b[pos] != 13
+        {
+            pos += 1;
+        }
+        if line.is_char_boundary(start) && line.is_char_boundary(pos) {
+            let (pref, _) = line.split_at(pos);
+            if pref.is_char_boundary(start) {
+                let (_, word) = pref.split_at(start);
+                out.push(word);
+            }
+        }
+    }
+    out
+}
+
+pub fn strip_color_codes(msg: &str) -> String {
+    let b = msg.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i: usize = 0;
+    'sc_lp: while i < b.len() {
+        if i + 1 < b.len() && b[i] == 0xc2 && b[i + 1] == 0xa7 {
+            i += 2;
+            if i < b.len() {
+                let first = b[i];
+                if first < 0x80 {
+                    i += 1;
+                } else if first < 0xe0 && i + 2 <= b.len() {
+                    i += 2;
+                } else if first < 0xf0 && i + 3 <= b.len() {
+                    i += 3;
+                } else if i + 4 <= b.len() {
+                    i += 4;
+                } else {
+                    i = b.len();
+                }
+            }
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    match core::str::from_utf8(out.as_slice()) {
+        Ok(s) => String::from(s),
+        Err(_) => String::from(msg),
+    }
+}
+
+fn find_server<'a>(ctx: &'a CommandContext, name: &str) -> Option<&'a CommandServerView> {
+    let mut i: usize = 0;
+    'fs_c: while i < ctx.servers.len() {
+        if eq_ci(ctx.servers[i].name.as_bytes(), name.as_bytes()) {
+            return Some(&ctx.servers[i]);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_player<'a>(ctx: &'a CommandContext, name: &str) -> Option<&'a CommandPlayerView> {
+    let mut i: usize = 0;
+    'fp_c: while i < ctx.players.len() {
+        if eq_ci(ctx.players[i].name.as_bytes(), name.as_bytes()) {
+            return Some(&ctx.players[i]);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn to_lower_ascii(b: u8) -> u8 {
+    if b >= 65 && b <= 90 {
+        b + 32
+    } else {
+        b
+    }
+}
+
+fn starts_with_ascii_ci(text: &[u8], prefix: &[u8]) -> bool {
+    if prefix.len() > text.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    'sw_ci: while i < prefix.len() {
+        if to_lower_ascii(text[i]) != to_lower_ascii(prefix[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn contains_ci(list: &[String], candidate: &str) -> bool {
+    let mut i: usize = 0;
+    'cc_lp: while i < list.len() {
+        if eq_ci(list[i].as_bytes(), candidate.as_bytes()) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn push_matching_ci(out: &mut Vec<String>, candidate: &str, prefix: &str) {
+    if !starts_with_ascii_ci(candidate.as_bytes(), prefix.as_bytes()) {
+        return;
+    }
+    if !contains_ci(out.as_slice(), candidate) {
+        out.push(String::from(candidate));
+    }
+}
+
+fn strip_leading_ws_and_slash<'a>(input: &'a str) -> &'a str {
+    let b = input.as_bytes();
+    let mut pos: usize = 0;
+    'sl_ws: while pos < b.len() && (b[pos] == 32 || b[pos] == 9) {
+        pos += 1;
+    }
+    if pos < b.len() && b[pos] == 47 {
+        pos += 1;
+    }
+    if input.is_char_boundary(pos) {
+        let (_, tail) = input.split_at(pos);
+        tail
+    } else {
+        input
+    }
+}
+
+fn push_matching_strs(out: &mut Vec<String>, items: &[String], prefix: &str) {
+    let mut i: usize = 0;
+    'pms_str: while i < items.len() {
+        push_matching_ci(out, items[i].as_str(), prefix);
+        i += 1;
+    }
+}
+
+fn push_matching_servers(out: &mut Vec<String>, servers: &[CommandServerView], prefix: &str) {
+    let mut i: usize = 0;
+    'pms_l: while i < servers.len() {
+        push_matching_ci(out, servers[i].name.as_str(), prefix);
+        i += 1;
+    }
+}
+
+fn push_matching_players(out: &mut Vec<String>, players: &[CommandPlayerView], prefix: &str) {
+    let mut i: usize = 0;
+    'pmp_l: while i < players.len() {
+        push_matching_ci(out, players[i].name.as_str(), prefix);
+        i += 1;
+    }
+}
+
+fn plugin_decl_matches(cmd: &PluginCommandDecl, alias: &str) -> bool {
+    if eq_ci(cmd.name.as_bytes(), alias.as_bytes()) {
+        return true;
+    }
+    let mut i: usize = 0;
+    'pdm_a: while i < cmd.aliases.len() {
+        if eq_ci(cmd.aliases[i].as_bytes(), alias.as_bytes()) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn push_plugin_overload_candidates(
+    out: &mut Vec<String>,
+    ctx: &CommandContext,
+    cmd: &PluginCommandDecl,
+    param_idx: usize,
+    prefix: &str,
+) {
+    let mut oi: usize = 0;
+    'pp_ov: while oi < cmd.overloads.len() {
+        let params = cmd.overloads[oi].params.as_slice();
+        if param_idx < params.len() {
+            let p = &params[param_idx];
+            if p.kind == 5 {
+                push_matching_strs(out, p.enum_values.as_slice(), prefix);
+            } else if p.kind == 3 {
+                push_matching_players(out, ctx.players.as_slice(), prefix);
+            } else if p.kind == 0 && eq_ascii_ci(p.name.as_bytes(), b"server") {
+                push_matching_servers(out, ctx.servers.as_slice(), prefix);
+            }
+        }
+        oi += 1;
+    }
+}
+
+fn send_total_proxy_count(ctx: &CommandContext, actions: &mut Vec<CommandAction>) {
+    let online = ctx.players.len();
+    let mut s = String::from(GREEN);
+    push_i64_dec(&mut s, online as i64);
+    s.push_str(YELLOW);
+    if online == 1 {
+        s.push_str(" player is currently connected to the proxy.");
+    } else {
+        s.push_str(" players are currently connected to the proxy.");
+    }
+    actions.push(CommandAction::SendMessage(s));
+}
+
+fn send_server_players(srv: &CommandServerView, from_all: bool, actions: &mut Vec<CommandAction>) {
+    if srv.players.is_empty() && from_all {
+        return;
+    }
+    let mut s = String::from(DARK_AQUA);
+    s.push_str("[");
+    s.push_str(srv.name.as_str());
+    s.push_str("] ");
+    s.push_str(GRAY);
+    s.push_str("(");
+    push_i64_dec(&mut s, srv.players.len() as i64);
+    s.push_str(")");
+    s.push_str(RESET);
+    s.push_str(": ");
+    let mut i: usize = 0;
+    'ssp_l: while i < srv.players.len() {
+        if i > 0 {
+            s.push_str(", ");
+        }
+        s.push_str(srv.players[i].as_str());
+        i += 1;
+    }
+    actions.push(CommandAction::SendMessage(s));
+}
+
+fn push_authors(out: &mut String, authors: &[String]) {
+    let mut i: usize = 0;
+    'pa_l: while i < authors.len() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(authors[i].as_str());
+        i += 1;
+    }
+}
+
+fn send_plugins_list(ctx: &CommandContext, actions: &mut Vec<CommandAction>) {
+    if ctx.plugins.is_empty() {
+        let mut s = String::from(YELLOW);
+        s.push_str("There are no plugins currently installed.");
+        actions.push(CommandAction::SendMessage(s));
+        return;
+    }
+    let mut s = String::from(AQUA);
+    s.push_str("Plugins ");
+    s.push_str(GRAY);
+    s.push_str("(");
+    push_i64_dec(&mut s, ctx.plugins.len() as i64);
+    s.push_str(")");
+    s.push_str(RESET);
+    s.push_str(": ");
+    let mut i: usize = 0;
+    'spl_l: while i < ctx.plugins.len() {
+        if i > 0 {
+            s.push_str(GRAY);
+            s.push_str(", ");
+        }
+        let p = &ctx.plugins[i];
+        s.push_str(GREEN);
+        if p.name.is_empty() {
+            s.push_str(p.id.as_str());
+        } else {
+            s.push_str(p.name.as_str());
+        }
+        if !p.version.is_empty() {
+            s.push_str(" ");
+            s.push_str(GRAY);
+            s.push_str(p.version.as_str());
+        }
+        if !p.authors.is_empty() {
+            s.push_str(" ");
+            s.push_str(GRAY);
+            s.push_str("(");
+            push_authors(&mut s, p.authors.as_slice());
+            s.push_str(")");
+        }
+        i += 1;
+    }
+    actions.push(CommandAction::SendMessage(s));
+}
+
+pub struct CommandManager;
+
+impl CommandManager {
+    pub fn has_command(alias: &str, source: &CommandSourceRole) -> bool {
+        let ab = alias.as_bytes();
+        if eq_ascii_ci(ab, b"endgate") {
+            return source.permission("endgate.command.info") == Tristate::True
+                || source.permission("endgate.command.plugins") == Tristate::True
+                || source.permission("endgate.command.dump") == Tristate::True
+                || source.permission("endgate.command.reload") == Tristate::True;
+        }
+        if eq_ascii_ci(ab, b"server") {
+            return !source.is_console()
+                && source.permission("endgate.command.server") != Tristate::False;
+        }
+        if eq_ascii_ci(ab, b"shutdown")
+            || eq_ascii_ci(ab, b"end")
+            || eq_ascii_ci(ab, b"stop")
+        {
+            return source.is_console();
+        }
+        if eq_ascii_ci(ab, b"glist") {
+            return source.permission("endgate.command.glist") == Tristate::True;
+        }
+        if eq_ascii_ci(ab, b"send") {
+            return source.permission("endgate.command.send") == Tristate::True;
+        }
+        false
+    }
+
+    pub fn build_inject_spec(source: &CommandSourceRole, server_names: &[String]) -> InjectSpec {
+        CommandManager::build_inject_spec_with_plugins(source, server_names, &[])
+    }
+
+    pub fn build_inject_spec_with_plugins(
+        source: &CommandSourceRole,
+        server_names: &[String],
+        plugin_commands: &[PluginCommandDecl],
+    ) -> InjectSpec {
+        let mut cmds: Vec<PluginCommandDecl> = Vec::with_capacity(plugin_commands.len());
+        let mut i: usize = 0;
+        'bis_p: while i < plugin_commands.len() {
+            cmds.push(plugin_commands[i].clone());
+            i += 1;
+        }
+        InjectSpec {
+            builtin_mask: source.builtin_command_mask(),
+            server_names_sorted: sorted_names(server_names),
+            plugin_commands: cmds,
+        }
+    }
+
+    pub fn suggest(
+        ctx: &CommandContext,
+        source: &CommandSourceRole,
+        plugin_commands: &[PluginCommandDecl],
+        input: &str,
+    ) -> Vec<String> {
+        let rest = strip_leading_ws_and_slash(input);
+        let rb = rest.as_bytes();
+        let trailing_ws = !rb.is_empty() && (rb[rb.len() - 1] == 32 || rb[rb.len() - 1] == 9);
+        let words = split_words(rest);
+        let (arg_idx, prefix) = if words.is_empty() {
+            (0usize, "")
+        } else if trailing_ws {
+            (words.len(), "")
+        } else {
+            (words.len() - 1, words[words.len() - 1])
+        };
+
+        let mut raw: Vec<String> = Vec::new();
+        if arg_idx == 0 {
+            if CommandManager::has_command("endgate", source) {
+                push_matching_ci(&mut raw, "endgate", prefix);
+            }
+            if CommandManager::has_command("server", source) {
+                push_matching_ci(&mut raw, "server", prefix);
+            }
+            if CommandManager::has_command("glist", source) {
+                push_matching_ci(&mut raw, "glist", prefix);
+            }
+            if CommandManager::has_command("send", source) {
+                push_matching_ci(&mut raw, "send", prefix);
+            }
+            if CommandManager::has_command("shutdown", source) {
+                push_matching_ci(&mut raw, "shutdown", prefix);
+                push_matching_ci(&mut raw, "end", prefix);
+                push_matching_ci(&mut raw, "stop", prefix);
+            }
+            let mut pi: usize = 0;
+            'sg_p0: while pi < plugin_commands.len() {
+                push_matching_ci(&mut raw, plugin_commands[pi].name.as_str(), prefix);
+                push_matching_strs(&mut raw, plugin_commands[pi].aliases.as_slice(), prefix);
+                pi += 1;
+            }
+            return sorted_names(raw.as_slice());
+        }
+
+        let alias = words[0];
+        let ab = alias.as_bytes();
+        if CommandManager::has_command(alias, source) {
+            if eq_ascii_ci(ab, b"endgate") && arg_idx == 1 {
+                if source.permission("endgate.command.dump") == Tristate::True {
+                    push_matching_ci(&mut raw, "dump", prefix);
+                }
+                if source.permission("endgate.command.info") == Tristate::True {
+                    push_matching_ci(&mut raw, "info", prefix);
+                }
+                if source.permission("endgate.command.plugins") == Tristate::True {
+                    push_matching_ci(&mut raw, "plugins", prefix);
+                }
+                if source.permission("endgate.command.reload") == Tristate::True {
+                    push_matching_ci(&mut raw, "reload", prefix);
+                }
+            } else if eq_ascii_ci(ab, b"glist") && arg_idx == 1 {
+                push_matching_ci(&mut raw, "all", prefix);
+                push_matching_servers(&mut raw, ctx.servers.as_slice(), prefix);
+            } else if eq_ascii_ci(ab, b"server") && arg_idx == 1 {
+                push_matching_servers(&mut raw, ctx.servers.as_slice(), prefix);
+            } else if eq_ascii_ci(ab, b"send") {
+                if arg_idx == 1 {
+                    push_matching_ci(&mut raw, "all", prefix);
+                    if !source.is_console() {
+                        push_matching_ci(&mut raw, "current", prefix);
+                    }
+                    push_matching_players(&mut raw, ctx.players.as_slice(), prefix);
+                } else if arg_idx == 2 {
+                    push_matching_servers(&mut raw, ctx.servers.as_slice(), prefix);
+                }
+            }
+        }
+        let param_idx = arg_idx - 1;
+        let mut pi: usize = 0;
+        'sg_pm: while pi < plugin_commands.len() {
+            if plugin_decl_matches(&plugin_commands[pi], alias) {
+                push_plugin_overload_candidates(&mut raw, ctx, &plugin_commands[pi], param_idx, prefix);
+            }
+            pi += 1;
+        }
+        sorted_names(raw.as_slice())
+    }
+
+    pub fn execute(
+        ctx: &CommandContext,
+        source: &CommandSourceRole,
+        command_line: &str,
+    ) -> Option<Vec<CommandAction>> {
+        let words = split_words(command_line);
+        if words.is_empty() {
+            return None;
+        }
+        let alias = words[0];
+        if !CommandManager::has_command(alias, source) {
+            return None;
+        }
+        let ab = alias.as_bytes();
+        let mut actions = Vec::new();
+        if eq_ascii_ci(ab, b"endgate") {
+            let can_info = source.permission("endgate.command.info") == Tristate::True;
+            let can_plugins = source.permission("endgate.command.plugins") == Tristate::True;
+            let can_dump = source.permission("endgate.command.dump") == Tristate::True;
+            let can_reload = source.permission("endgate.command.reload") == Tristate::True;
+            if words.len() >= 2 && eq_ascii_ci(words[1].as_bytes(), b"info") {
+                if !can_info {
+                    let mut m = String::from(RED);
+                    m.push_str("You do not have permission to execute this command.");
+                    actions.push(CommandAction::SendMessage(m));
+                    return Some(actions);
+                }
+                let mut l1 = String::from(AQUA);
+                l1.push_str(BOLD);
+                l1.push_str(ctx.version.get_name());
+                l1.push_str(RESET);
+                l1.push_str(AQUA);
+                l1.push_str(" ");
+                l1.push_str(ctx.version.get_version());
+                actions.push(CommandAction::SendMessage(l1));
+
+                let mut l2 = String::from("Copyright ");
+                push_i64_dec(&mut l2, COPYRIGHT_SINCE as i64);
+                if ctx.current_year > COPYRIGHT_SINCE {
+                    l2.push_str("-");
+                    push_i64_dec(&mut l2, ctx.current_year as i64);
+                }
+                l2.push_str(" ");
+                l2.push_str(ctx.version.get_vendor());
+                l2.push_str(". ");
+                l2.push_str(ctx.version.get_name());
+                l2.push_str(" is licensed under the terms of the GNU Affero General Public License v3.");
+                actions.push(CommandAction::SendMessage(l2));
+            } else if words.len() >= 2 && eq_ascii_ci(words[1].as_bytes(), b"plugins") {
+                if !can_plugins {
+                    let mut m = String::from(RED);
+                    m.push_str("You do not have permission to execute this command.");
+                    actions.push(CommandAction::SendMessage(m));
+                    return Some(actions);
+                }
+                send_plugins_list(ctx, &mut actions);
+            } else if words.len() >= 2 && eq_ascii_ci(words[1].as_bytes(), b"dump") {
+                if !can_dump {
+                    let mut m = String::from(RED);
+                    m.push_str("You do not have permission to execute this command.");
+                    actions.push(CommandAction::SendMessage(m));
+                    return Some(actions);
+                }
+                actions.push(CommandAction::DumpBlackbox);
+            } else if words.len() >= 2 && eq_ascii_ci(words[1].as_bytes(), b"reload") {
+                if !can_reload {
+                    let mut m = String::from(RED);
+                    m.push_str("You do not have permission to execute this command.");
+                    actions.push(CommandAction::SendMessage(m));
+                    return Some(actions);
+                }
+                actions.push(CommandAction::ReloadConfig);
+            } else {
+                let mut u = String::from(RED);
+                u.push_str("/endgate <");
+                let mut first = true;
+                if can_info {
+                    u.push_str("info");
+                    first = false;
+                }
+                if can_plugins {
+                    if !first {
+                        u.push_str("|");
+                    }
+                    u.push_str("plugins");
+                    first = false;
+                }
+                if can_dump {
+                    if !first {
+                        u.push_str("|");
+                    }
+                    u.push_str("dump");
+                    first = false;
+                }
+                if can_reload {
+                    if !first {
+                        u.push_str("|");
+                    }
+                    u.push_str("reload");
+                }
+                u.push_str(">");
+                actions.push(CommandAction::SendMessage(u));
+            }
+            return Some(actions);
+        }
+        if eq_ascii_ci(ab, b"shutdown")
+            || eq_ascii_ci(ab, b"end")
+            || eq_ascii_ci(ab, b"stop")
+        {
+            actions.push(CommandAction::Shutdown);
+            return Some(actions);
+        }
+        if eq_ascii_ci(ab, b"server") {
+            let (player_name, cur_srv) = match source {
+                CommandSourceRole::Player {
+                    name,
+                    current_server,
+                    ..
+                } => (name.as_str(), current_server.as_ref()),
+                CommandSourceRole::Console => return Some(actions),
+            };
+            if words.len() < 2 {
+                let cur_name = match cur_srv {
+                    Some(s) => s.as_str(),
+                    None => "<unknown>",
+                };
+                let mut l1 = String::from(YELLOW);
+                l1.push_str("You are currently connected to ");
+                l1.push_str(cur_name);
+                l1.push_str(".");
+                actions.push(CommandAction::SendMessage(l1));
+                if ctx.servers.len() > MAX_SERVERS_TO_LIST {
+                    let mut l2 = String::from(RED);
+                    l2.push_str("There are too many servers set up. Use tab completion to view all servers available.");
+                    actions.push(CommandAction::SendMessage(l2));
+                } else {
+                    let mut l2 = String::from(YELLOW);
+                    l2.push_str("Available servers: ");
+                    let mut i: usize = 0;
+                    'sv_ls: while i < ctx.servers.len() {
+                        if i > 0 {
+                            l2.push_str(GRAY);
+                            l2.push_str(", ");
+                        }
+                        let sn = ctx.servers[i].name.as_str();
+                        if sn == cur_name {
+                            l2.push_str(GREEN);
+                        } else {
+                            l2.push_str(GRAY);
+                        }
+                        l2.push_str(sn);
+                        i += 1;
+                    }
+                    actions.push(CommandAction::SendMessage(l2));
+                }
+            } else {
+                let target_name = words[1];
+                match find_server(ctx, target_name) {
+                    Some(srv) => {
+                        actions.push(CommandAction::SwitchPlayer {
+                            player: String::from(player_name),
+                            server: srv.name.clone(),
+                        });
+                    }
+                    None => {
+                        actions.push(CommandAction::SendMessage(server_does_not_exist_msg(
+                            target_name,
+                        )));
+                    }
+                }
+            }
+            return Some(actions);
+        }
+        if eq_ascii_ci(ab, b"glist") {
+            if words.len() < 2 {
+                send_total_proxy_count(ctx, &mut actions);
+                let mut hint = String::from(YELLOW);
+                hint.push_str("To view all players on servers, use /glist all.");
+                actions.push(CommandAction::SendMessage(hint));
+            } else if eq_ascii_ci(words[1].as_bytes(), b"all") {
+                let mut i: usize = 0;
+                'gl_all: while i < ctx.servers.len() {
+                    send_server_players(&ctx.servers[i], true, &mut actions);
+                    i += 1;
+                }
+                send_total_proxy_count(ctx, &mut actions);
+            } else {
+                match find_server(ctx, words[1]) {
+                    Some(srv) => send_server_players(srv, false, &mut actions),
+                    None => actions.push(CommandAction::SendMessage(server_does_not_exist_msg(
+                        words[1],
+                    ))),
+                }
+            }
+            return Some(actions);
+        }
+        if eq_ascii_ci(ab, b"send") {
+            if words.len() != 3 {
+                let mut u = String::from(YELLOW);
+                u.push_str("/send <player> <server>");
+                actions.push(CommandAction::SendMessage(u));
+                return Some(actions);
+            }
+            let who = words[1];
+            let target_arg = words[2];
+            let Some(target_srv) = find_server(ctx, target_arg) else {
+                actions.push(CommandAction::SendMessage(server_does_not_exist_msg(
+                    target_arg,
+                )));
+                return Some(actions);
+            };
+            if who == "all" {
+                let mut i: usize = 0;
+                'sn_all: while i < ctx.players.len() {
+                    actions.push(CommandAction::SwitchPlayer {
+                        player: ctx.players[i].name.clone(),
+                        server: target_srv.name.clone(),
+                    });
+                    i += 1;
+                }
+            } else if who == "current" {
+                let cur_opt = match source {
+                    CommandSourceRole::Console => {
+                        actions.push(CommandAction::SendMessage(players_only_msg()));
+                        return Some(actions);
+                    }
+                    CommandSourceRole::Player { current_server, .. } => current_server,
+                };
+                if let Some(cur_name) = cur_opt {
+                    if let Some(cur_srv) = find_server(ctx, cur_name.as_str()) {
+                        let mut i: usize = 0;
+                        'sn_cur: while i < cur_srv.players.len() {
+                            actions.push(CommandAction::SwitchPlayer {
+                                player: cur_srv.players[i].clone(),
+                                server: target_srv.name.clone(),
+                            });
+                            i += 1;
+                        }
+                    }
+                }
+            } else {
+                match find_player(ctx, who) {
+                    Some(p) => {
+                        actions.push(CommandAction::SwitchPlayer {
+                            player: p.name.clone(),
+                            server: target_srv.name.clone(),
+                        });
+                    }
+                    None => {
+                        actions.push(CommandAction::SendMessage(player_not_found_msg(who)));
+                    }
+                }
+            }
+            return Some(actions);
+        }
+        None
+    }
+}

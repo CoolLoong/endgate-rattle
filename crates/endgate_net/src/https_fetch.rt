@@ -1,0 +1,215 @@
+use crate::http1::{
+    HttpError, HttpResponse, MAX_HTTP_RESPONSE, Target, build_get_request, build_post_request,
+    http_response_complete, parse_http_response,
+};
+use crate::tls_client::{TlsClient, TlsClientError, TlsPhase};
+use endgate_crypto::TrustAnchor;
+
+ghost { from native.List use length };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FetchError {
+    Timeout,
+    UnexpectedEof,
+    Tls(TlsClientError),
+    Http(HttpError),
+    ResponseTooLarge,
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub enum FetchProgress {
+    Pending,
+    Done(HttpResponse),
+    Failed(FetchError),
+}
+
+#[derive(Drop)]
+pub struct HttpsFetch {
+    tls: Option<TlsClient>,
+    plain_out: Vec<Vec<u8>>,
+    request: Vec<u8>,
+    request_sent: bool,
+    body: Vec<u8>,
+    deadline_ms: u64,
+    done: bool,
+    terminal: FetchProgress,
+    ghost bounded: { length body ≤ 4194304 },
+}
+
+impl HttpsFetch {
+    fn from_request(
+        target: &Target,
+        request: Vec<u8>,
+        entropy: &[u8; 96],
+        roots: Vec<TrustAnchor>,
+        now_unix: i64,
+        now_ms: u64,
+        timeout_ms: u64,
+    ) -> Option<HttpsFetch> {
+        if target.tls {
+            let tls = TlsClient::new(target.host.as_str(), entropy, roots, now_unix)?;
+            Some(HttpsFetch {
+                tls: Some(tls),
+                plain_out: Vec::new(),
+                request,
+                request_sent: false,
+                body: Vec::new(),
+                deadline_ms: now_ms.saturating_add(timeout_ms),
+                done: false,
+                terminal: FetchProgress::Pending,
+            })
+        } else {
+            let mut plain_out = Vec::with_capacity(1);
+            let mut copy = Vec::with_capacity(request.len());
+            copy.extend_from_copies(request.as_slice());
+            plain_out.push(copy);
+            Some(HttpsFetch {
+                tls: None,
+                plain_out,
+                request,
+                request_sent: true,
+                body: Vec::new(),
+                deadline_ms: now_ms.saturating_add(timeout_ms),
+                done: false,
+                terminal: FetchProgress::Pending,
+            })
+        }
+    }
+
+    pub fn new(
+        target: &Target,
+        headers: &[(&str, &str)],
+        entropy: &[u8; 96],
+        roots: Vec<TrustAnchor>,
+        now_unix: i64,
+        now_ms: u64,
+        timeout_ms: u64,
+    ) -> Option<HttpsFetch> {
+        let request = build_get_request(target, headers);
+        HttpsFetch::from_request(target, request, entropy, roots, now_unix, now_ms, timeout_ms)
+    }
+
+    pub fn new_post(
+        target: &Target,
+        headers: &[(&str, &str)],
+        body: &[u8],
+        entropy: &[u8; 96],
+        roots: Vec<TrustAnchor>,
+        now_unix: i64,
+        now_ms: u64,
+        timeout_ms: u64,
+    ) -> Option<HttpsFetch> {
+        let request = build_post_request(target, headers, body);
+        HttpsFetch::from_request(target, request, entropy, roots, now_unix, now_ms, timeout_ms)
+    }
+
+    pub const fn deadline_ms(&self) -> u64 {
+        self.deadline_ms
+    }
+
+    pub fn poll_output(&mut self) -> Option<Vec<u8>> {
+        if let Some(ref mut tls) = self.tls {
+            tls.poll_output()
+        } else if self.plain_out.is_empty() {
+            None
+        } else {
+            Some(self.plain_out.remove(0))
+        }
+    }
+
+    fn finish(&mut self, progress: FetchProgress) -> FetchProgress {
+        self.done = true;
+        self.terminal = progress.clone();
+        progress
+    }
+
+    fn append_body(&mut self, chunk: &[u8]) -> Result<(), FetchError> {
+        if self.body.len() > MAX_HTTP_RESPONSE || chunk.len() > MAX_HTTP_RESPONSE - self.body.len() {
+            return Err(FetchError::ResponseTooLarge);
+        }
+        self.body.extend_from_copies(chunk);
+        Ok(())
+    }
+
+    fn finish_http(&mut self) -> FetchProgress {
+        match parse_http_response(self.body.as_slice()) {
+            Ok(resp) => self.finish(FetchProgress::Done(resp)),
+            Err(e) => self.finish(FetchProgress::Failed(FetchError::Http(e))),
+        }
+    }
+
+    pub fn feed(&mut self, data: &[u8]) -> FetchProgress {
+        if self.done {
+            return self.terminal.clone();
+        }
+        let mut peer_closed = false;
+        let mut tls_err: Option<FetchError> = None;
+        if let Some(ref mut tls) = self.tls {
+            if let Err(e) = tls.feed(data) {
+                tls_err = Some(FetchError::Tls(e));
+            } else {
+                if !self.request_sent && tls.phase() == TlsPhase::Connected {
+                    if let Err(e) = tls.send_app(self.request.as_slice()) {
+                        tls_err = Some(FetchError::Tls(e));
+                    } else {
+                        self.request_sent = true;
+                    }
+                }
+                if tls_err.is_none() {
+                    let mut guard: usize = 0;
+                    'hf_dr: while guard < 256 {
+                        guard += 1;
+                        let Some(chunk) = tls.poll_app() else {
+                            break;
+                        };
+                        if self.body.len() > MAX_HTTP_RESPONSE
+                            || chunk.len() > MAX_HTTP_RESPONSE - self.body.len()
+                        {
+                            tls_err = Some(FetchError::ResponseTooLarge);
+                            break;
+                        }
+                        self.body.extend_from_copies(chunk.as_slice());
+                    }
+                    peer_closed = tls.is_peer_closed();
+                }
+            }
+        } else {
+            if let Err(e) = self.append_body(data) {
+                return self.finish(FetchProgress::Failed(e));
+            }
+        }
+        if let Some(e) = tls_err {
+            return self.finish(FetchProgress::Failed(e));
+        }
+        if http_response_complete(self.body.as_slice()) {
+            return self.finish_http();
+        }
+        if peer_closed {
+            if self.body.is_empty() {
+                return self.finish(FetchProgress::Failed(FetchError::UnexpectedEof));
+            }
+            return self.finish_http();
+        }
+        FetchProgress::Pending
+    }
+
+    pub fn on_eof(&mut self) -> FetchProgress {
+        if self.done {
+            return self.terminal.clone();
+        }
+        if self.body.is_empty() {
+            return self.finish(FetchProgress::Failed(FetchError::UnexpectedEof));
+        }
+        self.finish_http()
+    }
+
+    pub fn on_timeout(&mut self, now_ms: u64) -> FetchProgress {
+        if self.done {
+            return self.terminal.clone();
+        }
+        if now_ms < self.deadline_ms {
+            return FetchProgress::Pending;
+        }
+        self.finish(FetchProgress::Failed(FetchError::Timeout))
+    }
+}

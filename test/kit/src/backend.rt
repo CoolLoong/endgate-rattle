@@ -1,0 +1,632 @@
+use crate::helpers::{
+    decode_raw_text, encode_one, fill_det_entropy, make_start_game, real_unix_u64,
+};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use endgate_auth::build_server_handshake_jwt;
+use endgate_crypto::P384SigningKey;
+use endgate_formats::{Compression, CompressionAlgorithm, batch};
+use endgate_kernel::{construct_local_ping, server_ping_to_json};
+use endgate_net::{
+    Host, HostConfig, HostEvent, PROBE_PATH, PeerId, parse_request, request_complete,
+    response as http_response,
+};
+use endgate_protocol::{
+    Bytes, CompressionAlgo, NetworkSettings, PLUGIN_MESSAGE_PACKET_ID, PLUGIN_REGISTER_CHANNEL,
+    ProtocolVersion, RawPacket, consts, decode_plugin_message_frame, encode,
+    encode_plugin_message_frame, ids,
+};
+use endgate_shell::{
+    SockAddr, TcpListenerOs, UdpSocketOs, monotonic_now_ns, sockaddr_to_std, std_to_sockaddr,
+};
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+#[derive(Drop)]
+pub struct BackendConfig {
+    pub tag: String,
+    pub key: P384SigningKey,
+    pub runtime_id: u64,
+    pub unique_id: i64,
+    pub dim_zz: u8,
+    pub ent_seed: u8,
+    pub start_game_raw: Option<Vec<u8>>,
+    pub item_registry_raw: Option<Vec<u8>>,
+    pub commands_raw: Option<Vec<u8>>,
+    pub extra_join_raw: Vec<Vec<u8>>,
+    pub echo_text: bool,
+    pub record_inbox: bool,
+    pub enable_plugin_bridge: bool,
+    pub protocol: ProtocolVersion,
+}
+
+impl BackendConfig {
+    #[partial]
+    #[unconfined]
+    pub fn simple(
+        tag: &str,
+        key: P384SigningKey,
+        runtime_id: u64,
+        unique_id: i64,
+        dim_zz: u8,
+        ent_seed: u8,
+    ) -> BackendConfig {
+        BackendConfig {
+            tag: String::from(tag),
+            key,
+            runtime_id,
+            unique_id,
+            dim_zz,
+            ent_seed,
+            start_game_raw: None,
+            item_registry_raw: None,
+            commands_raw: None,
+            extra_join_raw: Vec::new(),
+            echo_text: true,
+            record_inbox: true,
+            enable_plugin_bridge: false,
+            protocol: ProtocolVersion::MAXIMUM_VERSION,
+        }
+    }
+}
+
+#[derive(Drop)]
+struct PeerState {
+    peer: PeerId,
+    comp: Option<Compression>,
+    playing: bool,
+}
+
+pub struct TestBackend {
+    pub addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    join_count: Arc<AtomicUsize>,
+    rx_frames: Arc<AtomicUsize>,
+    plugin_msg_rx: Arc<AtomicUsize>,
+    forged_plugin_msgs: Arc<AtomicUsize>,
+    outbox: Arc<Mutex<Vec<Vec<u8>>>>,
+    broadcast_wire: Arc<Mutex<Vec<Vec<u8>>>>,
+    inbox: Arc<Mutex<Vec<Vec<u8>>>>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl Drop for TestBackend {
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+impl TestBackend {
+    #[partial]
+    #[unconfined]
+    pub fn start(cfg: BackendConfig) -> Option<TestBackend> {
+        let tcp = TcpListenerOs::bind(SockAddr::v4([127, 0, 0, 1], 0)).ok()?;
+        let bound_sa = tcp.local_addr().ok()?;
+        let addr = sockaddr_to_std(bound_sa);
+        let udp = UdpSocketOs::bind(bound_sa).ok()?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let join_count = Arc::new(AtomicUsize::new(0));
+        let join_bg = Arc::clone(&join_count);
+        let rx_frames = Arc::new(AtomicUsize::new(0));
+        let rx_bg = Arc::clone(&rx_frames);
+        let plugin_msg_rx = Arc::new(AtomicUsize::new(0));
+        let pm_rx_bg = Arc::clone(&plugin_msg_rx);
+        let forged_plugin_msgs = Arc::new(AtomicUsize::new(0));
+        let forged_bg = Arc::clone(&forged_plugin_msgs);
+        let outbox: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+        let outbox_bg = Arc::clone(&outbox);
+        let broadcast_wire: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+        let bcast_bg = Arc::clone(&broadcast_wire);
+        let inbox: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+        let inbox_bg = Arc::clone(&inbox);
+
+        let handle = thread::spawn(move || {
+            let v = cfg.protocol;
+            let key = cfg.key;
+            let tag_s = cfg.tag;
+            let runtime_id = cfg.runtime_id;
+            let unique_id = cfg.unique_id;
+            let dim_zz = cfg.dim_zz;
+            let start_game_raw = cfg.start_game_raw;
+            let item_registry_raw = cfg.item_registry_raw;
+            let commands_raw = cfg.commands_raw;
+            let extra_join_raw = cfg.extra_join_raw;
+            let echo_text = cfg.echo_text;
+            let record_inbox = cfg.record_inbox;
+            let enable_plugin_bridge = cfg.enable_plugin_bridge;
+
+            let mut host = Host::new(key, HostConfig::default_config());
+            let mut peers: Vec<PeerState> = Vec::new();
+            let mut tcp_buf = [0u8; 8192];
+            let mut udp_buf = [0u8; 65536];
+            let mut offer_seq: u8 = cfg.ent_seed;
+
+            while !stop_bg.load(Ordering::Acquire) {
+                let t = monotonic_now_ns() / 1_000_000;
+                if let Ok((stream, _peer)) = tcp.accept() {
+                    let mut req_bytes = Vec::with_capacity(2048);
+                    let mut spins: usize = 0;
+                    while spins < 200 {
+                        spins += 1;
+                        match stream.read(&mut tcp_buf) {
+                            Ok(0) => break,
+                            Ok(n) if n <= tcp_buf.len() => {
+                                req_bytes.extend_from_copies(&tcp_buf[0..n]);
+                                if request_complete(req_bytes.as_slice()) {
+                                    break;
+                                }
+                            }
+                            _ => {
+                                let _ = thread::try_sleep(Duration::from_millis(1));
+                            }
+                        }
+                    }
+                    let reply = match parse_request(req_bytes.as_slice()) {
+                        Ok(req) if req.method == "GET" && req.path == PROBE_PATH => {
+                            let ping = construct_local_ping(tag_s.as_str(), 100, 1);
+                            http_response(
+                                200,
+                                "application/json",
+                                server_ping_to_json(&ping).as_str(),
+                            )
+                        }
+                        Ok(req) if req.method == "POST" => match core::str::from_utf8(req.body) {
+                            Ok(offer_str) => {
+                                offer_seq = offer_seq.wrapping_add(17);
+                                let ent = fill_det_entropy(offer_seq);
+                                match host.answer(offer_str, addr, &ent, real_unix_u64(), t) {
+                                    Ok((_pid, ans)) => {
+                                        http_response(200, "application/sdp", ans.as_str())
+                                    }
+                                    Err(_) => http_response(503, "text/plain", ""),
+                                }
+                            }
+                            Err(_) => http_response(400, "text/plain", ""),
+                        },
+                        _ => http_response(404, "text/plain", ""),
+                    };
+                    let mut off: usize = 0;
+                    while off < reply.len() {
+                        match stream.write(&reply[off..reply.len()]) {
+                            Ok(0) => break,
+                            Ok(w) => off = off.saturating_add(w),
+                            Err(_) => break,
+                        }
+                    }
+                }
+
+                let mut rx_g: usize = 0;
+                while rx_g < 128 {
+                    rx_g += 1;
+                    match udp.recvfrom(&mut udp_buf) {
+                        Ok((n, src_sa)) if n <= udp_buf.len() => {
+                            let _ =
+                                host.handle_datagram(t, sockaddr_to_std(src_sa), &udp_buf[0..n]);
+                        }
+                        _ => break,
+                    }
+                }
+                host.handle_timeout(t);
+                while let Some(ev) = host.poll_event() {
+                    match ev {
+                        HostEvent::Open(pid) => {
+                            peers.push(PeerState {
+                                peer: pid,
+                                comp: None,
+                                playing: false,
+                            });
+                        }
+                        HostEvent::Message(pid, msg) => {
+                            let mut idx: Option<usize> = None;
+                            let mut i: usize = 0;
+                            while i < peers.len() {
+                                if peers[i].peer == pid {
+                                    idx = Some(i);
+                                    break;
+                                }
+                                i += 1;
+                            }
+                            if let Some(si) = idx {
+                                if si < peers.len() {
+                                    let comp = peers[si].comp;
+                                    if let Ok(frames) = batch::decode(msg.as_slice(), comp) {
+                                        let mut fi: usize = 0;
+                                        while fi < frames.len() && si < peers.len() {
+                                            let raw_copy = frames[fi].clone();
+                                            let was_playing = peers[si].playing;
+                                            if let Ok(rp) = RawPacket::parse(
+                                                v,
+                                                Bytes::from_vec(raw_copy.clone()),
+                                            ) {
+                                                match (was_playing, rp.id()) {
+                                                    (false, id)
+                                                        if id
+                                                            == ids::REQUEST_NETWORK_SETTINGS_PACKET =>
+                                                    {
+                                                        let ns = encode::encode_network_settings(
+                                                            v,
+                                                            NetworkSettings {
+                                                                threshold: 256,
+                                                                algorithm: CompressionAlgo::Zlib,
+                                                            },
+                                                        )
+                                                        .into_vec();
+                                                        host.send(pid, encode_one(ns, None), t);
+                                                        peers[si].comp = Some(Compression::new(
+                                                            CompressionAlgorithm::Zlib,
+                                                            256,
+                                                            -1,
+                                                        ));
+                                                    }
+                                                    (false, id) if id == ids::LOGIN_PACKET => {
+                                                        let salt = [0x33u8; 16];
+                                                        if let Some(jwt) =
+                                                            build_server_handshake_jwt(&key, &salt)
+                                                        {
+                                                            let hs =
+                                                                encode::encode_server_to_client_handshake(
+                                                                    v,
+                                                                    jwt.as_str(),
+                                                                )
+                                                                .into_vec();
+                                                            host.send(
+                                                                pid,
+                                                                encode_one(hs, peers[si].comp),
+                                                                t,
+                                                            );
+                                                        }
+                                                    }
+                                                    (false, id)
+                                                        if id
+                                                            == ids::CLIENT_TO_SERVER_HANDSHAKE_PACKET =>
+                                                    {
+                                                        let ok_ps = encode::encode_play_status(
+                                                            v,
+                                                            consts::play_status_login_success(v),
+                                                        )
+                                                        .into_vec();
+                                                        let sg = match &start_game_raw {
+                                                            Some(raw) => raw.clone(),
+                                                            None => make_start_game(
+                                                                unique_id,
+                                                                runtime_id,
+                                                                dim_zz,
+                                                            ),
+                                                        };
+                                                        host.send(
+                                                            pid,
+                                                            encode_one(ok_ps, peers[si].comp),
+                                                            t,
+                                                        );
+                                                        host.send(
+                                                            pid,
+                                                            encode_one(sg, peers[si].comp),
+                                                            t,
+                                                        );
+                                                        if let Some(ref ir) = item_registry_raw {
+                                                            host.send(
+                                                                pid,
+                                                                encode_one(
+                                                                    ir.clone(),
+                                                                    peers[si].comp,
+                                                                ),
+                                                                t,
+                                                            );
+                                                        }
+                                                        if let Some(ref cm) = commands_raw {
+                                                            host.send(
+                                                                pid,
+                                                                encode_one(
+                                                                    cm.clone(),
+                                                                    peers[si].comp,
+                                                                ),
+                                                                t,
+                                                            );
+                                                        }
+                                                        let mut ei: usize = 0;
+                                                        while ei < extra_join_raw.len() {
+                                                            host.send(
+                                                                pid,
+                                                                encode_one(
+                                                                    extra_join_raw[ei].clone(),
+                                                                    peers[si].comp,
+                                                                ),
+                                                                t,
+                                                            );
+                                                            ei += 1;
+                                                        }
+                                                        if enable_plugin_bridge {
+                                                            let reg = encode_plugin_message_frame(
+                                                                PLUGIN_REGISTER_CHANNEL,
+                                                                &[],
+                                                            )
+                                                            .into_vec();
+                                                            host.send(
+                                                                pid,
+                                                                encode_one(reg, peers[si].comp),
+                                                                t,
+                                                            );
+                                                        }
+                                                        let sp = encode::encode_play_status(
+                                                            v,
+                                                            consts::play_status_player_spawn(v),
+                                                        )
+                                                        .into_vec();
+                                                        host.send(
+                                                            pid,
+                                                            encode_one(sp, peers[si].comp),
+                                                            t,
+                                                        );
+                                                        peers[si].playing = true;
+                                                        join_bg.fetch_add(1, Ordering::Release);
+                                                    }
+                                                    (true, id) => {
+                                                        if enable_plugin_bridge
+                                                            && id == PLUGIN_MESSAGE_PACKET_ID
+                                                        {
+                                                            if let Some((ch, data)) =
+                                                                decode_plugin_message_frame(
+                                                                    raw_copy.as_slice(),
+                                                                )
+                                                            {
+                                                                if ch.as_str() == "coop:forged" {
+                                                                    forged_bg.fetch_add(
+                                                                        1,
+                                                                        Ordering::Release,
+                                                                    );
+                                                                } else if ch.as_str() == "coop:sync"
+                                                                {
+                                                                    pm_rx_bg.fetch_add(
+                                                                        1,
+                                                                        Ordering::Release,
+                                                                    );
+                                                                    let ack =
+                                                                        encode_plugin_message_frame(
+                                                                            "coop:ack",
+                                                                            data.as_slice(),
+                                                                        )
+                                                                        .into_vec();
+                                                                    host.send(
+                                                                        pid,
+                                                                        encode_one(
+                                                                            ack,
+                                                                            peers[si].comp,
+                                                                        ),
+                                                                        t,
+                                                                    );
+                                                                } else if ch.as_str() == "coop:echo"
+                                                                {
+                                                                    pm_rx_bg.fetch_add(
+                                                                        1,
+                                                                        Ordering::Release,
+                                                                    );
+                                                                    let rep =
+                                                                        encode_plugin_message_frame(
+                                                                            "coop:echo_reply",
+                                                                            data.as_slice(),
+                                                                        )
+                                                                        .into_vec();
+                                                                    host.send(
+                                                                        pid,
+                                                                        encode_one(
+                                                                            rep,
+                                                                            peers[si].comp,
+                                                                        ),
+                                                                        t,
+                                                                    );
+                                                                }
+                                                            }
+                                                            fi += 1;
+                                                            continue;
+                                                        }
+                                                        if echo_text && id == ids::TEXT_PACKET {
+                                                            if let Some(tm) =
+                                                                decode_raw_text(rp.body())
+                                                            {
+                                                                if let Ok(txt) =
+                                                                    core::str::from_utf8(
+                                                                        tm.as_bytes(),
+                                                                    )
+                                                                {
+                                                                    let mut echo = tag_s.clone();
+                                                                    echo.push_str(":");
+                                                                    echo.push_str(txt);
+                                                                    let ef = encode::encode_text(
+                                                                        v,
+                                                                        echo.as_str(),
+                                                                    )
+                                                                    .into_vec();
+                                                                    host.send(
+                                                                        pid,
+                                                                        encode_one(
+                                                                            ef,
+                                                                            peers[si].comp,
+                                                                        ),
+                                                                        t,
+                                                                    );
+                                                                }
+                                                            }
+                                                        }
+                                                        rx_bg.fetch_add(1, Ordering::Release);
+                                                        if record_inbox {
+                                                            let mut g = inbox_bg.lock();
+                                                            g.push(raw_copy);
+                                                        }
+                                                    }
+                                                    _ => {}
+                                                }
+                                            }
+                                            fi += 1;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        HostEvent::Closed(pid) => {
+                            let mut i: usize = 0;
+                            while i < peers.len() {
+                                if peers[i].peer == pid {
+                                    let _ = peers.remove(i);
+                                    break;
+                                }
+                                i += 1;
+                            }
+                        }
+                    }
+                }
+
+                let mut pending_out: Vec<Vec<u8>> = Vec::new();
+                {
+                    let mut g = outbox_bg.lock();
+                    if !g.is_empty() {
+                        let mut oi: usize = 0;
+                        while oi < g.len() {
+                            pending_out.push(g[oi].clone());
+                            oi += 1;
+                        }
+                        g.clear();
+                    }
+                }
+                if !pending_out.is_empty() {
+                    let mut target_peer: Option<(PeerId, Option<Compression>)> = None;
+                    let mut pi: usize = 0;
+                    while pi < peers.len() {
+                        if peers[pi].playing {
+                            target_peer = Some((peers[pi].peer, peers[pi].comp));
+                        }
+                        pi += 1;
+                    }
+                    if let Some((pid, comp)) = target_peer {
+                        let mut oi: usize = 0;
+                        while oi < pending_out.len() {
+                            host.send(pid, encode_one(pending_out[oi].clone(), comp), t);
+                            oi += 1;
+                        }
+                    }
+                }
+
+                let mut pending_bcast: Vec<Vec<u8>> = Vec::new();
+                {
+                    let mut g = bcast_bg.lock();
+                    if !g.is_empty() {
+                        let mut oi: usize = 0;
+                        while oi < g.len() {
+                            pending_bcast.push(g[oi].clone());
+                            oi += 1;
+                        }
+                        g.clear();
+                    }
+                }
+                if !pending_bcast.is_empty() {
+                    let mut pi: usize = 0;
+                    while pi < peers.len() {
+                        if peers[pi].playing {
+                            let pid = peers[pi].peer;
+                            let mut oi: usize = 0;
+                            while oi < pending_bcast.len() {
+                                host.send(pid, pending_bcast[oi].clone(), t);
+                                oi += 1;
+                            }
+                        }
+                        pi += 1;
+                    }
+                }
+
+                let mut sent_any = false;
+                while let Some((dst, pkt)) = host.poll_transmit() {
+                    sent_any = true;
+                    let _ = udp.sendto(pkt.as_slice(), std_to_sockaddr(dst));
+                }
+                if rx_g == 1 && pending_out.is_empty() && pending_bcast.is_empty() && !sent_any {
+                    let _ = thread::try_sleep(Duration::from_millis(1));
+                }
+            }
+        });
+
+        Some(TestBackend {
+            addr,
+            stop,
+            join_count,
+            rx_frames,
+            plugin_msg_rx,
+            forged_plugin_msgs,
+            outbox,
+            broadcast_wire,
+            inbox,
+            handle: Some(handle),
+        })
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn plugin_msg_rx_count(&self) -> usize {
+        self.plugin_msg_rx.load(Ordering::Acquire)
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn forged_plugin_msg_count(&self) -> usize {
+        self.forged_plugin_msgs.load(Ordering::Acquire)
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn join_count(&self) -> usize {
+        self.join_count.load(Ordering::Acquire)
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn rx_frame_count(&self) -> usize {
+        self.rx_frames.load(Ordering::Acquire)
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn broadcast_wire_batch(&self, wire: Vec<u8>) {
+        let mut g = self.broadcast_wire.lock();
+        g.push(wire);
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn send_raw(&self, frame: Vec<u8>) {
+        let mut g = self.outbox.lock();
+        g.push(frame);
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn drain_inbox(&self) -> Vec<Vec<u8>> {
+        let mut g = self.inbox.lock();
+        let mut out = Vec::with_capacity(g.len());
+        let mut i: usize = 0;
+        while i < g.len() {
+            out.push(g[i].clone());
+            i += 1;
+        }
+        g.clear();
+        out
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn clear_inbox(&self) {
+        let mut g = self.inbox.lock();
+        g.clear();
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn shutdown(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}

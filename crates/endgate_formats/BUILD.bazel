@@ -1,0 +1,12 @@
+load("//bazel:defs.bzl", "rattle_library")
+
+rattle_library(
+    name = "endgate_formats",
+    deps = [
+        "@rattle//examples/zlib/common",
+        "@rattle//examples/zlib/format",
+        "@rattle//examples/zlib/lemmas",
+        "@rattle//examples/zlib/variants/faster:codec",
+        "@rattle//library/std",
+    ],
+)

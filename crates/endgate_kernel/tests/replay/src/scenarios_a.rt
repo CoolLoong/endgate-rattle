@@ -1,0 +1,761 @@
+use crate::fixtures::{
+    CLIENT_P384_D, CLIENT2_P384_D, ISSUER_P384_D, TWO_SERVER_CONFIG, default_comp, key_from,
+    make_add_actor, make_backend_handshake, make_backend_ns, make_jwks, make_level_sound,
+    make_mob_effect, make_move_actor_abs, make_offline_login_frame, make_online_login_frame,
+    make_rp_info, make_start_game, parse_cfg, wrap_many, wrap_one,
+};
+use crate::harness::{
+    Script, collect_client_frames, collect_leg_frames, complete_backend_pending,
+    complete_switch_to_linked, count_fetch_keys, count_open_legs, count_warn_logs, decode_frames,
+    find_admit, find_open_leg, frames_contain_id, frames_contain_substring, has_close_client,
+    has_close_leg, join_first_world, login_offline_player, start_switch_via_cmd,
+};
+use endgate_auth::OfferCheck;
+use endgate_protocol::{
+    Bytes, Clientbound, ProtocolVersion, RawPacket, clientbound, consts, encode, ids,
+};
+use endgate_session::{Effect, Event, LoggerName, RemoteAddr, TransportPeer};
+
+pub fn r1_offline_login_all_versions() -> bool {
+    let versions: [ProtocolVersion; 5] = [
+        ProtocolVersion::V2168,
+        ProtocolVersion::V2169,
+        ProtocolVersion::V2193,
+        ProtocolVersion::V2225,
+        ProtocolVersion::V2259,
+    ];
+    let Some((csk, cvk)) = key_from(CLIENT_P384_D) else {
+        return false;
+    };
+    let comp = default_comp();
+    let mut i: usize = 0;
+    'r1_v: while i < versions.len() {
+        let v = versions[i];
+        let Some(mut s) = Script::new(parse_cfg(TWO_SERVER_CONFIG), false) else {
+            return false;
+        };
+        s.clear_fx();
+        s.feed(Event::ClientOpened {
+            peer: TransportPeer(1),
+            remote: RemoteAddr::ipv4(127, 0, 0, 1, 41001),
+            offer: OfferCheck {
+                key: cvk,
+                expected_xuid: None,
+                expected_cpk: None,
+            },
+            reconnect_exempt: false,
+        });
+        let Some(pid) = find_admit(s.fx.as_slice()) else {
+            let _ = s.finish();
+            return false;
+        };
+
+        s.clear_fx();
+        let req_ns = encode::encode_request_network_settings(v, v.get_protocol()).into_vec();
+        s.feed(Event::ClientBatch {
+            player: pid,
+            batch: wrap_one(req_ns, None),
+        });
+        let ns_frames = collect_client_frames(s.fx.as_slice(), pid, None);
+        if !frames_contain_id(v, ns_frames.as_slice(), ids::NETWORK_SETTINGS_PACKET) {
+            let _ = s.finish();
+            return false;
+        }
+
+        s.clear_fx();
+        let login_f = make_offline_login_frame(v, &csk, &cvk, "PlayerOne");
+        s.feed(Event::ClientBatch {
+            player: pid,
+            batch: wrap_one(login_f, Some(comp)),
+        });
+        let hs_frames = collect_client_frames(s.fx.as_slice(), pid, Some(comp));
+        if !frames_contain_id(v, hs_frames.as_slice(), ids::SERVER_TO_CLIENT_HANDSHAKE_PACKET) {
+            let _ = s.finish();
+            return false;
+        }
+
+        s.clear_fx();
+        let c2s = encode::encode_client_to_server_handshake(v).into_vec();
+        s.feed(Event::ClientBatch {
+            player: pid,
+            batch: wrap_one(c2s, Some(comp)),
+        });
+        let ps_frames = collect_client_frames(s.fx.as_slice(), pid, Some(comp));
+        if !frames_contain_id(v, ps_frames.as_slice(), ids::PLAY_STATUS_PACKET) {
+            let _ = s.finish();
+            return false;
+        }
+        let Some((_, target, open_v)) = find_open_leg(s.fx.as_slice()) else {
+            let _ = s.finish();
+            return false;
+        };
+        if target.name.as_str() != "lobby" || open_v != v {
+            let _ = s.finish();
+            return false;
+        }
+        let _ = s.finish();
+        i += 1;
+    }
+    true
+}
+
+pub fn r2_unsupported_protocol_2170() -> bool {
+    let Some((_, cvk)) = key_from(CLIENT_P384_D) else {
+        return false;
+    };
+    let Some(mut s) = Script::new(parse_cfg(TWO_SERVER_CONFIG), false) else {
+        return false;
+    };
+    s.clear_fx();
+    s.feed(Event::ClientOpened {
+        peer: TransportPeer(1),
+        remote: RemoteAddr::ipv4(127, 0, 0, 1, 41002),
+        offer: OfferCheck {
+            key: cvk,
+            expected_xuid: None,
+            expected_cpk: None,
+        },
+        reconnect_exempt: false,
+    });
+    let Some(pid) = find_admit(s.fx.as_slice()) else {
+        let _ = s.finish();
+        return false;
+    };
+
+    s.clear_fx();
+    let req_ns = encode::encode_request_network_settings(ProtocolVersion::V2259, 2170).into_vec();
+    s.feed(Event::ClientBatch {
+        player: pid,
+        batch: wrap_one(req_ns, None),
+    });
+    let frames = collect_client_frames(s.fx.as_slice(), pid, None);
+    let mut got_old = false;
+    if !frames.is_empty() {
+        if let Ok(rp) = RawPacket::parse(ProtocolVersion::V2259, Bytes::from_vec(frames[0].clone())) {
+            if let Some(Ok(Clientbound::PlayStatus(ps))) = clientbound(ProtocolVersion::V2259, &rp) {
+                got_old = ps.0 == consts::play_status_failed_client(ProtocolVersion::V2259);
+            }
+        }
+    }
+    if !got_old || has_close_client(s.fx.as_slice(), pid) {
+        let _ = s.finish();
+        return false;
+    }
+
+    s.clear_fx();
+    s.advance(500);
+    s.tick();
+    let closed = has_close_client(s.fx.as_slice(), pid);
+    let _ = s.finish();
+    closed
+}
+
+pub fn r3_offer_key_mismatch() -> bool {
+    let Some((csk1, cvk1)) = key_from(CLIENT_P384_D) else {
+        return false;
+    };
+    let Some((_, cvk2)) = key_from(CLIENT2_P384_D) else {
+        return false;
+    };
+    let v = ProtocolVersion::V2259;
+    let comp = default_comp();
+    let Some(mut s) = Script::new(parse_cfg(TWO_SERVER_CONFIG), false) else {
+        return false;
+    };
+    s.clear_fx();
+    s.feed(Event::ClientOpened {
+        peer: TransportPeer(1),
+        remote: RemoteAddr::ipv4(127, 0, 0, 1, 41003),
+        offer: OfferCheck {
+            key: cvk2,
+            expected_xuid: None,
+            expected_cpk: None,
+        },
+        reconnect_exempt: false,
+    });
+    let Some(pid) = find_admit(s.fx.as_slice()) else {
+        let _ = s.finish();
+        return false;
+    };
+
+    s.clear_fx();
+    s.feed(Event::ClientBatch {
+        player: pid,
+        batch: wrap_one(encode::encode_request_network_settings(v, v.get_protocol()).into_vec(), None),
+    });
+
+    s.clear_fx();
+    let login_f = make_offline_login_frame(v, &csk1, &cvk1, "Spoof");
+    s.feed(Event::ClientBatch {
+        player: pid,
+        batch: wrap_one(login_f, Some(comp)),
+    });
+    let frames = collect_client_frames(s.fx.as_slice(), pid, Some(comp));
+    let mut got_not_auth = false;
+    if !frames.is_empty() {
+        if let Ok(rp) = RawPacket::parse(v, Bytes::from_vec(frames[0].clone())) {
+            if let Some(Ok(Clientbound::Disconnect(d))) = clientbound(v, &rp) {
+                got_not_auth = d.reason == consts::disconnect_reason_not_authenticated(v);
+            }
+        }
+    }
+    let no_leg = count_open_legs(s.fx.as_slice()) == 0;
+    let _ = s.finish();
+    got_not_auth && no_leg
+}
+
+pub fn r4_online_unknown_kid_single_flight() -> bool {
+    let Some((csk1, cvk1)) = key_from(CLIENT_P384_D) else {
+        return false;
+    };
+    let Some((csk2, cvk2)) = key_from(CLIENT2_P384_D) else {
+        return false;
+    };
+    let Some((isk, ivk)) = key_from(ISSUER_P384_D) else {
+        return false;
+    };
+    let v = ProtocolVersion::V2259;
+    let comp = default_comp();
+
+    let Some(mut s) = Script::new(parse_cfg(TWO_SERVER_CONFIG), true) else {
+        return false;
+    };
+    let initial_fetch = count_fetch_keys(s.fx.as_slice()) == 1;
+    s.clear_fx();
+    s.feed(Event::Keys(make_jwks("kid-old", ivk)));
+    s.advance(700_000);
+
+    let (lf1, off1) = make_online_login_frame(v, &csk1, &cvk1, &isk, "kid-new", "2535400001", "Alice");
+    let (lf2, off2) = make_online_login_frame(v, &csk2, &cvk2, &isk, "kid-new", "2535400002", "Bob");
+
+    s.clear_fx();
+    s.feed(Event::ClientOpened {
+        peer: TransportPeer(1),
+        remote: RemoteAddr::ipv4(127, 0, 0, 1, 41011),
+        offer: off1,
+        reconnect_exempt: false,
+    });
+    let Some(p1) = find_admit(s.fx.as_slice()) else {
+        let _ = s.finish();
+        return false;
+    };
+    s.feed(Event::ClientOpened {
+        peer: TransportPeer(2),
+        remote: RemoteAddr::ipv4(127, 0, 0, 1, 41012),
+        offer: off2,
+        reconnect_exempt: false,
+    });
+    let mut p2_opt: Option<endgate_session::PlayerId> = None;
+    let mut ai: usize = 0;
+    'r4_a: while ai < s.fx.len() {
+        if let Effect::Admit { peer, player } = &s.fx[ai] {
+            if *peer == TransportPeer(2) {
+                p2_opt = Some(*player);
+            }
+        }
+        ai += 1;
+    }
+    let Some(p2) = p2_opt else {
+        let _ = s.finish();
+        return false;
+    };
+
+    let rns = encode::encode_request_network_settings(v, v.get_protocol()).into_vec();
+    s.feed(Event::ClientBatch { player: p1, batch: wrap_one(rns.clone(), None) });
+    s.feed(Event::ClientBatch { player: p2, batch: wrap_one(rns, None) });
+
+    s.clear_fx();
+    s.feed(Event::ClientBatch { player: p1, batch: wrap_one(lf1, Some(comp)) });
+    let fetch_after_p1 = count_fetch_keys(s.fx.as_slice()) == 1;
+    s.clear_fx();
+    s.feed(Event::ClientBatch { player: p2, batch: wrap_one(lf2, Some(comp)) });
+    let fetch_after_p2 = count_fetch_keys(s.fx.as_slice()) == 0;
+
+    s.clear_fx();
+    s.feed(Event::Keys(make_jwks("kid-new", ivk)));
+    let p1_resumed = frames_contain_id(
+        v,
+        collect_client_frames(s.fx.as_slice(), p1, Some(comp)).as_slice(),
+        ids::SERVER_TO_CLIENT_HANDSHAKE_PACKET,
+    );
+    let p2_resumed = frames_contain_id(
+        v,
+        collect_client_frames(s.fx.as_slice(), p2, Some(comp)).as_slice(),
+        ids::SERVER_TO_CLIENT_HANDSHAKE_PACKET,
+    );
+
+    s.advance(700_000);
+    let (lf3, off3) = make_online_login_frame(v, &csk1, &cvk1, &isk, "kid-miss", "2535400003", "Carol");
+    s.clear_fx();
+    s.feed(Event::ClientOpened {
+        peer: TransportPeer(3),
+        remote: RemoteAddr::ipv4(127, 0, 0, 1, 41013),
+        offer: off3,
+        reconnect_exempt: false,
+    });
+    let Some(p3) = find_admit(s.fx.as_slice()) else {
+        let _ = s.finish();
+        return false;
+    };
+    s.feed(Event::ClientBatch {
+        player: p3,
+        batch: wrap_one(encode::encode_request_network_settings(v, v.get_protocol()).into_vec(), None),
+    });
+    s.feed(Event::ClientBatch { player: p3, batch: wrap_one(lf3, Some(comp)) });
+    s.clear_fx();
+    s.feed(Event::KeysFailed);
+    let p3_rej = frames_contain_id(
+        v,
+        collect_client_frames(s.fx.as_slice(), p3, Some(comp)).as_slice(),
+        ids::DISCONNECT_PACKET,
+    );
+
+    let _ = s.finish();
+    initial_fetch && fetch_after_p1 && fetch_after_p2 && p1_resumed && p2_resumed && p3_rej
+}
+
+pub fn r5_awaiting_keys_timeout() -> bool {
+    let Some((csk1, cvk1)) = key_from(CLIENT_P384_D) else {
+        return false;
+    };
+    let Some((isk, _ivk)) = key_from(ISSUER_P384_D) else {
+        return false;
+    };
+    let v = ProtocolVersion::V2259;
+    let comp = default_comp();
+    let Some(mut s) = Script::new(parse_cfg(TWO_SERVER_CONFIG), true) else {
+        return false;
+    };
+    let (lf1, off1) = make_online_login_frame(v, &csk1, &cvk1, &isk, "kid-x", "2535400009", "Waiter");
+    s.clear_fx();
+    s.feed(Event::ClientOpened {
+        peer: TransportPeer(1),
+        remote: RemoteAddr::ipv4(127, 0, 0, 1, 41015),
+        offer: off1,
+        reconnect_exempt: false,
+    });
+    let Some(pid) = find_admit(s.fx.as_slice()) else {
+        let _ = s.finish();
+        return false;
+    };
+    s.feed(Event::ClientBatch {
+        player: pid,
+        batch: wrap_one(encode::encode_request_network_settings(v, v.get_protocol()).into_vec(), None),
+    });
+    s.feed(Event::ClientBatch { player: pid, batch: wrap_one(lf1, Some(comp)) });
+
+    s.clear_fx();
+    s.advance(10_000);
+    s.tick();
+    let frames = collect_client_frames(s.fx.as_slice(), pid, Some(comp));
+    let mut got_not_auth = false;
+    if !frames.is_empty() {
+        if let Ok(rp) = RawPacket::parse(v, Bytes::from_vec(frames[0].clone())) {
+            if let Some(Ok(Clientbound::Disconnect(d))) = clientbound(v, &rp) {
+                got_not_auth = d.reason == consts::disconnect_reason_not_authenticated(v);
+            }
+        }
+    }
+    let _ = s.finish();
+    got_not_auth
+}
+
+pub fn r6_initial_connect_and_start_game_patch() -> bool {
+    let Some((csk, cvk)) = key_from(CLIENT_P384_D) else {
+        return false;
+    };
+    let v = ProtocolVersion::V2259;
+    let comp = default_comp();
+    let Some(mut s) = Script::new(parse_cfg(TWO_SERVER_CONFIG), false) else {
+        return false;
+    };
+    let Some((pid, leg, _)) = login_offline_player(&mut s, 1, v, &csk, &cvk, "Init") else {
+        let _ = s.finish();
+        return false;
+    };
+
+    s.clear_fx();
+    s.feed(Event::LegUp { player: pid, leg });
+    let rns_sent = frames_contain_id(
+        v,
+        collect_leg_frames(s.fx.as_slice(), leg, None).as_slice(),
+        ids::REQUEST_NETWORK_SETTINGS_PACKET,
+    );
+
+    s.clear_fx();
+    s.feed(Event::LegBatch {
+        player: pid,
+        leg,
+        batch: wrap_one(make_backend_ns(v), None),
+    });
+    let login_sent = frames_contain_id(
+        v,
+        collect_leg_frames(s.fx.as_slice(), leg, Some(comp)).as_slice(),
+        ids::LOGIN_PACKET,
+    );
+
+    s.clear_fx();
+    s.feed(Event::LegBatch {
+        player: pid,
+        leg,
+        batch: wrap_one(make_backend_handshake(v), Some(comp)),
+    });
+    let c2s_sent = frames_contain_id(
+        v,
+        collect_leg_frames(s.fx.as_slice(), leg, Some(comp)).as_slice(),
+        ids::CLIENT_TO_SERVER_HANDSHAKE_PACKET,
+    );
+
+    let ccs = encode::encode_client_cache_status(v, true).into_vec();
+    s.clear_fx();
+    s.feed(Event::ClientBatch {
+        player: pid,
+        batch: wrap_one(ccs, Some(comp)),
+    });
+    let buffered = collect_leg_frames(s.fx.as_slice(), leg, Some(comp)).is_empty();
+
+    s.clear_fx();
+    s.feed(Event::LegBatch {
+        player: pid,
+        leg,
+        batch: wrap_one(encode::encode_play_status(v, consts::play_status_login_success(v)).into_vec(), Some(comp)),
+    });
+    let flushed = frames_contain_id(
+        v,
+        collect_leg_frames(s.fx.as_slice(), leg, Some(comp)).as_slice(),
+        ids::CLIENT_CACHE_STATUS_PACKET,
+    );
+
+    s.clear_fx();
+    let sg_in = make_start_game(1, 2);
+    s.feed(Event::LegBatch {
+        player: pid,
+        leg,
+        batch: wrap_one(sg_in, Some(comp)),
+    });
+    let client_frames = collect_client_frames(s.fx.as_slice(), pid, Some(comp));
+    let mut sg_patched_ok = false;
+    if !client_frames.is_empty() {
+        if let Ok(rp) = RawPacket::parse(v, Bytes::from_vec(client_frames[0].clone())) {
+            if let Some(Ok(Clientbound::StartGame(sg))) = clientbound(v, &rp) {
+                let body = rp.body().as_slice();
+                let seed_end = sg.seed_span.0.saturating_add(sg.seed_span.1);
+                let seed_zero = sg.seed_span.1 == 8
+                    && seed_end <= body.len()
+                    && body[sg.seed_span.0..seed_end] == [0u8; 8];
+                let csg_false = sg.client_side_generation_span.0 < body.len()
+                    && body[sg.client_side_generation_span.0] == 0u8;
+                sg_patched_ok = seed_zero && csg_false;
+            }
+        }
+    }
+
+    let _ = s.finish();
+    rns_sent && login_sent && c2s_sent && buffered && flushed && sg_patched_ok
+}
+
+pub fn r7_switch_with_fade() -> bool {
+    let Some((csk, cvk)) = key_from(CLIENT_P384_D) else {
+        return false;
+    };
+    let v = ProtocolVersion::V2259;
+    let comp = default_comp();
+    let Some(mut s) = Script::new(parse_cfg(TWO_SERVER_CONFIG), false) else {
+        return false;
+    };
+    let Some((pid, leg1, _)) = login_offline_player(&mut s, 1, v, &csk, &cvk, "Switcher") else {
+        let _ = s.finish();
+        return false;
+    };
+    join_first_world(&mut s, pid, leg1, v, 1, 2);
+
+    let Some(leg2) = start_switch_via_cmd(&mut s, pid, "game") else {
+        let _ = s.finish();
+        return false;
+    };
+    complete_backend_pending(&mut s, pid, leg2, v);
+    let fade_out_ok = frames_contain_id(
+        v,
+        collect_client_frames(s.fx.as_slice(), pid, Some(comp)).as_slice(),
+        ids::CAMERA_INSTRUCTION_PACKET,
+    );
+
+    s.clear_fx();
+    s.advance(500);
+    s.tick();
+    let kb1_ok = frames_contain_id(
+        v,
+        collect_client_frames(s.fx.as_slice(), pid, Some(comp)).as_slice(),
+        ids::CAMERA_INSTRUCTION_PACKET,
+    );
+
+    s.clear_fx();
+    s.advance(250);
+    s.tick();
+    let kb2_ok = frames_contain_id(
+        v,
+        collect_client_frames(s.fx.as_slice(), pid, Some(comp)).as_slice(),
+        ids::CAMERA_INSTRUCTION_PACKET,
+    );
+
+    s.clear_fx();
+    s.feed(Event::LegBatch {
+        player: pid,
+        leg: leg2,
+        batch: wrap_one(make_start_game(10, 30), Some(comp)),
+    });
+    let old_closed = has_close_leg(s.fx.as_slice(), leg1);
+    let tb_frames = collect_client_frames(s.fx.as_slice(), pid, Some(comp));
+    let takeback_ok = tb_frames.len() >= 10
+        && frames_contain_id(v, tb_frames.as_slice(), ids::STOP_SOUND_PACKET);
+    let load_start_ok = frames_contain_id(
+        v,
+        collect_leg_frames(s.fx.as_slice(), leg2, Some(comp)).as_slice(),
+        ids::SERVERBOUND_LOADING_SCREEN_PACKET,
+    );
+
+    s.clear_fx();
+    s.feed(Event::LegBatch {
+        player: pid,
+        leg: leg2,
+        batch: wrap_one(encode::encode_play_status(v, consts::play_status_player_spawn(v)).into_vec(), Some(comp)),
+    });
+    let leg2_spawn_fs = collect_leg_frames(s.fx.as_slice(), leg2, Some(comp));
+    let load_end_ok = frames_contain_id(v, leg2_spawn_fs.as_slice(), ids::SERVERBOUND_LOADING_SCREEN_PACKET)
+        && frames_contain_id(v, leg2_spawn_fs.as_slice(), ids::SET_LOCAL_PLAYER_AS_INITIALIZED_PACKET);
+    let fade_in_ok = frames_contain_id(
+        v,
+        collect_client_frames(s.fx.as_slice(), pid, Some(comp)).as_slice(),
+        ids::CAMERA_INSTRUCTION_PACKET,
+    );
+
+    let _ = s.finish();
+    fade_out_ok && kb1_ok && kb2_ok && old_closed && takeback_ok && load_start_ok && load_end_ok && fade_in_ok
+}
+
+pub fn r8_mid_batch_start_game() -> bool {
+    let Some((csk, cvk)) = key_from(CLIENT_P384_D) else {
+        return false;
+    };
+    let v = ProtocolVersion::V2259;
+    let comp = default_comp();
+    let Some(mut s) = Script::new(parse_cfg(TWO_SERVER_CONFIG), false) else {
+        return false;
+    };
+    let Some((pid, leg1, _)) = login_offline_player(&mut s, 1, v, &csk, &cvk, "MidBatch") else {
+        let _ = s.finish();
+        return false;
+    };
+    join_first_world(&mut s, pid, leg1, v, 5, 6);
+    let Some(leg2) = start_switch_via_cmd(&mut s, pid, "game") else {
+        let _ = s.finish();
+        return false;
+    };
+    complete_backend_pending(&mut s, pid, leg2, v);
+
+    let mut frames = Vec::with_capacity(3);
+    frames.push(make_start_game(10, 30));
+    frames.push(make_add_actor(10, 99));
+    frames.push(make_move_actor_abs(30));
+    s.clear_fx();
+    s.feed(Event::LegBatch {
+        player: pid,
+        leg: leg2,
+        batch: wrap_many(frames, Some(comp)),
+    });
+    let out = collect_client_frames(s.fx.as_slice(), pid, Some(comp));
+    let want_add = make_add_actor(5, 99);
+    let want_move = make_move_actor_abs(6);
+    let mut found_add = false;
+    let mut found_move = false;
+    let mut i: usize = 0;
+    'r8_c: while i < out.len() {
+        if out[i] == want_add {
+            found_add = true;
+        }
+        if out[i] == want_move {
+            found_move = true;
+        }
+        i += 1;
+    }
+    let _ = s.finish();
+    found_add && found_move
+}
+
+pub fn r9_post_switch_passthrough() -> bool {
+    let Some((csk, cvk)) = key_from(CLIENT_P384_D) else {
+        return false;
+    };
+    let v = ProtocolVersion::V2259;
+    let comp = default_comp();
+    let Some(mut s) = Script::new(parse_cfg(TWO_SERVER_CONFIG), false) else {
+        return false;
+    };
+    let Some((pid, leg1, _)) = login_offline_player(&mut s, 1, v, &csk, &cvk, "Pass") else {
+        let _ = s.finish();
+        return false;
+    };
+    join_first_world(&mut s, pid, leg1, v, 1, 2);
+    let Some(leg2) = start_switch_via_cmd(&mut s, pid, "game") else {
+        let _ = s.finish();
+        return false;
+    };
+    complete_switch_to_linked(&mut s, pid, leg2, v, 10, 30);
+
+    let mut sounds: Vec<Vec<u8>> = Vec::with_capacity(10);
+    let mut i: usize = 0;
+    'r9_b: while i < 10 {
+        sounds.push(make_level_sound());
+        i += 1;
+    }
+    let input_batch = wrap_many(sounds, Some(comp));
+    s.clear_fx();
+    s.feed(Event::LegBatch {
+        player: pid,
+        leg: leg2,
+        batch: input_batch.clone(),
+    });
+    let mut exact_match = false;
+    let mut fi: usize = 0;
+    'r9_f: while fi < s.fx.len() {
+        if let Effect::SendClient { player, batch } = &s.fx[fi] {
+            if *player == pid && *batch == input_batch {
+                exact_match = true;
+            }
+        }
+        fi += 1;
+    }
+    let _ = s.finish();
+    exact_match
+}
+
+pub fn r10_post_switch_patched_batch() -> bool {
+    let Some((csk, cvk)) = key_from(CLIENT_P384_D) else {
+        return false;
+    };
+    let v = ProtocolVersion::V2259;
+    let comp = default_comp();
+    let Some(mut s) = Script::new(parse_cfg(TWO_SERVER_CONFIG), false) else {
+        return false;
+    };
+    let Some((pid, leg1, _)) = login_offline_player(&mut s, 1, v, &csk, &cvk, "Patch") else {
+        let _ = s.finish();
+        return false;
+    };
+    join_first_world(&mut s, pid, leg1, v, 1, 2);
+    let Some(leg2) = start_switch_via_cmd(&mut s, pid, "game") else {
+        let _ = s.finish();
+        return false;
+    };
+    complete_switch_to_linked(&mut s, pid, leg2, v, 10, 30);
+
+    let snd = make_level_sound();
+    let mut in_frames = Vec::with_capacity(3);
+    in_frames.push(snd.clone());
+    in_frames.push(make_mob_effect(30));
+    in_frames.push(snd.clone());
+    let in_batch = wrap_many(in_frames, Some(comp));
+
+    s.clear_fx();
+    s.feed(Event::LegBatch {
+        player: pid,
+        leg: leg2,
+        batch: in_batch.clone(),
+    });
+    let out = collect_client_frames(s.fx.as_slice(), pid, Some(comp));
+    let want_mob = make_mob_effect(2);
+    let ok = out.len() == 3 && out[0] == snd && out[1] == want_mob && out[2] == snd;
+    let _ = s.finish();
+    ok
+}
+
+pub fn r11_spawn_timeout() -> bool {
+    let Some((csk, cvk)) = key_from(CLIENT_P384_D) else {
+        return false;
+    };
+    let v = ProtocolVersion::V2259;
+    let comp = default_comp();
+    let Some(mut s) = Script::new(parse_cfg(TWO_SERVER_CONFIG), false) else {
+        return false;
+    };
+    let Some((pid, leg1, _)) = login_offline_player(&mut s, 1, v, &csk, &cvk, "Timeout") else {
+        let _ = s.finish();
+        return false;
+    };
+    join_first_world(&mut s, pid, leg1, v, 1, 2);
+    let Some(leg2) = start_switch_via_cmd(&mut s, pid, "game") else {
+        let _ = s.finish();
+        return false;
+    };
+    complete_backend_pending(&mut s, pid, leg2, v);
+    s.clear_fx();
+    s.feed(Event::LegBatch {
+        player: pid,
+        leg: leg2,
+        batch: wrap_one(make_start_game(10, 30), Some(comp)),
+    });
+
+    s.advance(1_000);
+    s.feed(Event::ClientBatch {
+        player: pid,
+        batch: wrap_one(encode::encode_client_cache_status(v, true).into_vec(), Some(comp)),
+    });
+    s.clear_fx();
+    s.advance(14_000);
+    s.tick();
+    let warned = count_warn_logs(s.fx.as_slice(), LoggerName::TransitionSessionHandler) == 1;
+    let closed_cur = has_close_leg(s.fx.as_slice(), leg2);
+    let failover_ok = match find_open_leg(s.fx.as_slice()) {
+        Some((_, tgt, _)) => tgt.name.as_str() == "lobby",
+        None => false,
+    };
+    let _ = s.finish();
+    warned && closed_cur && failover_ok
+}
+
+pub fn r12_resource_pack_mismatch_on_switch() -> bool {
+    let Some((csk, cvk)) = key_from(CLIENT_P384_D) else {
+        return false;
+    };
+    let v = ProtocolVersion::V2259;
+    let comp = default_comp();
+    let Some(mut s) = Script::new(parse_cfg(TWO_SERVER_CONFIG), false) else {
+        return false;
+    };
+    let Some((pid, leg1, _)) = login_offline_player(&mut s, 1, v, &csk, &cvk, "Packs") else {
+        let _ = s.finish();
+        return false;
+    };
+    complete_backend_pending(&mut s, pid, leg1, v);
+    s.feed(Event::LegBatch {
+        player: pid,
+        leg: leg1,
+        batch: wrap_one(make_rp_info(1), Some(comp)),
+    });
+    s.feed(Event::LegBatch {
+        player: pid,
+        leg: leg1,
+        batch: wrap_one(make_start_game(1, 2), Some(comp)),
+    });
+
+    let Some(leg2) = start_switch_via_cmd(&mut s, pid, "game") else {
+        let _ = s.finish();
+        return false;
+    };
+    complete_backend_pending(&mut s, pid, leg2, v);
+
+    s.clear_fx();
+    s.feed(Event::LegBatch {
+        player: pid,
+        leg: leg2,
+        batch: wrap_one(make_rp_info(2), Some(comp)),
+    });
+    let closed_next = has_close_leg(s.fx.as_slice(), leg2);
+    let cframes = collect_client_frames(s.fx.as_slice(), pid, Some(comp));
+    let fade_in = frames_contain_id(v, cframes.as_slice(), ids::CAMERA_INSTRUCTION_PACKET);
+    let text_ok = frames_contain_id(v, cframes.as_slice(), ids::TEXT_PACKET)
+        && frames_contain_substring(cframes.as_slice(), "it needs other resource packs");
+    let _ = decode_frames;
+    let _ = s.finish();
+    closed_next && fade_in && text_ok
+}

@@ -1,0 +1,47 @@
+#![targets("x86_64-linux")]
+#![total]
+
+pub mod classify;
+pub mod commands_inject;
+pub mod domain;
+pub mod encode;
+pub mod plugin_msg;
+pub mod raw;
+pub mod rewrite;
+pub mod view_map;
+
+pub use classify::{FramePlan, plan_frame, plan_frame_slice};
+pub use commands_inject::{
+    CMD_PERM_ALL, CMD_PERM_ENDGATE_DUMP, CMD_PERM_ENDGATE_INFO, CMD_PERM_ENDGATE_MASK,
+    CMD_PERM_ENDGATE_PLUGINS, CMD_PERM_ENDGATE_RELOAD, CMD_PERM_GLIST, CMD_PERM_SEND,
+    CMD_PERM_SERVER, InjectSpec, PluginCommandDecl, PluginCommandOverload, PluginCommandParam,
+    inject, inject_with_mask,
+};
+pub use domain::{
+    ActorLinkRef, BlockPos, BossBarEvent, BossBarOp, CameraFade, ChunkRadius, ChunkRef,
+    Clientbound, CompressionAlgo, ContainerRef, DisconnectInfo, LoginRequest, MobEffectEvent,
+    NetworkSettings, PlayStatusCode, PlayerActionKind, PlayerListDelta, PublisherUpdate,
+    ResourcePackChunkReq, ResourcePackRef, ResourcePackResponseKind, ResourcePackStackView,
+    RespawnInfo, RespawnStateCode, ScoreEntry, ServerHandshake, Serverbound, ShapeChange,
+    SpawnUpdate, StartGameView, TextMessage, TransferInfo, Vec3f,
+};
+pub use encode::{
+    PackInfoEntry, normalize_experiments_enabled, splice_command_request,
+    splice_resource_pack_stack,
+};
+pub use endgate_protocol_gen::consts;
+pub use endgate_protocol_gen::ids;
+pub use endgate_protocol_gen::{
+    Commands, ID_MASK, PacketClass, ProtocolVersion, ascii_lower_byte, classify, eq_ascii_ci,
+    read_commands, read_request_network_settings, write_commands,
+};
+pub use endgate_wire::{
+    ActorRuntimeID, ActorUniqueID, BStr, Bytes, EntityMap, Error, ErrorKind, Result, Uuid,
+};
+pub use plugin_msg::{
+    MAX_PLUGIN_CHANNEL_LEN, MAX_PLUGIN_DATA_LEN, PLUGIN_MESSAGE_PACKET_ID, PLUGIN_REGISTER_CHANNEL,
+    decode_plugin_message_frame, encode_plugin_message_frame,
+};
+pub use raw::{RawPacket, parse_preversion};
+pub use rewrite::{RewriteOutcome, first_join_start_game, rewrite_frame};
+pub use view_map::{clientbound, serverbound};

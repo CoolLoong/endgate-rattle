@@ -1,0 +1,88 @@
+--- a/src/endgate/network/version.h
++++ b/src/endgate/network/version.h
+@@ -34,6 +34,7 @@
+     ProtocolVersion{2169, "1.26.45"},
+     ProtocolVersion{2193, "1.26.50"},
+     ProtocolVersion{2225, "1.26.60"},
++    ProtocolVersion{2259, "1.26.70"},
+ };
+ 
+ inline constexpr ProtocolVersion MINIMUM_VERSION = SUPPORTED_VERSIONS.front();
+--- a/src/endgate/command/injector.cpp
++++ b/src/endgate/command/injector.cpp
+@@ -40,11 +40,12 @@
+ 
+ const HardNonTerminals &hardNonTerminals(int protocol)
+ {
+-    static constexpr std::array<std::pair<int, HardNonTerminals>, 4> table{{
++    static constexpr std::array<std::pair<int, HardNonTerminals>, 5> table{{
+         {2168, {.id = 0x100038, .message_root = 0x100044}},
+         {2169, {.id = 0x100038, .message_root = 0x100044}},
+         {2193, {.id = 0x100038, .message_root = 0x100044}},
+         {2225, {.id = 0x100038, .message_root = 0x100044}},
++        {2259, {.id = 0x100038, .message_root = 0x100044}},
+     }};
+     const auto *const end = table.data() + table.size();
+     const auto *const found = std::ranges::find(table.data(), end, protocol, &std::pair<int, HardNonTerminals>::first);
+--- a/src/endgate/connection/player.cpp
++++ b/src/endgate/connection/player.cpp
+@@ -695,12 +695,15 @@
+ 
+ static_assert(std::is_same_v<PacketTypes<bp::MinecraftPacketIds::StartGame>,
+                              TypeList<bp::StartGamePacket_<MINIMUM_VERSION.getProtocol()>,
++                                      bp::StartGamePacket_<2225>,
+                                       bp::StartGamePacket_<MAXIMUM_VERSION.getProtocol()>>>,
+               "a supported version's StartGame has a type handleBackendStartGame isn't instantiated for");
+ 
+ template void ClientPlaySessionHandler::handleBackendStartGame(
+     const bp::StartGamePacket_<MINIMUM_VERSION.getProtocol()> &start_game, ServerConnection &destination);
+ template void ClientPlaySessionHandler::handleBackendStartGame(
++    const bp::StartGamePacket_<2225> &start_game, ServerConnection &destination);
++template void ClientPlaySessionHandler::handleBackendStartGame(
+     const bp::StartGamePacket_<MAXIMUM_VERSION.getProtocol()> &start_game, ServerConnection &destination);
+ 
+ template <typename Packet>
+@@ -722,6 +725,8 @@
+ 
+ template std::optional<std::string_view> ClientPlaySessionHandler::findIncompatibility(
+     const bp::StartGamePacket_<MINIMUM_VERSION.getProtocol()> &start_game) const;
++template std::optional<std::string_view> ClientPlaySessionHandler::findIncompatibility(
++    const bp::StartGamePacket_<2225> &start_game) const;
+ template std::optional<std::string_view> ClientPlaySessionHandler::findIncompatibility(
+     const bp::StartGamePacket_<MAXIMUM_VERSION.getProtocol()> &start_game) const;
+ 
+--- a/src/endgate/connection/backend.h
++++ b/src/endgate/connection/backend.h
+@@ -154,7 +154,13 @@
+     }
+ 
+     void connected() override;
+-    bool handleEach(const bp::NetworkSettingsPacket_<MAXIMUM_VERSION.getProtocol()> &packet);
++    template <typename Packet>
++        requires IsPacket<Packet, bp::MinecraftPacketIds::NetworkSettings>
++    bool handleEach(const Packet &packet)
++    {
++        return handleNetworkSettings(packet.compression_threshold, packet.compression_algorithm);
++    }
++    bool handleNetworkSettings(std::uint16_t compression_threshold, PacketCompressionAlgorithm compression_algorithm);
+     bool handleEach(const bp::ServerToClientHandshakePacket &packet);
+     bool handleEach(const bp::PlayStatusPacket &packet);
+ 
+--- a/src/endgate/connection/backend.cpp
++++ b/src/endgate/connection/backend.cpp
+@@ -546,12 +546,13 @@
+     backend->write(bp::RequestNetworkSettingsPacket{.client_network_version = version.getProtocol()});
+ }
+ 
+-bool LoginSessionHandler::handleEach(const bp::NetworkSettingsPacket_<MAXIMUM_VERSION.getProtocol()> &packet)
++bool LoginSessionHandler::handleNetworkSettings(std::uint16_t compression_threshold,
++                                                PacketCompressionAlgorithm compression_algorithm)
+ {
+     constexpr std::chrono::hours token_lifetime{1};
+ 
+     auto *const backend = server_connection_->getConnection();
+-    backend->setCompressionThreshold(packet.compression_threshold, packet.compression_algorithm);
++    backend->setCompressionThreshold(compression_threshold, compression_algorithm);
+ 
+     const auto &identity = *backend->getEndpoint().getOfferIdentity();
+     auto *const key = identity.getKey();

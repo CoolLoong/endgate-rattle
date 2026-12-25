@@ -1,0 +1,15 @@
+load("//bazel:defs.bzl", "endgate_test")
+
+endgate_test(
+    name = "kernel_replay_tests",
+    size = "medium",
+    deps = [
+        "//crates/endgate_auth",
+        "//crates/endgate_crypto",
+        "//crates/endgate_formats",
+        "//crates/endgate_kernel",
+        "//crates/endgate_protocol",
+        "//crates/endgate_session",
+        "//crates/endgate_wire",
+    ],
+)

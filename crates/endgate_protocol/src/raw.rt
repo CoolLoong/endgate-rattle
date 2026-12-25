@@ -1,0 +1,107 @@
+use endgate_protocol_gen::{ID_MASK, ProtocolVersion};
+use endgate_wire::{Bytes, Reader, Result, Writer};
+
+ghost { from Rattle.endgate_wire.specs use decode_uvarint32, encode_uvarint32 };
+
+pub fn parse_preversion(frame: Bytes) -> Result<(u32, Bytes)>
+    ensures {
+        elim result [
+          | Ok p ↦
+              (hdr_len : ℕ)
+              × (decode_uvarint32 frame ≡ Some (p.0, hdr_len))
+              × (p.1 ≡ drop hdr_len frame)
+          | Err _ ↦ decode_uvarint32 frame ≡ None
+        ]
+    }
+{
+    let mut r = Reader::new(&frame);
+    let header = r.uvarint32()?;
+    let body = frame.slice_from(r.position());
+    Ok((header, body))
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct RawPacket {
+    version: ProtocolVersion,
+    header: u32,
+    frame: Bytes,
+    body: Bytes,
+}
+
+impl RawPacket {
+    pub fn parse(version: ProtocolVersion, frame: Bytes) -> Result<RawPacket>
+        ensures {
+            elim result [
+              | Ok pkt ↦
+                  (pkt.version ≡ version)
+                  × (pkt.frame ≡ frame)
+                  × ((hdr_len : ℕ)
+                      × (decode_uvarint32 frame ≡ Some (pkt.header, hdr_len))
+                      × (pkt.body ≡ drop hdr_len frame))
+              | Err _ ↦ decode_uvarint32 frame ≡ None
+            ]
+        }
+    {
+        let mut r = Reader::new(&frame);
+        let header = r.uvarint32()?;
+        let body = frame.slice_from(r.position());
+        Ok(RawPacket {
+            version,
+            header,
+            frame,
+            body,
+        })
+    }
+
+    pub fn from_id_and_body(version: ProtocolVersion, id: u32, body: &[u8]) -> RawPacket
+        ensures {
+            (result.version ≡ version)
+            × (result.header ≡ id % 1024)
+            × (result.body ≡ body.now)
+            × (result.frame ≡ encode_uvarint32 (id % 1024) ++ body.now)
+        }
+    {
+        let header = id & ID_MASK;
+        let mut w = Writer::with_capacity(body.len().saturating_add(5));
+        w.uvarint32(header);
+        w.put_slice(body);
+        let frame = w.into_bytes();
+        let body_bytes = Bytes::copy_from_slice(body);
+        RawPacket {
+            version,
+            header,
+            frame,
+            body: body_bytes,
+        }
+    }
+
+    pub const fn version(&self) -> ProtocolVersion
+        ensures { result ≡ self.now.version }
+    {
+        self.version
+    }
+
+    pub const fn header(&self) -> u32
+        ensures { result ≡ self.now.header }
+    {
+        self.header
+    }
+
+    pub const fn id(&self) -> u32
+        ensures { result ≡ self.now.header % 1024 }
+    {
+        self.header & ID_MASK
+    }
+
+    pub fn frame(&self) -> &Bytes
+        ensures { result.now ≡ self.now.frame }
+    {
+        &self.frame
+    }
+
+    pub fn body(&self) -> &Bytes
+        ensures { result.now ≡ self.now.body }
+    {
+        &self.body
+    }
+}

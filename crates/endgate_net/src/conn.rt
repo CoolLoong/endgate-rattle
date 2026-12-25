@@ -1,0 +1,1793 @@
+use crate::cert::{DtlsCert, generate_libwebrtc_cert};
+use crate::dtls::{DtlsEngine, DtlsRole, DtlsState, InPlaceOpen, is_dtls};
+use crate::frame::{MAX_PACKET, Reassembler};
+use crate::identity::{
+    Identity, identity_line_for_fingerprint, insert_session_line, server_identity, verify_answer,
+};
+use crate::sdp::{
+    SdpSetup, build_vanilla_sdp, build_vanilla_sdp_candidates, ice_credentials_from_seed, parse_sdp,
+};
+use crate::sctp::{
+    SCTP_CWND_MAX, SctpEngine, SctpEvent, SctpRole, SctpState, SctpStats, SendFramedResult,
+};
+use crate::stun::{
+    build_binding_request, build_binding_response, is_stun, request_ufrag, verify_binding_request,
+    verify_binding_response,
+};
+use endgate_crypto::{P384SigningKey, P384VerifyingKey};
+use std::collections::{HashMap, VecDeque};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+const DEFAULT_MAX_MESSAGE: usize = 65536;
+const MAX_FRAME: usize = 128 * 1024;
+const STUN_RETRY_MS: u64 = 150;
+const MAX_INBOUND_MESSAGES: usize = 4096;
+const MAX_SCTP_TX_PER_DRIVE: usize = 64;
+const MAX_DTLS_TX_PER_DRIVE: usize = 256;
+const MAX_APP_PER_DRIVE: usize = 256;
+const MAX_SCTP_EVENTS_PER_DRIVE: usize = 256;
+const MAX_UNSENT_PER_DRIVE: usize = 64;
+const MAX_SCTP_BUFFERED_ADMIT: usize = SCTP_CWND_MAX + 128 * 1024;
+const MAX_CONN_BUFFERED: usize = 4 * 1024 * 1024;
+const MAX_HOST_PUMP_TX: usize = 1024;
+const MAX_HOST_PUMP_EVENTS: usize = 32;
+const MAX_HOST_PUMP_MESSAGES: usize = 1024;
+const MAX_PENDING_DTLS_DGRAMS: usize = 16;
+const MAX_PEER_ADDRS: usize = 8;
+
+const CERT_CACHE_TTL_SECS: u64 = 86400;
+const ID_LINE_CACHE_TTL_SECS: u64 = 30;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConnError {
+    EntropyFailed,
+    SdpInvalid,
+    IdentityFailed,
+    AlreadyAccepted,
+    HostFull,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConnEvent {
+    Open,
+    Closed,
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct Transmit {
+    pub source: SocketAddr,
+    pub destination: SocketAddr,
+    pub contents: Vec<u8>,
+}
+
+#[derive(Clone, Drop)]
+pub struct Connection {
+    is_offerer: bool,
+    dual_stack: bool,
+    host: SocketAddr,
+    remote: Option<SocketAddr>,
+    remote_candidates: Vec<SocketAddr>,
+    local_ufrag: String,
+    local_pwd: String,
+    remote_ufrag: String,
+    remote_pwd: String,
+    stun_tx_id: [u8; 12],
+    tie_breaker: u64,
+    ice_ready: bool,
+    ice_check_at_ms: Option<u64>,
+    server_key: Option<P384VerifyingKey>,
+    identityless_host_ok: bool,
+    dtls: Option<DtlsEngine>,
+    pending_dtls: Option<(DtlsCert, [u8; 64])>,
+    dtls_started: bool,
+    sctp: SctpEngine,
+    sctp_started: bool,
+    open: bool,
+    closed: bool,
+    max_message: usize,
+    reassembler: Reassembler,
+    unsent: VecDeque<Vec<u8>>,
+    unsent_bytes: usize,
+    transmits: VecDeque<Transmit>,
+    messages: VecDeque<Vec<u8>>,
+    messages_bytes: usize,
+    events: VecDeque<ConnEvent>,
+}
+
+fn same_ip_family(a: SocketAddr, b: SocketAddr) -> bool {
+    match (a.ip(), b.ip()) {
+        (IpAddr::V4(_), IpAddr::V4(_)) => true,
+        (IpAddr::V6(_), IpAddr::V6(_)) => true,
+        _ => false,
+    }
+}
+
+fn pick_initial_remote(
+    candidates: &[SocketAddr],
+    host: SocketAddr,
+    dual_stack: bool,
+) -> Option<SocketAddr> {
+    let mut i: usize = 0;
+    'pir_l: while i < candidates.len() {
+        if dual_stack || same_ip_family(host, candidates[i]) {
+            return Some(candidates[i]);
+        }
+        i += 1;
+    }
+    if candidates.is_empty() {
+        None
+    } else {
+        Some(candidates[0])
+    }
+}
+
+fn addr_key(addr: SocketAddr) -> [u8; 19] {
+    let mut out = [0u8; 19];
+    let pb = addr.port().to_be_bytes();
+    match addr.ip() {
+        IpAddr::V4(v4) => {
+            out[0] = 4;
+            let o = v4.octets();
+            out[1] = o[0];
+            out[2] = o[1];
+            out[3] = o[2];
+            out[4] = o[3];
+        }
+        IpAddr::V6(v6) => {
+            out[0] = 6;
+            let o = v6.octets();
+            out[1..17].copy_from_slice(&o);
+        }
+    }
+    out[17] = pb[0];
+    out[18] = pb[1];
+    out
+}
+
+fn u64_from_le(b: &[u8]) -> u64 {
+    if b.len() < 8 {
+        return 1;
+    }
+    (b[0] as u64)
+        | ((b[1] as u64) << 8)
+        | ((b[2] as u64) << 16)
+        | ((b[3] as u64) << 24)
+        | ((b[4] as u64) << 32)
+        | ((b[5] as u64) << 40)
+        | ((b[6] as u64) << 48)
+        | ((b[7] as u64) << 56)
+}
+
+fn u32_from_le(b: &[u8]) -> u32 {
+    if b.len() < 4 {
+        return 1;
+    }
+    (b[0] as u32)
+        | ((b[1] as u32) << 8)
+        | ((b[2] as u32) << 16)
+        | ((b[3] as u32) << 24)
+}
+
+fn cert_from_entropy(entropy: &[u8; 160], now_unix_secs: u64) -> Result<DtlsCert, ConnError> {
+    let mut cert_key = [0u8; 32];
+    cert_key.copy_from_slice(&entropy[0..32]);
+    let mut cert_ser = [0u8; 8];
+    cert_ser.copy_from_slice(&entropy[32..40]);
+    let Some(cert) = generate_libwebrtc_cert(&cert_key, &cert_ser, now_unix_secs) else {
+        return Err(ConnError::EntropyFailed);
+    };
+    Ok(cert)
+}
+
+fn server_id_line(
+    key: &P384SigningKey,
+    cert: &DtlsCert,
+    now_unix_secs: u64,
+) -> Result<String, ConnError> {
+    let now_i64 = if now_unix_secs <= (i64::MAX as u64) {
+        now_unix_secs as i64
+    } else {
+        i64::MAX
+    };
+    let Some(srv_id) = server_identity(key, now_i64) else {
+        return Err(ConnError::IdentityFailed);
+    };
+    let Some(line) = identity_line_for_fingerprint(cert.fingerprint_line.as_str(), &srv_id) else {
+        return Err(ConnError::IdentityFailed);
+    };
+    Ok(line)
+}
+
+impl Connection {
+    pub fn offer_with_cert(
+        local: SocketAddr,
+        cert: DtlsCert,
+        id_line: &str,
+        entropy: &[u8; 160],
+    ) -> Result<(Connection, String), ConnError> {
+        let mut ice_seed = [0u8; 28];
+        ice_seed.copy_from_slice(&entropy[40..68]);
+        let (local_ufrag, local_pwd) = ice_credentials_from_seed(&ice_seed);
+
+        let mut dtls_ent = [0u8; 64];
+        dtls_ent.copy_from_slice(&entropy[68..132]);
+        let mut stun_tx_id = [0u8; 12];
+        stun_tx_id.copy_from_slice(&entropy[132..144]);
+        let sess_id = u64_from_le(&entropy[144..152]);
+        let foundation = u32_from_le(&entropy[152..156]);
+        let vtag = u32_from_le(&entropy[156..160]);
+        let tsn = u32_from_le(&entropy[132..136]);
+
+        let raw_sdp = build_vanilla_sdp(
+            sess_id,
+            local_ufrag.as_str(),
+            local_pwd.as_str(),
+            cert.fingerprint_line.as_str(),
+            SdpSetup::Actpass,
+            Some(local),
+            foundation,
+        );
+        let sdp = insert_session_line(raw_sdp.as_str(), id_line);
+
+        let sctp = SctpEngine::new_for_connection(SctpRole::Server, true, vtag, tsn);
+
+        let conn = Connection {
+            is_offerer: true,
+            dual_stack: false,
+            host: local,
+            remote: None,
+            remote_candidates: Vec::new(),
+            local_ufrag,
+            local_pwd,
+            remote_ufrag: String::new(),
+            remote_pwd: String::new(),
+            stun_tx_id,
+            tie_breaker: sess_id,
+            ice_ready: false,
+            ice_check_at_ms: None,
+            server_key: None,
+            identityless_host_ok: false,
+            dtls: None,
+            pending_dtls: Some((cert, dtls_ent)),
+            dtls_started: false,
+            sctp,
+            sctp_started: false,
+            open: false,
+            closed: false,
+            max_message: DEFAULT_MAX_MESSAGE,
+            reassembler: Reassembler::new(),
+            unsent: VecDeque::new(),
+            unsent_bytes: 0,
+            transmits: VecDeque::new(),
+            messages: VecDeque::new(),
+            messages_bytes: 0,
+            events: VecDeque::new(),
+        };
+        Ok((conn, sdp))
+    }
+
+    pub fn offer(
+        local: SocketAddr,
+        identity: &Identity,
+        entropy: &[u8; 160],
+        now_unix_secs: u64,
+    ) -> Result<(Connection, String), ConnError> {
+        let cert = cert_from_entropy(entropy, now_unix_secs)?;
+        let Some(id_line) = identity_line_for_fingerprint(cert.fingerprint_line.as_str(), identity) else {
+            return Err(ConnError::IdentityFailed);
+        };
+        Connection::offer_with_cert(local, cert, id_line.as_str(), entropy)
+    }
+
+    pub fn answer_with_cert_candidates(
+        offer_sdp: &str,
+        local_candidates: &[SocketAddr],
+        dual_stack: bool,
+        cert: DtlsCert,
+        id_line: &str,
+        entropy: &[u8; 160],
+        now_ms: u64,
+    ) -> Result<(Connection, String), ConnError> {
+        let Ok(parsed) = parse_sdp(offer_sdp) else {
+            return Err(ConnError::SdpInvalid);
+        };
+        let mut ice_seed = [0u8; 28];
+        ice_seed.copy_from_slice(&entropy[40..68]);
+        let (local_ufrag, local_pwd) = ice_credentials_from_seed(&ice_seed);
+
+        let mut dtls_ent = [0u8; 64];
+        dtls_ent.copy_from_slice(&entropy[68..132]);
+        let mut stun_tx_id = [0u8; 12];
+        stun_tx_id.copy_from_slice(&entropy[132..144]);
+        let sess_id = u64_from_le(&entropy[144..152]);
+        let foundation = u32_from_le(&entropy[152..156]);
+        let vtag = u32_from_le(&entropy[156..160]);
+        let tsn = u32_from_le(&entropy[132..136]);
+
+        let dtls_role = match parsed.setup {
+            SdpSetup::Active => DtlsRole::Server,
+            SdpSetup::Passive | SdpSetup::Actpass => DtlsRole::Client,
+        };
+        let answer_setup = match dtls_role {
+            DtlsRole::Client => SdpSetup::Active,
+            DtlsRole::Server => SdpSetup::Passive,
+        };
+
+        let raw_sdp = build_vanilla_sdp_candidates(
+            sess_id,
+            local_ufrag.as_str(),
+            local_pwd.as_str(),
+            cert.fingerprint_line.as_str(),
+            answer_setup,
+            local_candidates,
+            foundation,
+        );
+        let sdp = insert_session_line(raw_sdp.as_str(), id_line);
+
+        let Some(dtls) = DtlsEngine::new(dtls_role, cert, parsed.fingerprint, &dtls_ent) else {
+            return Err(ConnError::EntropyFailed);
+        };
+        let sctp_role = match dtls_role {
+            DtlsRole::Client => SctpRole::Client,
+            DtlsRole::Server => SctpRole::Server,
+        };
+        let sctp = SctpEngine::new_for_connection(sctp_role, false, vtag, tsn);
+        let host = if local_candidates.is_empty() {
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)), 0)
+        } else {
+            local_candidates[0]
+        };
+        let remote = pick_initial_remote(parsed.candidates.as_slice(), host, dual_stack);
+        let max_message = match parsed.max_message_size {
+            Some(0) => MAX_FRAME,
+            Some(sz) => sz,
+            None => DEFAULT_MAX_MESSAGE,
+        };
+
+        let mut conn = Connection {
+            is_offerer: false,
+            dual_stack,
+            host,
+            remote,
+            remote_candidates: parsed.candidates,
+            local_ufrag,
+            local_pwd,
+            remote_ufrag: parsed.ice_ufrag,
+            remote_pwd: parsed.ice_pwd,
+            stun_tx_id,
+            tie_breaker: sess_id,
+            ice_ready: false,
+            ice_check_at_ms: Some(now_ms),
+            server_key: None,
+            identityless_host_ok: false,
+            dtls: Some(dtls),
+            pending_dtls: None,
+            dtls_started: false,
+            sctp,
+            sctp_started: false,
+            open: false,
+            closed: false,
+            max_message,
+            reassembler: Reassembler::new(),
+            unsent: VecDeque::new(),
+            unsent_bytes: 0,
+            transmits: VecDeque::new(),
+            messages: VecDeque::new(),
+            messages_bytes: 0,
+            events: VecDeque::new(),
+        };
+        conn.drive(now_ms);
+        Ok((conn, sdp))
+    }
+
+    pub fn answer_with_cert(
+        offer_sdp: &str,
+        local: SocketAddr,
+        cert: DtlsCert,
+        id_line: &str,
+        entropy: &[u8; 160],
+        now_ms: u64,
+    ) -> Result<(Connection, String), ConnError> {
+        let one = [local];
+        Connection::answer_with_cert_candidates(
+            offer_sdp, &one, false, cert, id_line, entropy, now_ms,
+        )
+    }
+
+    pub fn answer(
+        offer_sdp: &str,
+        local: SocketAddr,
+        server_key: &P384SigningKey,
+        entropy: &[u8; 160],
+        now_unix_secs: u64,
+        now_ms: u64,
+    ) -> Result<(Connection, String), ConnError> {
+        let cert = cert_from_entropy(entropy, now_unix_secs)?;
+        let id_line = server_id_line(server_key, &cert, now_unix_secs)?;
+        Connection::answer_with_cert(offer_sdp, local, cert, id_line.as_str(), entropy, now_ms)
+    }
+
+    pub fn allow_identityless_host(&mut self) {
+        self.identityless_host_ok = true;
+    }
+
+    pub fn local_ufrag(&self) -> &str {
+        self.local_ufrag.as_str()
+    }
+
+    pub fn remote_addr(&self) -> Option<SocketAddr> {
+        self.remote
+    }
+
+    pub fn server_key(&self) -> Option<P384VerifyingKey> {
+        self.server_key
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    pub fn sctp_stats(&self) -> SctpStats {
+        self.sctp.stats()
+    }
+
+    pub fn unsent_len(&self) -> usize {
+        self.unsent.len()
+    }
+
+    pub fn messages_len(&self) -> usize {
+        self.messages.len()
+    }
+
+    pub fn is_dtls_established(&self) -> bool {
+        match self.dtls {
+            Some(ref d) => d.is_established(),
+            None => false,
+        }
+    }
+
+    pub fn needs_dtls_handshake_offload(&self, data: &[u8]) -> bool {
+        !self.closed && is_dtls(data) && !self.is_dtls_established()
+    }
+
+    pub fn has_pending_work(&self) -> bool {
+        !self.transmits.is_empty()
+            || !self.events.is_empty()
+            || !self.messages.is_empty()
+            || self.sctp.has_pending_tx()
+            || self.sctp.has_pending_events()
+            || (self.open
+                && !self.unsent.is_empty()
+                && self.sctp.buffered_bytes() < MAX_SCTP_BUFFERED_ADMIT)
+    }
+
+    pub fn accept_answer(
+        &mut self,
+        answer_sdp: &str,
+        now_unix_secs: i64,
+        now_ms: u64,
+    ) -> Result<(), ConnError> {
+        if !self.remote_ufrag.is_empty() {
+            return Err(ConnError::AlreadyAccepted);
+        }
+        let Ok(parsed) = parse_sdp(answer_sdp) else {
+            return Err(ConnError::SdpInvalid);
+        };
+        if parsed.has_identity || !self.identityless_host_ok {
+            let Ok(vk) = verify_answer(answer_sdp, now_unix_secs) else {
+                return Err(ConnError::IdentityFailed);
+            };
+            self.server_key = Some(vk);
+        }
+        self.remote_ufrag = parsed.ice_ufrag;
+        self.remote_pwd = parsed.ice_pwd;
+        if let Some(sz) = parsed.max_message_size {
+            self.max_message = if sz == 0 { MAX_FRAME } else { sz };
+        }
+        self.remote_candidates = parsed.candidates;
+        self.remote = pick_initial_remote(
+            self.remote_candidates.as_slice(),
+            self.host,
+            self.dual_stack,
+        );
+        let dtls_role = if parsed.setup == SdpSetup::Passive {
+            self.sctp.set_role(SctpRole::Client);
+            DtlsRole::Client
+        } else {
+            DtlsRole::Server
+        };
+        let Some((cert, dtls_ent)) = self.pending_dtls.take() else {
+            return Err(ConnError::AlreadyAccepted);
+        };
+        let Some(dtls) = DtlsEngine::new(dtls_role, cert, parsed.fingerprint, &dtls_ent) else {
+            return Err(ConnError::EntropyFailed);
+        };
+        self.dtls = Some(dtls);
+        self.send_stun_check(now_ms);
+        self.drive(now_ms);
+        Ok(())
+    }
+
+    pub fn accepts_stun(&self, data: &[u8]) -> bool {
+        verify_binding_request(
+            data,
+            self.local_ufrag.as_str(),
+            self.remote_ufrag.as_str(),
+            self.local_pwd.as_str(),
+        )
+        .is_some()
+    }
+
+    pub fn accepts_stun_response(&self, data: &[u8]) -> bool {
+        verify_binding_response(data, &self.stun_tx_id, self.remote_pwd.as_str()).is_some()
+    }
+
+    pub fn enqueue_send(&mut self, msg: Vec<u8>) {
+        if self.closed {
+            return;
+        }
+        let used = self.unsent_bytes.saturating_add(self.sctp.buffered_bytes());
+        if used > MAX_CONN_BUFFERED || msg.len() > MAX_CONN_BUFFERED - used {
+            self.close();
+            return;
+        }
+        self.unsent_bytes = self.unsent_bytes.saturating_add(msg.len());
+        self.unsent.push_back(msg);
+    }
+
+    pub fn send(&mut self, msg: Vec<u8>, now_ms: u64) {
+        self.enqueue_send(msg);
+        self.drive(now_ms);
+    }
+
+    pub fn requeue_transmit(&mut self, tx: Transmit) {
+        self.transmits.push_front(tx);
+    }
+
+    pub fn close(&mut self) {
+        if self.closed {
+            return;
+        }
+        self.unsent.clear();
+        self.unsent_bytes = 0;
+        self.sctp.close();
+        self.flush_sctp_tx_in_place(0);
+        if let Some(ref mut dtls) = self.dtls {
+            dtls.close();
+        }
+        self.flush_dtls_transmits();
+        self.messages.clear();
+        self.messages_bytes = 0;
+        self.closed = true;
+        self.events.push_back(ConnEvent::Closed);
+    }
+
+    fn handle_stun(&mut self, now_ms: u64, source: SocketAddr, data: &[u8]) {
+        if let Some(req) = verify_binding_request(
+            data,
+            self.local_ufrag.as_str(),
+            self.remote_ufrag.as_str(),
+            self.local_pwd.as_str(),
+        ) {
+            self.remote = Some(source);
+            let resp = build_binding_response(&req.transaction_id, source, self.local_pwd.as_str());
+            self.transmits.push_back(Transmit {
+                source: self.host,
+                destination: source,
+                contents: resp,
+            });
+            if !self.ice_ready {
+                self.ice_ready = true;
+                self.ice_check_at_ms = None;
+                if !self.is_offerer {
+                    self.send_stun_check(now_ms);
+                }
+            }
+        } else if verify_binding_response(data, &self.stun_tx_id, self.remote_pwd.as_str()).is_some()
+        {
+            self.remote = Some(source);
+            self.ice_ready = true;
+            self.ice_check_at_ms = None;
+        }
+        self.drive(now_ms);
+    }
+
+    pub fn handle_datagram(&mut self, now_ms: u64, source: SocketAddr, data: &[u8]) {
+        if self.closed {
+            return;
+        }
+        if is_stun(data) {
+            self.handle_stun(now_ms, source, data);
+            return;
+        }
+        if is_dtls(data) {
+            let Some(ref mut dtls) = self.dtls else {
+                return;
+            };
+            if !self.ice_ready || self.remote.is_none() {
+                self.remote = Some(source);
+            }
+            if !self.dtls_started {
+                self.dtls_started = true;
+                dtls.start(now_ms);
+            }
+            if dtls.handle_datagram(data, now_ms).is_err() {
+                self.close();
+                return;
+            }
+            self.drive(now_ms);
+        }
+    }
+
+    fn handle_datagram_mut_inner(
+        &mut self,
+        now_ms: u64,
+        source: SocketAddr,
+        data: &mut [u8],
+        defer_tx: bool,
+    ) {
+        if self.closed {
+            return;
+        }
+        if is_stun(data) {
+            self.handle_stun(now_ms, source, data);
+            return;
+        }
+        if is_dtls(data) {
+            let open_res = {
+                let Some(ref mut dtls) = self.dtls else {
+                    return;
+                };
+                if !self.ice_ready || self.remote.is_none() {
+                    self.remote = Some(source);
+                }
+                if !self.dtls_started {
+                    self.dtls_started = true;
+                    dtls.start(now_ms);
+                }
+                dtls.try_open_app_in_place(data)
+            };
+            match open_res {
+                InPlaceOpen::Plaintext(a, b) => {
+                    if let Some(ref mut dtls) = self.dtls {
+                        dtls.mark_peer_app_received();
+                    }
+                    self.sctp.handle_packet_batched(&data[a..b], now_ms, true);
+                    if defer_tx && self.open {
+                        self.drive_rx_only(now_ms);
+                    } else {
+                        self.drive(now_ms);
+                    }
+                }
+                InPlaceOpen::BadTag => {}
+                InPlaceOpen::NotFastPath => {
+                    let err = match self.dtls {
+                        Some(ref mut dtls) => dtls.handle_datagram(data, now_ms).is_err(),
+                        None => false,
+                    };
+                    if err {
+                        self.close();
+                        return;
+                    }
+                    self.drive(now_ms);
+                }
+            }
+        }
+    }
+
+    pub fn handle_datagram_mut(&mut self, now_ms: u64, source: SocketAddr, data: &mut [u8]) {
+        self.handle_datagram_mut_inner(now_ms, source, data, false);
+    }
+
+    pub fn handle_datagram_mut_deferred(
+        &mut self,
+        now_ms: u64,
+        source: SocketAddr,
+        data: &mut [u8],
+    ) {
+        self.handle_datagram_mut_inner(now_ms, source, data, true);
+    }
+
+    pub fn handle_timeout(&mut self, now_ms: u64) {
+        if self.closed {
+            return;
+        }
+        if !self.ice_ready {
+            if let Some(due) = self.ice_check_at_ms {
+                if now_ms >= due {
+                    self.send_stun_check(now_ms);
+                }
+            }
+        }
+        if let Some(ref mut dtls) = self.dtls {
+            dtls.handle_timeout(now_ms);
+        }
+        self.sctp.handle_timeout(now_ms);
+        self.drive(now_ms);
+    }
+
+    pub fn poll_timeout_ms(&self) -> Option<u64> {
+        if self.closed {
+            return None;
+        }
+        let mut best: Option<u64> = self.ice_check_at_ms;
+        let dtls_to = match self.dtls {
+            Some(ref dtls) => dtls.poll_timeout_ms(),
+            None => None,
+        };
+        if let Some(t) = dtls_to {
+            best = match best {
+                Some(b) => Some(if t < b { t } else { b }),
+                None => Some(t),
+            };
+        }
+        if let Some(t) = self.sctp.poll_timeout_ms() {
+            best = match best {
+                Some(b) => Some(if t < b { t } else { b }),
+                None => Some(t),
+            };
+        }
+        best
+    }
+
+    pub fn poll_transmit(&mut self) -> Option<Transmit> {
+        self.transmits.pop_front()
+    }
+
+    pub fn poll_event(&mut self) -> Option<ConnEvent> {
+        self.events.pop_front()
+    }
+
+    pub fn poll_message(&mut self) -> Option<Vec<u8>> {
+        let Some(m) = self.messages.pop_front() else {
+            return None;
+        };
+        self.messages_bytes = self.messages_bytes.saturating_sub(m.len());
+        Some(m)
+    }
+
+    fn push_inbound_message(&mut self, msg: Vec<u8>) -> bool {
+        if self.messages.len() >= MAX_INBOUND_MESSAGES
+            || self.messages_bytes > MAX_PACKET
+            || msg.len() > MAX_PACKET - self.messages_bytes
+        {
+            self.close();
+            return false;
+        }
+        self.messages_bytes += msg.len();
+        self.messages.push_back(msg);
+        true
+    }
+
+    fn send_stun_check(&mut self, now_ms: u64) {
+        if self.remote_ufrag.is_empty() || self.remote_pwd.is_empty() {
+            return;
+        }
+        if !self.ice_ready && !self.remote_candidates.is_empty() {
+            let n = if self.remote_candidates.len() < 16 {
+                self.remote_candidates.len()
+            } else {
+                16
+            };
+            let mut sent_any = false;
+            let mut i: usize = 0;
+            'st_c: while i < n {
+                let dst = self.remote_candidates[i];
+                if self.dual_stack || same_ip_family(self.host, dst) {
+                    let check = self.stun_check_to(dst);
+                    self.transmits.push_back(check);
+                    sent_any = true;
+                }
+                i += 1;
+            }
+            if sent_any {
+                self.ice_check_at_ms = Some(now_ms.saturating_add(STUN_RETRY_MS));
+            }
+            return;
+        }
+        let Some(dst) = self.remote else {
+            return;
+        };
+        let check = self.stun_check_to(dst);
+        self.transmits.push_back(check);
+        if !self.ice_ready {
+            self.ice_check_at_ms = Some(now_ms.saturating_add(STUN_RETRY_MS));
+        }
+    }
+
+    fn stun_check_to(&self, dst: SocketAddr) -> Transmit {
+        let req = build_binding_request(
+            &self.stun_tx_id,
+            self.remote_ufrag.as_str(),
+            self.local_ufrag.as_str(),
+            self.remote_pwd.as_str(),
+            1853824767,
+            self.tie_breaker,
+            self.is_offerer,
+            self.is_offerer,
+        );
+        Transmit {
+            source: self.host,
+            destination: dst,
+            contents: req,
+        }
+    }
+
+    fn flush_sctp_tx_in_place(&mut self, now_ms: u64) {
+        let Some(dst) = self.remote else {
+            return;
+        };
+        let mut guard: usize = 0;
+        'fs_d: while guard < MAX_SCTP_TX_PER_DRIVE {
+            guard += 1;
+            let dtls_est = match self.dtls {
+                Some(ref dtls) => dtls.is_established(),
+                None => false,
+            };
+            if !dtls_est {
+                break;
+            }
+            let Some(mut pkt) = self.sctp.build_next_tx_packet(21, 16, now_ms) else {
+                break;
+            };
+            let ok = match self.dtls {
+                Some(ref mut dtls) => dtls.seal_app_record_in_place(&mut pkt).is_ok(),
+                None => false,
+            };
+            if !ok {
+                break;
+            }
+            self.transmits.push_back(Transmit {
+                source: self.host,
+                destination: dst,
+                contents: pkt,
+            });
+        }
+    }
+
+    fn flush_dtls_transmits(&mut self) {
+        let Some(dst) = self.remote else {
+            return;
+        };
+        let mut guard: usize = 0;
+        'fd_t: while guard < MAX_DTLS_TX_PER_DRIVE {
+            guard += 1;
+            let dgram_opt = match self.dtls {
+                Some(ref mut dtls) => dtls.poll_transmit(),
+                None => None,
+            };
+            let Some(dgram) = dgram_opt else {
+                break;
+            };
+            self.transmits.push_back(Transmit {
+                source: self.host,
+                destination: dst,
+                contents: dgram,
+            });
+        }
+    }
+
+    fn drive_rx_only(&mut self, now_ms: u64) {
+        let mut app_guard: usize = 0;
+        'ap_lp: while app_guard < MAX_APP_PER_DRIVE {
+            app_guard += 1;
+            let app_opt = match self.dtls {
+                Some(ref mut dtls) => dtls.poll_app_data(),
+                None => None,
+            };
+            let Some(app_pkt) = app_opt else {
+                break;
+            };
+            self.sctp.handle_packet_batched(app_pkt.as_slice(), now_ms, true);
+        }
+
+        let mut ev_guard: usize = 0;
+        'ev_lp: while ev_guard < MAX_SCTP_EVENTS_PER_DRIVE {
+            ev_guard += 1;
+            let Some(ev) = self.sctp.poll_event() else {
+                break;
+            };
+            match ev {
+                SctpEvent::ChannelsOpen => {
+                    if !self.open {
+                        self.open = true;
+                        self.events.push_back(ConnEvent::Open);
+                    }
+                }
+                SctpEvent::FramedData {
+                    reliable,
+                    remaining,
+                    payload,
+                } => {
+                    if !reliable {
+                        if !self.push_inbound_message(payload) {
+                            return;
+                        }
+                    } else {
+                        match self.reassembler.push_framed(remaining, payload) {
+                            Ok(Some(msg)) => {
+                                if !self.push_inbound_message(msg) {
+                                    return;
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(_) => {
+                                self.close();
+                                return;
+                            }
+                        }
+                    }
+                }
+                SctpEvent::Data {
+                    stream_id: _,
+                    reliable,
+                    payload,
+                } => {
+                    if !reliable {
+                        if !payload.is_empty() && payload[0] == 0 {
+                            let mut m = Vec::with_capacity(payload.len() - 1);
+                            m.extend_from_copies(&payload.as_slice()[1..payload.len()]);
+                            if !self.push_inbound_message(m) {
+                                return;
+                            }
+                        }
+                    } else {
+                        match self.reassembler.push(payload.as_slice()) {
+                            Ok(Some(msg)) => {
+                                if !self.push_inbound_message(msg) {
+                                    return;
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(_) => {
+                                self.close();
+                                return;
+                            }
+                        }
+                    }
+                }
+                SctpEvent::Closed => {
+                    self.closed = true;
+                    self.events.push_back(ConnEvent::Closed);
+                    return;
+                }
+            }
+        }
+    }
+
+    pub fn drive(&mut self, now_ms: u64) {
+        if self.closed {
+            return;
+        }
+        if self.ice_ready && !self.dtls_started {
+            if let Some(ref mut dtls) = self.dtls {
+                self.dtls_started = true;
+                dtls.start(now_ms);
+            }
+        }
+        let dtls_est = match self.dtls {
+            Some(ref dtls) => dtls.is_established(),
+            None => false,
+        };
+        if dtls_est && !self.sctp_started {
+            self.sctp_started = true;
+            self.sctp.start(now_ms);
+        }
+
+        self.drive_rx_only(now_ms);
+        if self.closed {
+            return;
+        }
+
+        if self.open {
+            let max_chunk = if self.max_message == 0 || self.max_message > MAX_FRAME {
+                MAX_FRAME
+            } else {
+                self.max_message
+            };
+            let mut u_guard: usize = 0;
+            'us_lp: while !self.unsent.is_empty()
+                && u_guard < MAX_UNSENT_PER_DRIVE
+                && self.sctp.buffered_bytes() < MAX_SCTP_BUFFERED_ADMIT
+            {
+                u_guard += 1;
+                let Some(msg) = self.unsent.pop_front() else {
+                    break;
+                };
+                let mlen = msg.len();
+                self.unsent_bytes = self.unsent_bytes.saturating_sub(mlen);
+                match self.sctp.send_reliable_framed_msg(msg, max_chunk, now_ms) {
+                    SendFramedResult::Queued => {}
+                    SendFramedResult::Backpressure(back) => {
+                        self.unsent_bytes = self.unsent_bytes.saturating_add(back.len());
+                        self.unsent.push_front(back);
+                        break;
+                    }
+                    SendFramedResult::Error(_) => {
+                        self.close();
+                        return;
+                    }
+                }
+            }
+        }
+
+        self.flush_sctp_tx_in_place(now_ms);
+        self.flush_dtls_transmits();
+
+        let dtls_closed = match self.dtls {
+            Some(ref dtls) => dtls.state() == DtlsState::Closed,
+            None => false,
+        };
+        if dtls_closed || self.sctp.state() == SctpState::Closed {
+            if !self.closed {
+                self.closed = true;
+                self.events.push_back(ConnEvent::Closed);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PeerId(pub u64);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostConfig {
+    pub max_opening: usize,
+    pub handshake_timeout_ms: u64,
+}
+
+impl HostConfig {
+    pub const fn default_config() -> HostConfig {
+        HostConfig {
+            max_opening: 1024,
+            handshake_timeout_ms: 15000,
+        }
+    }
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub enum HostEvent {
+    Open(PeerId),
+    Message(PeerId, Vec<u8>),
+    Closed(PeerId),
+}
+
+#[derive(Drop)]
+pub enum HostDatagramAction {
+    NotFound,
+    Handled,
+    OffloadDtls {
+        peer: PeerId,
+        conn: Connection,
+        source: SocketAddr,
+        data: Vec<u8>,
+    },
+}
+
+#[derive(Drop)]
+struct HostPeer {
+    id: PeerId,
+    local_ufrag: String,
+    conn: Option<Connection>,
+    addrs: Vec<SocketAddr>,
+    addr_keys: Vec<[u8; 19]>,
+    open_by_ms: Option<u64>,
+    pending_dgrams: VecDeque<(SocketAddr, Vec<u8>)>,
+    close_when_returned: bool,
+    dirty: bool,
+}
+
+#[derive(Drop)]
+pub struct Host {
+    key: P384SigningKey,
+    config: HostConfig,
+    peers: Vec<Option<HostPeer>>,
+    free_slots: Vec<usize>,
+    dirty_peers: Vec<usize>,
+    active_count: usize,
+    opening_count: usize,
+    addr_map: HashMap<[u8; 19], usize>,
+    id_map: HashMap<u64, usize>,
+    ufrag_map: HashMap<String, usize>,
+    next_id: u64,
+    id_step: u64,
+    transmits: VecDeque<(SocketAddr, Vec<u8>)>,
+    events: VecDeque<HostEvent>,
+    cached_cert: Option<(DtlsCert, u64)>,
+    cached_id_line: Option<(String, u64)>,
+    last_closed_stats: Option<(PeerId, SctpStats, usize, usize)>,
+}
+
+impl Host {
+    pub fn new(key: P384SigningKey, config: HostConfig) -> Host {
+        Host::new_strided(key, config, 1, 1)
+    }
+
+    pub fn new_strided(
+        key: P384SigningKey,
+        config: HostConfig,
+        first_id: u64,
+        id_step: u64,
+    ) -> Host {
+        let step = if id_step == 0 { 1 } else { id_step };
+        Host {
+            key,
+            config,
+            peers: Vec::new(),
+            free_slots: Vec::new(),
+            dirty_peers: Vec::new(),
+            active_count: 0,
+            opening_count: 0,
+            addr_map: HashMap::new(),
+            id_map: HashMap::new(),
+            ufrag_map: HashMap::new(),
+            next_id: if first_id == 0 { 1 } else { first_id },
+            id_step: step,
+            transmits: VecDeque::new(),
+            events: VecDeque::new(),
+            cached_cert: None,
+            cached_id_line: None,
+            last_closed_stats: None,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.active_count
+    }
+
+    pub fn has_active_peers(&self) -> bool {
+        self.active_count > 0
+    }
+
+    pub fn peer_sctp_stats(&self, peer: PeerId) -> Option<(SctpStats, usize, usize)> {
+        let &idx = self.id_map.get(&peer.0)?;
+        if idx >= self.peers.len() {
+            return None;
+        }
+        let hp = self.peers[idx].as_ref()?;
+        let conn = hp.conn.as_ref()?;
+        Some((conn.sctp_stats(), conn.unsent_len(), conn.messages_len()))
+    }
+
+    pub fn take_closed_stats(&mut self, peer: PeerId) -> Option<(SctpStats, usize, usize)> {
+        match self.last_closed_stats {
+            Some((pid, s, u, m)) if pid == peer => {
+                self.last_closed_stats = None;
+                Some((s, u, m))
+            }
+            _ => None,
+        }
+    }
+
+    pub fn opening(&self) -> usize {
+        self.opening_count
+    }
+
+    pub fn max_opening(&self) -> usize {
+        self.config.max_opening
+    }
+
+    pub fn handshake_timeout_ms(&self) -> u64 {
+        self.config.handshake_timeout_ms
+    }
+
+    pub fn has_pending_work(&self) -> bool {
+        !self.transmits.is_empty() || !self.events.is_empty() || !self.dirty_peers.is_empty()
+    }
+
+    pub fn requeue_transmit(&mut self, dst: SocketAddr, data: Vec<u8>) {
+        self.transmits.push_front((dst, data));
+    }
+
+    fn mark_dirty(&mut self, idx: usize) {
+        if idx >= self.peers.len() {
+            return;
+        }
+        if let Some(ref mut hp) = self.peers[idx] {
+            if !hp.dirty {
+                hp.dirty = true;
+                self.dirty_peers.push(idx);
+            }
+        }
+    }
+
+    pub fn alloc_peer_id(&mut self) -> PeerId {
+        let id = PeerId(self.next_id);
+        self.next_id = self.next_id.wrapping_add(self.id_step);
+        id
+    }
+
+    pub fn cached_cert_and_id_line(
+        &mut self,
+        entropy: &[u8; 160],
+        now_unix_secs: u64,
+    ) -> Result<(DtlsCert, String), ConnError> {
+        let need_cert = match &self.cached_cert {
+            Some((_, ts)) => {
+                now_unix_secs < *ts || now_unix_secs >= ts.saturating_add(CERT_CACHE_TTL_SECS)
+            }
+            None => true,
+        };
+        if need_cert {
+            let cert = cert_from_entropy(entropy, now_unix_secs)?;
+            self.cached_cert = Some((cert, now_unix_secs));
+            self.cached_id_line = None;
+        }
+        let cert = match &self.cached_cert {
+            Some((c, _)) => c.clone(),
+            None => return Err(ConnError::EntropyFailed),
+        };
+        let need_id = match &self.cached_id_line {
+            Some((_, ts)) => {
+                now_unix_secs < *ts || now_unix_secs >= ts.saturating_add(ID_LINE_CACHE_TTL_SECS)
+            }
+            None => true,
+        };
+        if need_id {
+            let line = server_id_line(&self.key, &cert, now_unix_secs)?;
+            self.cached_id_line = Some((line, now_unix_secs));
+        }
+        let id_line = match &self.cached_id_line {
+            Some((l, _)) => l.clone(),
+            None => return Err(ConnError::IdentityFailed),
+        };
+        Ok((cert, id_line))
+    }
+
+    fn alloc_slot(&mut self) -> usize {
+        if let Some(idx) = self.free_slots.pop() {
+            if idx < self.peers.len() && self.peers[idx].is_none() {
+                return idx;
+            }
+        }
+        let idx = self.peers.len();
+        self.peers.push(None);
+        idx
+    }
+
+    fn remove_slot(&mut self, idx: usize)
+        ensures { length self.new.peers ≡ length self.old.peers }
+    {
+        if idx >= self.peers.len() {
+            return;
+        }
+        let Some(hp) = self.peers[idx].take() else {
+            return;
+        };
+        if let Some(ref conn) = hp.conn {
+            self.last_closed_stats = Some((
+                hp.id,
+                conn.sctp_stats(),
+                conn.unsent_len(),
+                conn.messages_len(),
+            ));
+        }
+        self.active_count = self.active_count.saturating_sub(1);
+        if hp.open_by_ms.is_some() {
+            self.opening_count = self.opening_count.saturating_sub(1);
+        }
+        let _ = self.id_map.remove(&hp.id.0);
+        let ufrag_owned = match self.ufrag_map.get(&hp.local_ufrag) {
+            Some(&cur) => cur == idx,
+            None => false,
+        };
+        if ufrag_owned {
+            let _ = self.ufrag_map.remove(&hp.local_ufrag);
+        }
+        let mut i: usize = 0;
+        'rm_a: while i < hp.addr_keys.len() {
+            let addr_owned = match self.addr_map.get(&hp.addr_keys[i]) {
+                Some(&cur) => cur == idx,
+                None => false,
+            };
+            if addr_owned {
+                let _ = self.addr_map.remove(&hp.addr_keys[i]);
+            }
+            i += 1;
+        }
+        self.free_slots.push(idx);
+    }
+
+    pub fn remote_addr(&self, peer: PeerId) -> Option<SocketAddr> {
+        let Some(&idx) = self.id_map.get(&peer.0) else {
+            return None;
+        };
+        if idx >= self.peers.len() {
+            return None;
+        }
+        let Some(ref hp) = self.peers[idx] else {
+            return None;
+        };
+        if !hp.addrs.is_empty() {
+            return Some(hp.addrs[0]);
+        }
+        match hp.conn {
+            Some(ref c) => c.remote_addr(),
+            None => None,
+        }
+    }
+
+    pub fn adopt_peer(
+        &mut self,
+        id: PeerId,
+        conn: Connection,
+        first_source: SocketAddr,
+        open_by_ms: u64,
+    ) -> bool {
+        if self.id_map.contains_key(&id.0) {
+            return false;
+        }
+        let ufrag = String::from(conn.local_ufrag());
+        let ak = addr_key(first_source);
+        let idx = self.alloc_slot();
+        if idx >= self.peers.len() {
+            return false;
+        }
+        let mut addrs = Vec::with_capacity(2);
+        addrs.push(first_source);
+        let mut addr_keys = Vec::with_capacity(2);
+        addr_keys.push(ak);
+        self.peers[idx] = Some(HostPeer {
+            id,
+            local_ufrag: ufrag.clone(),
+            conn: Some(conn),
+            addrs,
+            addr_keys,
+            open_by_ms: Some(open_by_ms),
+            pending_dgrams: VecDeque::new(),
+            close_when_returned: false,
+            dirty: false,
+        });
+        let _ = self.id_map.insert(id.0, idx);
+        let _ = self.ufrag_map.insert(ufrag, idx);
+        let _ = self.addr_map.insert(ak, idx);
+        self.active_count = self.active_count.saturating_add(1);
+        self.opening_count = self.opening_count.saturating_add(1);
+        let _ = self.pump_idx(idx);
+        true
+    }
+
+    pub fn answer(
+        &mut self,
+        offer_sdp: &str,
+        local: SocketAddr,
+        entropy: &[u8; 160],
+        now_unix_secs: u64,
+        now_ms: u64,
+    ) -> Result<(PeerId, String), ConnError> {
+        if self.opening_count >= self.config.max_opening {
+            return Err(ConnError::HostFull);
+        }
+        let (cert, id_line) = self.cached_cert_and_id_line(entropy, now_unix_secs)?;
+        let (conn, sdp) = Connection::answer_with_cert(
+            offer_sdp,
+            local,
+            cert,
+            id_line.as_str(),
+            entropy,
+            now_ms,
+        )?;
+        let id = self.alloc_peer_id();
+        let ufrag = String::from(conn.local_ufrag());
+        let idx = self.alloc_slot();
+        if idx >= self.peers.len() {
+            return Err(ConnError::HostFull);
+        }
+        self.peers[idx] = Some(HostPeer {
+            id,
+            local_ufrag: ufrag.clone(),
+            conn: Some(conn),
+            addrs: Vec::new(),
+            addr_keys: Vec::new(),
+            open_by_ms: Some(now_ms.saturating_add(self.config.handshake_timeout_ms)),
+            pending_dgrams: VecDeque::new(),
+            close_when_returned: false,
+            dirty: false,
+        });
+        let _ = self.id_map.insert(id.0, idx);
+        let _ = self.ufrag_map.insert(ufrag, idx);
+        self.active_count = self.active_count.saturating_add(1);
+        self.opening_count = self.opening_count.saturating_add(1);
+        let _ = self.pump_idx(idx);
+        Ok((id, sdp))
+    }
+
+    fn resolve_target_slot(&mut self, source: SocketAddr, data: &[u8]) -> Option<usize>
+        ensures {
+            elim result [
+              | Some idx ↦ idx < length self.new.peers
+              | None ↦ ⊤
+            ]
+        }
+    {
+        let ak = addr_key(source);
+        let known = match self.addr_map.get(&ak) {
+            Some(&idx) if idx < self.peers.len() && self.peers[idx].is_some() => Some(idx),
+            _ => None,
+        };
+        if is_stun(data) {
+            if let Some(ufrag) = request_ufrag(data) {
+                let ukey = String::from(ufrag);
+                let Some(&named_idx) = self.ufrag_map.get(&ukey) else {
+                    return None;
+                };
+                if named_idx >= self.peers.len() {
+                    return None;
+                }
+                if Some(named_idx) == known {
+                    return known;
+                }
+                let accepts = match &self.peers[named_idx] {
+                    Some(hp) => match &hp.conn {
+                        Some(c) => c.accepts_stun(data),
+                        None => false,
+                    },
+                    None => false,
+                };
+                if accepts {
+                    if let Some(ref mut hp) = self.peers[named_idx] {
+                        if hp.addrs.len() < MAX_PEER_ADDRS {
+                            hp.addrs.push(source);
+                            hp.addr_keys.push(ak);
+                            let _ = self.addr_map.insert(ak, named_idx);
+                        }
+                    }
+                    return Some(named_idx);
+                }
+                return None;
+            }
+            if let Some(idx) = known {
+                let accepts_resp = match &self.peers[idx] {
+                    Some(hp) => match &hp.conn {
+                        Some(c) => c.accepts_stun_response(data),
+                        None => false,
+                    },
+                    None => false,
+                };
+                if accepts_resp {
+                    return Some(idx);
+                }
+            }
+            return None;
+        }
+        known
+    }
+
+    pub fn handle_datagram(&mut self, now_ms: u64, source: SocketAddr, data: &[u8]) -> bool {
+        let Some(idx) = self.resolve_target_slot(source, data) else {
+            return false;
+        };
+        if let Some(ref mut hp) = self.peers[idx] {
+            if let Some(ref mut conn) = hp.conn {
+                conn.handle_datagram(now_ms, source, data);
+            }
+        }
+        let _ = self.pump_idx(idx);
+        true
+    }
+
+    pub fn complete_dtls_step(
+        &mut self,
+        peer: PeerId,
+        mut conn: Connection,
+        now_ms: u64,
+    ) -> Option<HostDatagramAction> {
+        let Some(&idx) = self.id_map.get(&peer.0) else {
+            conn.close();
+            return None;
+        };
+        if idx >= self.peers.len() {
+            conn.close();
+            return None;
+        }
+        let mut close_now = false;
+        if let Some(ref mut hp) = self.peers[idx] {
+            close_now = hp.close_when_returned;
+            if close_now {
+                conn.close();
+            }
+            hp.conn = Some(conn);
+        } else {
+            conn.close();
+            return None;
+        }
+        if self.pump_idx(idx) || close_now {
+            return None;
+        }
+        let mut guard: usize = 0;
+        'cd_p: while guard < MAX_PENDING_DTLS_DGRAMS {
+            guard += 1;
+            let next_dgram = match &mut self.peers[idx] {
+                Some(hp) => hp.pending_dgrams.pop_front(),
+                None => None,
+            };
+            let Some((src, dgram)) = next_dgram else {
+                break;
+            };
+            let mut offload_out: Option<HostDatagramAction> = None;
+            if let Some(ref mut hp) = self.peers[idx] {
+                let need_off = match &hp.conn {
+                    Some(c) => c.needs_dtls_handshake_offload(dgram.as_slice()),
+                    None => false,
+                };
+                if need_off {
+                    if let Some(c) = hp.conn.take() {
+                        offload_out = Some(HostDatagramAction::OffloadDtls {
+                            peer: hp.id,
+                            conn: c,
+                            source: src,
+                            data: dgram,
+                        });
+                    }
+                } else if let Some(ref mut c) = hp.conn {
+                    c.handle_datagram(now_ms, src, dgram.as_slice());
+                }
+            }
+            if offload_out.is_some() {
+                return offload_out;
+            }
+            if self.pump_idx(idx) {
+                return None;
+            }
+        }
+        None
+    }
+
+    pub fn handle_datagram_or_offload_mut(
+        &mut self,
+        now_ms: u64,
+        source: SocketAddr,
+        data: &mut [u8],
+    ) -> HostDatagramAction {
+        let Some(idx) = self.resolve_target_slot(source, data) else {
+            return HostDatagramAction::NotFound;
+        };
+        if let Some(ref mut hp) = self.peers[idx] {
+            let need_offload = match &hp.conn {
+                Some(c) => c.needs_dtls_handshake_offload(data),
+                None => {
+                    if hp.pending_dgrams.len() < MAX_PENDING_DTLS_DGRAMS {
+                        let mut copy = Vec::with_capacity(data.len());
+                        copy.extend_from_copies(data);
+                        hp.pending_dgrams.push_back((source, copy));
+                    }
+                    return HostDatagramAction::Handled;
+                }
+            };
+            if need_offload {
+                if let Some(conn) = hp.conn.take() {
+                    let mut copy = Vec::with_capacity(data.len());
+                    copy.extend_from_copies(data);
+                    return HostDatagramAction::OffloadDtls {
+                        peer: hp.id,
+                        conn,
+                        source,
+                        data: copy,
+                    };
+                }
+                return HostDatagramAction::Handled;
+            }
+            if let Some(ref mut conn) = hp.conn {
+                conn.handle_datagram_mut_deferred(now_ms, source, data);
+            }
+        }
+        if !self.pump_idx(idx) {
+            self.mark_dirty(idx);
+        }
+        HostDatagramAction::Handled
+    }
+
+    pub fn enqueue_send(&mut self, peer: PeerId, msg: Vec<u8>) {
+        let Some(&idx) = self.id_map.get(&peer.0) else {
+            return;
+        };
+        if idx >= self.peers.len() {
+            return;
+        }
+        let mut closed = false;
+        if let Some(ref mut hp) = self.peers[idx] {
+            if let Some(ref mut conn) = hp.conn {
+                conn.enqueue_send(msg);
+                closed = conn.is_closed();
+            }
+        }
+        if closed {
+            let _ = self.pump_idx(idx);
+        } else {
+            self.mark_dirty(idx);
+        }
+    }
+
+    pub fn flush_dirty(&mut self, now_ms: u64) {
+        let dirty = core::mem::replace(&mut self.dirty_peers, Vec::new());
+        let mut i: usize = 0;
+        'fl_d: while i < dirty.len() {
+            let idx = dirty[i];
+            i += 1;
+            if idx >= self.peers.len() {
+                continue;
+            }
+            let mut drove = false;
+            if let Some(ref mut hp) = self.peers[idx] {
+                hp.dirty = false;
+                if let Some(ref mut conn) = hp.conn {
+                    conn.drive(now_ms);
+                    drove = true;
+                }
+            }
+            if drove {
+                let closed = self.pump_idx(idx);
+                if !closed {
+                    let more = match &self.peers[idx] {
+                        Some(hp) => match &hp.conn {
+                            Some(c) => c.has_pending_work(),
+                            None => false,
+                        },
+                        None => false,
+                    };
+                    if more {
+                        self.mark_dirty(idx);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn send(&mut self, peer: PeerId, msg: Vec<u8>, now_ms: u64) {
+        let Some(&idx) = self.id_map.get(&peer.0) else {
+            return;
+        };
+        if idx >= self.peers.len() {
+            return;
+        }
+        if let Some(ref mut hp) = self.peers[idx] {
+            if let Some(ref mut conn) = hp.conn {
+                conn.send(msg, now_ms);
+            }
+        }
+        let _ = self.pump_idx(idx);
+    }
+
+    pub fn close(&mut self, peer: PeerId) {
+        let Some(&idx) = self.id_map.get(&peer.0) else {
+            return;
+        };
+        if idx >= self.peers.len() {
+            return;
+        }
+        let mut deferred = false;
+        if let Some(ref mut hp) = self.peers[idx] {
+            if let Some(ref mut conn) = hp.conn {
+                conn.close();
+            } else {
+                hp.close_when_returned = true;
+                deferred = true;
+            }
+        }
+        if !deferred {
+            let _ = self.pump_idx(idx);
+        }
+    }
+
+    pub fn handle_timeout(&mut self, now_ms: u64) {
+        let mut i: usize = 0;
+        'ht_p: while i < self.peers.len() {
+            let mut should_pump = false;
+            if let Some(ref mut hp) = self.peers[i] {
+                let timed_out_open = match hp.open_by_ms {
+                    Some(t) => now_ms >= t,
+                    None => false,
+                };
+                if let Some(ref mut conn) = hp.conn {
+                    if timed_out_open {
+                        conn.close();
+                    } else {
+                        conn.handle_timeout(now_ms);
+                    }
+                    should_pump = true;
+                } else if timed_out_open {
+                    hp.close_when_returned = true;
+                }
+            }
+            if should_pump {
+                let _ = self.pump_idx(i);
+            }
+            i += 1;
+        }
+    }
+
+    pub fn poll_timeout_ms(&self) -> Option<u64> {
+        let mut best: Option<u64> = None;
+        let mut i: usize = 0;
+        'pt_p: while i < self.peers.len() {
+            if let Some(ref hp) = self.peers[i] {
+                if let Some(t) = hp.open_by_ms {
+                    best = match best {
+                        Some(b) => Some(if t < b { t } else { b }),
+                        None => Some(t),
+                    };
+                }
+                if let Some(ref conn) = hp.conn {
+                    if let Some(t) = conn.poll_timeout_ms() {
+                        best = match best {
+                            Some(b) => Some(if t < b { t } else { b }),
+                            None => Some(t),
+                        };
+                    }
+                }
+            }
+            i += 1;
+        }
+        best
+    }
+
+    pub fn poll_transmit(&mut self) -> Option<(SocketAddr, Vec<u8>)> {
+        self.transmits.pop_front()
+    }
+
+    pub fn poll_event(&mut self) -> Option<HostEvent> {
+        self.events.pop_front()
+    }
+
+    fn pump_idx(&mut self, idx: usize) -> bool
+        ensures { length self.new.peers ≡ length self.old.peers }
+    {
+        if idx >= self.peers.len() {
+            return false;
+        }
+        let Some(ref mut hp) = self.peers[idx] else {
+            return false;
+        };
+        let id = hp.id;
+        let Some(ref mut conn) = hp.conn else {
+            return false;
+        };
+        let mut tx_g: usize = 0;
+        'ptx: while tx_g < MAX_HOST_PUMP_TX {
+            tx_g += 1;
+            let Some(t) = conn.poll_transmit() else {
+                break;
+            };
+            self.transmits.push_back((t.destination, t.contents));
+        }
+        let mut closed = false;
+        let mut ev_g: usize = 0;
+        'pev: while ev_g < MAX_HOST_PUMP_EVENTS {
+            ev_g += 1;
+            let Some(ev) = conn.poll_event() else {
+                break;
+            };
+            match ev {
+                ConnEvent::Open => {
+                    if hp.open_by_ms.is_some() {
+                        hp.open_by_ms = None;
+                        self.opening_count = self.opening_count.saturating_sub(1);
+                    }
+                    self.events.push_back(HostEvent::Open(id));
+                }
+                ConnEvent::Closed => {
+                    closed = true;
+                }
+            }
+        }
+        if conn.is_open() {
+            let mut msg_g: usize = 0;
+            'pms: while msg_g < MAX_HOST_PUMP_MESSAGES {
+                msg_g += 1;
+                let Some(m) = conn.poll_message() else {
+                    break;
+                };
+                self.events.push_back(HostEvent::Message(id, m));
+            }
+        }
+        if closed {
+            self.events.push_back(HostEvent::Closed(id));
+            self.remove_slot(idx);
+        }
+        closed
+    }
+}

@@ -1,0 +1,346 @@
+use crate::inbox::{ShardInbox, ShardMsg};
+use crate::pack_store::PackStore;
+use endgate_auth::OfferCheck;
+use endgate_formats::{Compression, batch};
+use endgate_net::{
+    Connection, DtlsCert, PeerId, TlsServerConfig, tls_server_handshake,
+};
+use endgate_protocol::{ProtocolVersion, encode as proto_encode};
+use endgate_session::{ComputeJob, LegId, PlayerId, execute_compute_job};
+use std::collections::VecDeque;
+use std::net::SocketAddr;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+
+pub const DEFAULT_MIN_COMPUTE_WORKERS: usize = 2;
+pub const DEFAULT_MAX_COMPUTE_WORKERS: usize = 8;
+
+#[derive(Drop)]
+pub enum ShellComputeJob {
+    Session {
+        shard: usize,
+        job: ComputeJob,
+    },
+    PrepareAnswer {
+        shard: usize,
+        ticket: u64,
+        peer_id: PeerId,
+        offer_sdp: String,
+        local_candidates: Vec<SocketAddr>,
+        dual_stack: bool,
+        cert: DtlsCert,
+        id_line: String,
+        entropy: [u8; 160],
+        now_ms: u64,
+        check: OfferCheck,
+        open_by_ms: u64,
+    },
+    HostDtlsStep {
+        shard: usize,
+        peer: PeerId,
+        conn: Connection,
+        source: SocketAddr,
+        data: Vec<u8>,
+        now_ms: u64,
+    },
+    AcceptBackendAnswer {
+        shard: usize,
+        slot: u32,
+        leg: LegId,
+        conn: Connection,
+        answer_sdp: String,
+        now_unix_s: i64,
+        now_ms: u64,
+    },
+    LegDtlsStep {
+        shard: usize,
+        slot: u32,
+        leg: LegId,
+        conn: Connection,
+        source: SocketAddr,
+        data: Vec<u8>,
+        now_ms: u64,
+    },
+    TlsServerHandshake {
+        shard: usize,
+        ticket: u64,
+        ch_raw: Vec<u8>,
+        tls_cfg: Arc<TlsServerConfig>,
+        entropy: [u8; 96],
+    },
+    EncodePackChunk {
+        shard: usize,
+        player: PlayerId,
+        version: ProtocolVersion,
+        compression: Compression,
+        store: Arc<PackStore>,
+        uuid: [u8; 16],
+        pack_version: String,
+        resource_name: String,
+        chunk_id: i32,
+        chunk_size: u32,
+    },
+}
+
+#[derive(Drop)]
+struct ComputeQueue {
+    jobs: VecDeque<ShellComputeJob>,
+    stopped: bool,
+}
+
+struct ComputeShared {
+    q: Mutex<ComputeQueue>,
+    cv: Condvar,
+}
+
+impl Drop for ComputeShared {
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn drop(&mut self) {}
+}
+
+pub struct ComputePoolHandle {
+    shared: Arc<ComputeShared>,
+    handles: Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl Drop for ComputePoolHandle {
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn drop(&mut self) {
+        self.stop_and_join();
+    }
+}
+
+#[partial]
+#[unconfined]
+fn run_compute_worker(bg: Arc<ComputeShared>, shards: Vec<Arc<ShardInbox>>) {
+    loop {
+        let job = {
+            let mut guard = bg.q.lock();
+            'cw_wait: while guard.jobs.is_empty() && !guard.stopped {
+                guard = bg.cv.wait(guard);
+            }
+            match guard.jobs.pop_front() {
+                Some(j) => j,
+                None => break,
+            }
+        };
+        let (shard, msg) = match job {
+            ShellComputeJob::Session { shard, job } => {
+                (shard, ShardMsg::Computed(execute_compute_job(job)))
+            }
+            ShellComputeJob::PrepareAnswer {
+                shard,
+                ticket,
+                peer_id,
+                offer_sdp,
+                local_candidates,
+                dual_stack,
+                cert,
+                id_line,
+                entropy,
+                now_ms,
+                check,
+                open_by_ms,
+            } => {
+                let result = Connection::answer_with_cert_candidates(
+                    offer_sdp.as_str(),
+                    local_candidates.as_slice(),
+                    dual_stack,
+                    cert,
+                    id_line.as_str(),
+                    &entropy,
+                    now_ms,
+                );
+                (
+                    shard,
+                    ShardMsg::AnswerPrepared {
+                        ticket,
+                        peer_id,
+                        result,
+                        check,
+                        open_by_ms,
+                    },
+                )
+            }
+            ShellComputeJob::HostDtlsStep {
+                shard,
+                peer,
+                mut conn,
+                source,
+                data,
+                now_ms,
+            } => {
+                conn.handle_datagram(now_ms, source, data.as_slice());
+                (shard, ShardMsg::HostDtlsDone { peer, conn })
+            }
+            ShellComputeJob::AcceptBackendAnswer {
+                shard,
+                slot,
+                leg,
+                mut conn,
+                answer_sdp,
+                now_unix_s,
+                now_ms,
+            } => {
+                let ok = conn
+                    .accept_answer(answer_sdp.as_str(), now_unix_s, now_ms)
+                    .is_ok();
+                (
+                    shard,
+                    ShardMsg::BackendAnswerReady {
+                        slot,
+                        leg,
+                        conn,
+                        ok,
+                    },
+                )
+            }
+            ShellComputeJob::LegDtlsStep {
+                shard,
+                slot,
+                leg,
+                mut conn,
+                source,
+                data,
+                now_ms,
+            } => {
+                conn.handle_datagram(now_ms, source, data.as_slice());
+                (shard, ShardMsg::LegDtlsDone { slot, leg, conn })
+            }
+            ShellComputeJob::TlsServerHandshake {
+                shard,
+                ticket,
+                ch_raw,
+                tls_cfg,
+                entropy,
+            } => {
+                let result = tls_server_handshake(ch_raw.as_slice(), &*tls_cfg, &entropy);
+                (shard, ShardMsg::TlsHandshakeReady { ticket, result })
+            }
+            ShellComputeJob::EncodePackChunk {
+                shard,
+                player,
+                version,
+                compression,
+                store,
+                uuid,
+                pack_version,
+                resource_name,
+                chunk_id,
+                chunk_size,
+            } => {
+                let mut encoded_opt: Option<Vec<u8>> = None;
+                if let Some(pack) = store.find_by_uuid_ver(&uuid, pack_version.as_str()) {
+                    let cs = if chunk_size > 0 {
+                        chunk_size as usize
+                    } else {
+                        262144usize
+                    };
+                    let start = if chunk_id >= 0 {
+                        (chunk_id as usize).saturating_mul(cs)
+                    } else {
+                        pack.bytes.len()
+                    };
+                    if start < pack.bytes.len() || (pack.bytes.is_empty() && chunk_id == 0) {
+                        let end_raw = start.saturating_add(cs);
+                        let end = if end_raw > pack.bytes.len() {
+                            pack.bytes.len()
+                        } else {
+                            end_raw
+                        };
+                        let data_slice = &pack.bytes.as_slice()[start..end];
+                        let frame = proto_encode::encode_rp_chunk_data(
+                            version,
+                            resource_name.as_str(),
+                            chunk_id,
+                            start as u64,
+                            data_slice,
+                        );
+                        let mut one: Vec<Vec<u8>> = Vec::with_capacity(1);
+                        one.push(frame.into_vec());
+                        if let Ok(encoded) = batch::encode(one.as_slice(), Some(compression)) {
+                            encoded_opt = Some(encoded);
+                        }
+                    }
+                }
+                (
+                    shard,
+                    ShardMsg::PackChunkReady {
+                        player,
+                        batch: encoded_opt,
+                    },
+                )
+            }
+        };
+        if shard < shards.len() {
+            shards[shard].post(msg);
+        }
+    }
+}
+
+impl ComputePoolHandle {
+    #[partial]
+    #[unconfined]
+    pub fn spawn(shards: Vec<Arc<ShardInbox>>, worker_count: usize) -> ComputePoolHandle {
+        let count = if worker_count == 0 { 1 } else { worker_count };
+        let shared = Arc::new(ComputeShared {
+            q: Mutex::new(ComputeQueue {
+                jobs: VecDeque::new(),
+                stopped: false,
+            }),
+            cv: Condvar::new(),
+        });
+        let mut handles: Vec<JoinHandle<()>> = Vec::with_capacity(count);
+        let mut wi: usize = 0;
+        while wi < count {
+            let bg = Arc::clone(&shared);
+            let mut sc: Vec<Arc<ShardInbox>> = Vec::with_capacity(shards.len());
+            let mut si: usize = 0;
+            while si < shards.len() {
+                sc.push(Arc::clone(&shards[si]));
+                si += 1;
+            }
+            let h = thread::spawn(move || {
+                run_compute_worker(bg, sc);
+            });
+            handles.push(h);
+            wi += 1;
+        }
+        ComputePoolHandle {
+            shared,
+            handles: Mutex::new(handles),
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn submit(&self, job: ShellComputeJob) {
+        let mut guard = self.shared.q.lock();
+        if guard.stopped {
+            return;
+        }
+        guard.jobs.push_back(job);
+        self.shared.cv.notify_one();
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn stop_and_join(&self) {
+        {
+            let mut guard = self.shared.q.lock();
+            guard.stopped = true;
+            self.shared.cv.notify_all();
+        }
+        let mut hs = {
+            let mut g = self.handles.lock();
+            core::mem::replace(&mut *g, Vec::new())
+        };
+        while let Some(h) = hs.pop() {
+            let _ = h.join();
+        }
+    }
+}

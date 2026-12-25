@@ -1,0 +1,423 @@
+use crate::fixtures::{
+    SEED, default_comp, make_backend_handshake, make_backend_ns, make_offline_login_frame,
+    make_start_game, server_key, wrap_one,
+};
+use endgate_auth::OfferCheck;
+use endgate_crypto::{P384SigningKey, P384VerifyingKey};
+use endgate_formats::{Compression, Level, MAX_DECOMPRESSED, batch};
+use endgate_kernel::{Kernel, ProxyConfig};
+use endgate_protocol::{Bytes, ProtocolVersion, RawPacket, consts, encode, ids};
+use endgate_session::{
+    Clock, Effect, Event, LegId, LoggerName, PlayerId, RemoteAddr, ServerTarget, TransportPeer,
+    execute_compute_job,
+};
+
+pub struct Script {
+    pub kernel: Kernel,
+    pub fx: Vec<Effect>,
+    pub now: Clock,
+}
+
+impl Script {
+    pub fn new(config: ProxyConfig, online: bool) -> Option<Script> {
+        let sk = server_key()?;
+        let now = Clock {
+            mono_ms: 1_000,
+            unix_s: 1_700_000_000,
+        };
+        let mut fx = Vec::new();
+        let kernel = Kernel::new(config, sk, online, &SEED, now, &mut fx);
+        Some(Script { kernel, fx, now })
+    }
+
+    pub fn clear_fx(&mut self) {
+        self.fx = Vec::new();
+    }
+
+    pub fn advance(&mut self, ms: u64) {
+        self.now.mono_ms = self.now.mono_ms.saturating_add(ms);
+        self.now.unix_s = self.now.unix_s.saturating_add((ms / 1000) as i64);
+    }
+
+    pub fn feed(&mut self, ev: Event) {
+        let mut step_fx: Vec<Effect> = Vec::new();
+        self.kernel.step(self.now, ev, &mut step_fx);
+        let mut i: usize = 0;
+        'fd_fx: while i < step_fx.len() {
+            let eff = step_fx[i].clone();
+            self.fx.push(eff.clone());
+            if let Effect::Compute(job) = eff {
+                let res = execute_compute_job(job);
+                let mut sub_fx: Vec<Effect> = Vec::new();
+                self.kernel.step(self.now, Event::Computed(res), &mut sub_fx);
+                let mut j: usize = 0;
+                'fd_sub: while j < sub_fx.len() {
+                    self.fx.push(sub_fx[j].clone());
+                    j += 1;
+                }
+            }
+            i += 1;
+        }
+    }
+
+    pub fn tick(&mut self) {
+        self.feed(Event::Tick);
+    }
+
+    pub fn finish(self) -> Vec<Effect> {
+        let Script { kernel, mut fx, now } = self;
+        kernel.shutdown(now, &mut fx);
+        fx
+    }
+}
+
+pub fn decode_frames(batch_bytes: &[u8], comp: Option<Compression>) -> Vec<Vec<u8>> {
+    match batch::decode_with_limit(batch_bytes, comp, MAX_DECOMPRESSED) {
+        Ok(f) => f,
+        Err(_) => Vec::new(),
+    }
+}
+
+pub fn find_admit(fx: &[Effect]) -> Option<PlayerId> {
+    let mut i: usize = 0;
+    'fa_l: while i < fx.len() {
+        if let Effect::Admit { player, .. } = &fx[i] {
+            return Some(*player);
+        }
+        i += 1;
+    }
+    None
+}
+
+pub fn find_open_leg(fx: &[Effect]) -> Option<(LegId, ServerTarget, ProtocolVersion)> {
+    let mut i: usize = 0;
+    'fo_l: while i < fx.len() {
+        if let Effect::OpenLeg {
+            leg,
+            target,
+            protocol,
+            ..
+        } = &fx[i]
+        {
+            return Some((*leg, target.clone(), *protocol));
+        }
+        i += 1;
+    }
+    None
+}
+
+pub fn count_open_legs(fx: &[Effect]) -> usize {
+    let mut n: usize = 0;
+    let mut i: usize = 0;
+    'col_l: while i < fx.len() {
+        if let Effect::OpenLeg { .. } = &fx[i] {
+            n = n.saturating_add(1);
+        }
+        i += 1;
+    }
+    n
+}
+
+pub fn has_close_leg(fx: &[Effect], target: LegId) -> bool {
+    let mut i: usize = 0;
+    'hcl_l: while i < fx.len() {
+        if let Effect::CloseLeg { leg, .. } = &fx[i] {
+            if *leg == target {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+pub fn count_close_leg(fx: &[Effect], target: LegId) -> usize {
+    let mut n: usize = 0;
+    let mut i: usize = 0;
+    'ccl_l: while i < fx.len() {
+        if let Effect::CloseLeg { leg, .. } = &fx[i] {
+            if *leg == target {
+                n = n.saturating_add(1);
+            }
+        }
+        i += 1;
+    }
+    n
+}
+
+pub fn has_close_client(fx: &[Effect], target: PlayerId) -> bool {
+    let mut i: usize = 0;
+    'hcc_l: while i < fx.len() {
+        if let Effect::CloseClient { player } = &fx[i] {
+            if *player == target {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+pub fn count_fetch_keys(fx: &[Effect]) -> usize {
+    let mut n: usize = 0;
+    let mut i: usize = 0;
+    'cfk_l: while i < fx.len() {
+        if let Effect::FetchKeys = &fx[i] {
+            n = n.saturating_add(1);
+        }
+        i += 1;
+    }
+    n
+}
+
+pub fn count_warn_logs(fx: &[Effect], logger: LoggerName) -> usize {
+    let mut n: usize = 0;
+    let mut i: usize = 0;
+    'cwl_l: while i < fx.len() {
+        if let Effect::Log(rec) = &fx[i] {
+            if rec.level == Level::Warn && rec.logger == logger {
+                n = n.saturating_add(1);
+            }
+        }
+        i += 1;
+    }
+    n
+}
+
+pub fn collect_client_frames(
+    fx: &[Effect],
+    pid: PlayerId,
+    comp: Option<Compression>,
+) -> Vec<Vec<u8>> {
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    let mut i: usize = 0;
+    'ccf_o: while i < fx.len() {
+        if let Effect::SendClient { player, batch } = &fx[i] {
+            if *player == pid {
+                let fs = decode_frames(batch.as_slice(), comp);
+                let mut j: usize = 0;
+                'ccf_i: while j < fs.len() {
+                    out.push(fs[j].clone());
+                    j += 1;
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+pub fn collect_leg_frames(
+    fx: &[Effect],
+    target_leg: LegId,
+    comp: Option<Compression>,
+) -> Vec<Vec<u8>> {
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    let mut i: usize = 0;
+    'clf_o: while i < fx.len() {
+        if let Effect::SendLeg { leg, batch } = &fx[i] {
+            if *leg == target_leg {
+                let fs = decode_frames(batch.as_slice(), comp);
+                let mut j: usize = 0;
+                'clf_i: while j < fs.len() {
+                    out.push(fs[j].clone());
+                    j += 1;
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+pub fn frames_contain_id(v: ProtocolVersion, frames: &[Vec<u8>], want_id: u32) -> bool {
+    let mut i: usize = 0;
+    'fci_l: while i < frames.len() {
+        if let Ok(rp) = RawPacket::parse(v, Bytes::from_vec(frames[i].clone())) {
+            if rp.id() == want_id {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+pub fn bytes_contain(hay: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if hay.len() < needle.len() {
+        return false;
+    }
+    let limit = hay.len() - needle.len() + 1;
+    let mut i: usize = 0;
+    'bc_o: while i < limit {
+        let mut j: usize = 0;
+        let mut ok = true;
+        'bc_i: while j < needle.len() {
+            if hay[i + j] != needle[j] {
+                ok = false;
+                break;
+            }
+            j += 1;
+        }
+        if ok {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+pub fn frames_contain_substring(frames: &[Vec<u8>], needle: &str) -> bool {
+    let nb = needle.as_bytes();
+    let mut i: usize = 0;
+    'fcs_l: while i < frames.len() {
+        if bytes_contain(frames[i].as_slice(), nb) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+pub fn login_offline_player(
+    s: &mut Script,
+    peer_id: u64,
+    v: ProtocolVersion,
+    sk: &P384SigningKey,
+    vk: &P384VerifyingKey,
+    name: &str,
+) -> Option<(PlayerId, LegId, ServerTarget)> {
+    s.clear_fx();
+    s.feed(Event::ClientOpened {
+        peer: TransportPeer(peer_id),
+        remote: RemoteAddr::ipv4(127, 0, 0, 1, 40000u16.saturating_add((peer_id & 0xfff) as u16)),
+        offer: OfferCheck {
+            key: *vk,
+            expected_xuid: None,
+            expected_cpk: None,
+        },
+        reconnect_exempt: false,
+    });
+    let pid = find_admit(s.fx.as_slice())?;
+
+    s.clear_fx();
+    let req_ns = encode::encode_request_network_settings(v, v.get_protocol()).into_vec();
+    s.feed(Event::ClientBatch {
+        player: pid,
+        batch: wrap_one(req_ns, None),
+    });
+
+    let comp = default_comp();
+    s.clear_fx();
+    let login_f = make_offline_login_frame(v, sk, vk, name);
+    s.feed(Event::ClientBatch {
+        player: pid,
+        batch: wrap_one(login_f, Some(comp)),
+    });
+
+    s.clear_fx();
+    let c2s = encode::encode_client_to_server_handshake(v).into_vec();
+    s.feed(Event::ClientBatch {
+        player: pid,
+        batch: wrap_one(c2s, Some(comp)),
+    });
+
+    let (leg, target, _) = find_open_leg(s.fx.as_slice())?;
+    Some((pid, leg, target))
+}
+
+pub fn complete_backend_pending(
+    s: &mut Script,
+    pid: PlayerId,
+    leg: LegId,
+    v: ProtocolVersion,
+) {
+    let comp = default_comp();
+    s.clear_fx();
+    s.feed(Event::LegUp { player: pid, leg });
+    s.clear_fx();
+    s.feed(Event::LegBatch {
+        player: pid,
+        leg,
+        batch: wrap_one(make_backend_ns(v), None),
+    });
+    s.clear_fx();
+    s.feed(Event::LegBatch {
+        player: pid,
+        leg,
+        batch: wrap_one(make_backend_handshake(v), Some(comp)),
+    });
+    s.clear_fx();
+    let ps = encode::encode_play_status(v, consts::play_status_login_success(v)).into_vec();
+    s.feed(Event::LegBatch {
+        player: pid,
+        leg,
+        batch: wrap_one(ps, Some(comp)),
+    });
+}
+
+pub fn join_first_world(
+    s: &mut Script,
+    pid: PlayerId,
+    leg: LegId,
+    v: ProtocolVersion,
+    unique_id: i64,
+    runtime_id: u64,
+) {
+    complete_backend_pending(s, pid, leg, v);
+    let comp = default_comp();
+    s.clear_fx();
+    let sg = make_start_game(unique_id, runtime_id);
+    s.feed(Event::LegBatch {
+        player: pid,
+        leg,
+        batch: wrap_one(sg, Some(comp)),
+    });
+}
+
+pub fn start_switch_via_cmd(
+    s: &mut Script,
+    pid: PlayerId,
+    server: &str,
+) -> Option<LegId> {
+    let comp = default_comp();
+    let mut cmd = String::from("/server ");
+    cmd.push_str(server);
+    let frame = crate::fixtures::make_command_request(cmd.as_str());
+    s.clear_fx();
+    s.feed(Event::ClientBatch {
+        player: pid,
+        batch: wrap_one(frame, Some(comp)),
+    });
+    let (leg, _, _) = find_open_leg(s.fx.as_slice())?;
+    Some(leg)
+}
+
+pub fn complete_switch_to_linked(
+    s: &mut Script,
+    pid: PlayerId,
+    new_leg: LegId,
+    v: ProtocolVersion,
+    srv_unique: i64,
+    srv_runtime: u64,
+) {
+    let comp = default_comp();
+    complete_backend_pending(s, pid, new_leg, v);
+    s.clear_fx();
+    let sg = make_start_game(srv_unique, srv_runtime);
+    s.feed(Event::LegBatch {
+        player: pid,
+        leg: new_leg,
+        batch: wrap_one(sg, Some(comp)),
+    });
+    s.clear_fx();
+    let spawn = encode::encode_play_status(v, consts::play_status_player_spawn(v)).into_vec();
+    s.feed(Event::LegBatch {
+        player: pid,
+        leg: new_leg,
+        batch: wrap_one(spawn, Some(comp)),
+    });
+}

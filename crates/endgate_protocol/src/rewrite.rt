@@ -1,0 +1,89 @@
+use crate::raw::RawPacket;
+use endgate_protocol_gen::scan_packet;
+use endgate_wire::{Bytes, Edit, EntityMap, Error, Patch, Reader, Writer, splice_into};
+
+ghost { from Rattle.endgate_wire.specs use Ordered, encode_uvarint32, spec_entity_map_is_identity, splice_spec };
+ghost { from Rattle.endgate_wire.types use patch-Patch as SpecPatch };
+ghost { from Rattle.endgate_protocol.types use rewrite-RewriteOutcome as SpecRewriteOutcome };
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub enum RewriteOutcome {
+    Unchanged,
+    Patched(Bytes),
+    Malformed(Error),
+}
+
+pub fn rewrite_frame(pkt: &RawPacket, map: &EntityMap) -> RewriteOutcome
+    ensures unchanged_when_identity {
+        spec_entity_map_is_identity map.now ≡ true → result ≡ SpecRewriteOutcome.Unchanged
+    }
+    ensures patched_is_splice {
+        (b : _) → result ≡ SpecRewriteOutcome.Patched b →
+        (ps : List SpecPatch) × Ordered ps (length pkt.now.body)
+        × (b ≡ encode_uvarint32 pkt.now.header ++ splice_spec pkt.now.body 0 ps)
+    }
+{
+    if map.is_identity() {
+        return RewriteOutcome::Unchanged;
+    }
+    let body = pkt.body();
+    let mut r = Reader::new(body);
+    let mut patches: Vec<Patch> = Vec::new();
+    let scan_res = scan_packet(pkt.version(), pkt.id(), &mut r, map, &mut patches);
+    match scan_res {
+        None => RewriteOutcome::Unchanged,
+        Some(Err(e)) => RewriteOutcome::Malformed(e),
+        Some(Ok(())) => {
+            if patches.is_empty() {
+                return RewriteOutcome::Unchanged;
+            }
+            let mut w = Writer::with_capacity(
+                body.len()
+                    .saturating_add(patches.len().saturating_mul(10))
+                    .saturating_add(5),
+            );
+            w.uvarint32(pkt.header());
+            splice_into(&mut w, body.as_slice(), patches.as_slice());
+            RewriteOutcome::Patched(w.into_bytes())
+        }
+    }
+}
+
+pub fn first_join_start_game(
+    pkt: &RawPacket,
+    seed_span: (usize, usize),
+    csg_span: (usize, usize),
+) -> Option<Bytes> {
+    let body = pkt.body();
+    let blen = body.len();
+    let p_seed = Patch {
+        at: seed_span.0,
+        len: seed_span.1,
+        edit: Edit::ZeroU64Le,
+    };
+    let p_csg = Patch {
+        at: csg_span.0,
+        len: csg_span.1,
+        edit: Edit::FalseBool,
+    };
+    let (p0, p1) = if p_seed.at <= p_csg.at {
+        (p_seed, p_csg)
+    } else {
+        (p_csg, p_seed)
+    };
+    if p0.len == 0 || p1.len == 0 {
+        return None;
+    }
+    if p0.at > blen || p0.len > blen - p0.at {
+        return None;
+    }
+    let end0 = p0.at + p0.len;
+    if p1.at < end0 || p1.at > blen || p1.len > blen - p1.at {
+        return None;
+    }
+    let pair: [Patch; 2] = [p0, p1];
+    let mut w = Writer::with_capacity(body.len().saturating_add(25));
+    w.uvarint32(pkt.header());
+    splice_into(&mut w, body.as_slice(), &pair);
+    Some(w.into_bytes())
+}

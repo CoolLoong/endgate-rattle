@@ -1,0 +1,911 @@
+use endgate_crypto::{
+    Affine256, CertPublicKey, RsaHashAlg, RsaPssAlg, U256, aes128_gcm_open, aes128_gcm_seal,
+    hkdf_expand_sha256, hkdf_extract_sha256, hmac_sha256, is_on_p256, p256_base_mul, p256_n,
+    p256_p, p256_scalar_mul, rsa_verify_pkcs1_v15, rsa_verify_pss, sha256, verify_es256_der,
+    verify_es384_der, x25519, x25519_base, x25519_is_zero,
+};
+
+ghost { from Rattle.endgate_crypto.specs.AesGcm use aes128_expand_spec, gcm_keystream_spec, gcm_tag_spec, xor_bytes_list };
+ghost { from native.List use drop, get_or, take };
+
+pub const TLS_AES_128_GCM_SHA256: u16 = 0x1301;
+pub const GROUP_SECP256R1: u16 = 0x0017;
+pub const GROUP_X25519: u16 = 0x001d;
+pub const MAX_PLAINTEXT_LEN: usize = 16384;
+pub const MAX_CIPHERTEXT_LEN: usize = 16640;
+
+pub const CONTENT_CHANGE_CIPHER_SPEC: u8 = 20;
+pub const CONTENT_ALERT: u8 = 21;
+pub const CONTENT_HANDSHAKE: u8 = 22;
+pub const CONTENT_APPLICATION_DATA: u8 = 23;
+
+pub const HS_CLIENT_HELLO: u8 = 1;
+pub const HS_SERVER_HELLO: u8 = 2;
+pub const HS_NEW_SESSION_TICKET: u8 = 4;
+pub const HS_ENCRYPTED_EXTENSIONS: u8 = 8;
+pub const HS_CERTIFICATE: u8 = 11;
+pub const HS_CERTIFICATE_VERIFY: u8 = 15;
+pub const HS_FINISHED: u8 = 20;
+pub const HS_KEY_UPDATE: u8 = 24;
+
+const HELLO_RETRY_RANDOM: [u8; 32] = [
+    0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91,
+    0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c,
+];
+
+#[total]
+pub fn is_downgrade_random(r: &[u8; 32]) -> bool
+    ensures {
+        result ≡ specs.is_downgrade_tail8
+            (get_or r.now 24 0) (get_or r.now 25 0) (get_or r.now 26 0) (get_or r.now 27 0)
+            (get_or r.now 28 0) (get_or r.now 29 0) (get_or r.now 30 0) (get_or r.now 31 0)
+    }
+{
+    ((((r[24] ^ 0x44) | (r[25] ^ 0x4f)) | ((r[26] ^ 0x57) | (r[27] ^ 0x4e)))
+        | (((r[28] ^ 0x47) | (r[29] ^ 0x52)) | ((r[30] ^ 0x44) | (r[31] & 0xfe))))
+        == 0
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TlsGroup {
+    Secp256r1,
+    X25519,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TlsError {
+    InvalidParameter,
+    RecordTooLarge,
+    SequenceOverflow,
+    DecryptFailed,
+    BadInnerPlaintext,
+    HelloRetryUnsupported,
+    DowngradeDetected,
+    UnsupportedVersion,
+    UnsupportedCipherSuite,
+    MissingKeyShare,
+    InvalidKeyShare,
+    InvalidHandshakeMessage,
+    InvalidCertificateList,
+    UnsupportedSignatureScheme,
+    BadCertificateVerify,
+    BadServerFinished,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct TlsTrafficKeys {
+    pub key: [u8; 16],
+    pub iv: [u8; 12],
+    pub seq: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct HandshakeSecrets {
+    pub early_secret: [u8; 32],
+    pub handshake_secret: [u8; 32],
+    pub client_hs_traffic: [u8; 32],
+    pub server_hs_traffic: [u8; 32],
+    pub client_hs_keys: TlsTrafficKeys,
+    pub server_hs_keys: TlsTrafficKeys,
+    pub client_finished_key: [u8; 32],
+    pub server_finished_key: [u8; 32],
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct AppSecrets {
+    pub master_secret: [u8; 32],
+    pub client_app_traffic: [u8; 32],
+    pub server_app_traffic: [u8; 32],
+    pub client_app_keys: TlsTrafficKeys,
+    pub server_app_keys: TlsTrafficKeys,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct TlsClientKeys {
+    pub client_random: [u8; 32],
+    pub p256_sk: U256,
+    pub p256_pk: [u8; 65],
+    pub x25519_sk: [u8; 32],
+    pub x25519_pk: [u8; 32],
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct ParsedServerHello {
+    pub server_random: [u8; 32],
+    pub legacy_session_id: Vec<u8>,
+    pub session_id_nonempty: bool,
+    pub group: TlsGroup,
+    pub peer_public_key: Vec<u8>,
+}
+
+#[total]
+pub(crate) fn push_u16_be(out: &mut Vec<u8>, v: u16) {
+    out.push(((v >> 8) & 0xff) as u8);
+    out.push((v & 0xff) as u8);
+}
+
+#[total]
+pub(crate) fn push_u24_be(out: &mut Vec<u8>, v: usize) {
+    out.push(((v >> 16) & 0xff) as u8);
+    out.push(((v >> 8) & 0xff) as u8);
+    out.push((v & 0xff) as u8);
+}
+
+#[total]
+pub(crate) fn read_u16_be(b: &[u8], off: usize) -> Option<u16>
+    ensures {
+        elim result [
+          | Some _ ↦ off + 2 ≤ length b.now
+          | None ↦ ⊤
+        ]
+    }
+{
+    if off > b.len() || b.len() - off < 2 {
+        return None;
+    }
+    Some(((b[off] as u16) << 8) | (b[off + 1] as u16))
+}
+
+#[total]
+pub(crate) fn read_u24_be(b: &[u8], off: usize) -> Option<usize>
+    ensures {
+        elim result [
+          | Some _ ↦ off + 3 ≤ length b.now
+          | None ↦ ⊤
+        ]
+    }
+{
+    if off > b.len() || b.len() - off < 3 {
+        return None;
+    }
+    Some(((b[off] as usize) << 16) | ((b[off + 1] as usize) << 8) | (b[off + 2] as usize))
+}
+
+#[total]
+pub fn hkdf_expand_label(
+    secret: &[u8; 32],
+    label: &[u8],
+    context: &[u8],
+    out_len: usize,
+) -> Option<Vec<u8>>
+    ensures {
+        (v : List ℕ) → result ≡ Some v → length v ≡ out_len
+    }
+{
+    if out_len > 65535 || label.len() > 249 || context.len() > 255 {
+        return None;
+    }
+    let full_label_len = 6 + label.len();
+    let mut info = Vec::with_capacity(4 + full_label_len + context.len());
+    push_u16_be(&mut info, out_len as u16);
+    info.push(full_label_len as u8);
+    info.extend_from_copies(b"tls13 ");
+    info.extend_from_copies(label);
+    info.push(context.len() as u8);
+    info.extend_from_copies(context);
+    hkdf_expand_sha256(secret, info.as_slice(), out_len)
+}
+
+#[total]
+fn hkdf_expand_label_32(secret: &[u8; 32], label: &[u8], context: &[u8]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    if let Some(v) = hkdf_expand_label(secret, label, context, 32) {
+        out.copy_from_slice(v.as_slice());
+    }
+    out
+}
+
+#[total]
+fn hkdf_expand_label_16(secret: &[u8; 32], label: &[u8], context: &[u8]) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    if let Some(v) = hkdf_expand_label(secret, label, context, 16) {
+        out.copy_from_slice(v.as_slice());
+    }
+    out
+}
+
+#[total]
+fn hkdf_expand_label_12(secret: &[u8; 32], label: &[u8], context: &[u8]) -> [u8; 12] {
+    let mut out = [0u8; 12];
+    if let Some(v) = hkdf_expand_label(secret, label, context, 12) {
+        out.copy_from_slice(v.as_slice());
+    }
+    out
+}
+
+#[total]
+pub fn derive_secret(secret: &[u8; 32], label: &[u8], transcript_hash: &[u8; 32]) -> [u8; 32] {
+    hkdf_expand_label_32(secret, label, transcript_hash)
+}
+
+#[total]
+fn traffic_keys_from_secret(traffic_secret: &[u8; 32]) -> TlsTrafficKeys {
+    TlsTrafficKeys {
+        key: hkdf_expand_label_16(traffic_secret, b"key", &[]),
+        iv: hkdf_expand_label_12(traffic_secret, b"iv", &[]),
+        seq: 0,
+    }
+}
+
+#[total]
+pub fn derive_handshake_secrets(
+    shared_secret: &[u8; 32],
+    ch_sh_hash: &[u8; 32],
+) -> HandshakeSecrets {
+    let zeros = [0u8; 32];
+    let empty_hash = sha256(&[]);
+    let early_secret = hkdf_extract_sha256(&zeros, &zeros);
+    let derived_early = derive_secret(&early_secret, b"derived", &empty_hash);
+    let handshake_secret = hkdf_extract_sha256(&derived_early, shared_secret);
+    let client_hs_traffic = derive_secret(&handshake_secret, b"c hs traffic", ch_sh_hash);
+    let server_hs_traffic = derive_secret(&handshake_secret, b"s hs traffic", ch_sh_hash);
+    let client_hs_keys = traffic_keys_from_secret(&client_hs_traffic);
+    let server_hs_keys = traffic_keys_from_secret(&server_hs_traffic);
+    let client_finished_key = hkdf_expand_label_32(&client_hs_traffic, b"finished", &[]);
+    let server_finished_key = hkdf_expand_label_32(&server_hs_traffic, b"finished", &[]);
+    HandshakeSecrets {
+        early_secret,
+        handshake_secret,
+        client_hs_traffic,
+        server_hs_traffic,
+        client_hs_keys,
+        server_hs_keys,
+        client_finished_key,
+        server_finished_key,
+    }
+}
+
+#[total]
+pub fn derive_application_secrets(
+    handshake_secret: &[u8; 32],
+    sf_transcript_hash: &[u8; 32],
+) -> AppSecrets {
+    let zeros = [0u8; 32];
+    let empty_hash = sha256(&[]);
+    let derived_hs = derive_secret(handshake_secret, b"derived", &empty_hash);
+    let master_secret = hkdf_extract_sha256(&derived_hs, &zeros);
+    let client_app_traffic = derive_secret(&master_secret, b"c ap traffic", sf_transcript_hash);
+    let server_app_traffic = derive_secret(&master_secret, b"s ap traffic", sf_transcript_hash);
+    let client_app_keys = traffic_keys_from_secret(&client_app_traffic);
+    let server_app_keys = traffic_keys_from_secret(&server_app_traffic);
+    AppSecrets {
+        master_secret,
+        client_app_traffic,
+        server_app_traffic,
+        client_app_keys,
+        server_app_keys,
+    }
+}
+
+#[total]
+pub fn compute_finished_verify_data(
+    finished_key: &[u8; 32],
+    transcript_hash: &[u8; 32],
+) -> [u8; 32] {
+    hmac_sha256(finished_key, transcript_hash)
+}
+
+#[total]
+pub fn update_traffic_secret(secret: &[u8; 32]) -> ([u8; 32], TlsTrafficKeys) {
+    let next = hkdf_expand_label_32(secret, b"traffic upd", &[]);
+    let keys = traffic_keys_from_secret(&next);
+    (next, keys)
+}
+
+#[total]
+pub const fn build_key_update(request_update: u8) -> [u8; 5] {
+    [HS_KEY_UPDATE, 0x00, 0x00, 0x01, request_update]
+}
+
+impl TlsTrafficKeys {
+    #[total]
+    pub fn record_nonce(&self) -> [u8; 12]
+        ensures { result ≡ specs.tls_record_nonce_spec self.now.iv self.now.seq }
+    {
+        let mut n = self.iv;
+        let sb = self.seq.to_be_bytes();
+        n[4] = n[4] ^ sb[0];
+        n[5] = n[5] ^ sb[1];
+        n[6] = n[6] ^ sb[2];
+        n[7] = n[7] ^ sb[3];
+        n[8] = n[8] ^ sb[4];
+        n[9] = n[9] ^ sb[5];
+        n[10] = n[10] ^ sb[6];
+        n[11] = n[11] ^ sb[7];
+        n
+    }
+
+    #[total]
+    pub fn encrypt_record(
+        &mut self,
+        content_type: u8,
+        plaintext: &[u8],
+    ) -> Result<Vec<u8>, TlsError>
+        ensures {
+            ((length plaintext.now ≤ 16384) × (self.old.seq < 2 ^ 64 - 1)) →
+                (result ≡ Ok (specs.tls_encrypt_spec self.old.key self.old.iv self.old.seq content_type plaintext.now))
+                × (self.new.seq ≡ self.old.seq + 1)
+                × (self.new.key ≡ self.old.key)
+                × (self.new.iv ≡ self.old.iv)
+        }
+    {
+        if plaintext.len() > 16384 {
+            return Err(TlsError::RecordTooLarge);
+        }
+        if self.seq == u64::MAX {
+            return Err(TlsError::SequenceOverflow);
+        }
+        let mut inner = Vec::with_capacity(plaintext.len() + 1);
+        inner.extend_from_copies(plaintext);
+        inner.push(content_type);
+        let enc_len = inner.len() + 16;
+        let header: [u8; 5] = [
+            CONTENT_APPLICATION_DATA,
+            0x03,
+            0x03,
+            ((enc_len >> 8) & 0xff) as u8,
+            (enc_len & 0xff) as u8,
+        ];
+        let nonce = self.record_nonce();
+        let (ct, tag) = aes128_gcm_seal(&self.key, &nonce, &header, inner.as_slice());
+        self.seq += 1;
+        let mut out = Vec::with_capacity(5 + enc_len);
+        out.extend_from_copies(&header);
+        out.extend_from_copies(ct.as_slice());
+        out.extend_from_copies(&tag);
+        Ok(out)
+    }
+
+    #[total]
+    pub fn decrypt_record(
+        &mut self,
+        header: &[u8; 5],
+        payload: &[u8],
+    ) -> Result<(u8, Vec<u8>), TlsError>
+        ensures {
+            let ct_len = length payload.now - 16 in
+            let ct = take ct_len payload.now in
+            let tag = drop ct_len payload.now in
+            let nonce = specs.tls_record_nonce_spec self.old.iv self.old.seq in
+            let inner = xor_bytes_list ct (gcm_keystream_spec (aes128_expand_spec self.old.key) nonce (length ct)) in
+            let end = specs.strip_zero_tail inner (length inner) in
+            ((17 ≤ length payload.now) × (length payload.now ≤ 18432) × (self.old.seq < 2 ^ 64 - 1)
+             × (tag ≡ gcm_tag_spec self.old.key nonce header.now ct) × (0 < end)) →
+                (result ≡ Ok (get_or inner (end - 1) 0, take (end - 1) inner))
+                × (self.new.seq ≡ self.old.seq + 1)
+        }
+    {
+        if payload.len() < 17 || payload.len() > 18432 {
+            return Err(TlsError::DecryptFailed);
+        }
+        if self.seq == u64::MAX {
+            return Err(TlsError::SequenceOverflow);
+        }
+        let ct_len = payload.len() - 16;
+        let ct = &payload[0..ct_len];
+        let mut tag = [0u8; 16];
+        tag.copy_from_slice(&payload[ct_len..payload.len()]);
+        let nonce = self.record_nonce();
+        let Some(mut inner) = aes128_gcm_open(&self.key, &nonce, header, ct, &tag) else {
+            return Err(TlsError::DecryptFailed);
+        };
+        self.seq += 1;
+        let mut end = inner.len();
+        'strip_pad: while end > 0 && inner[end - 1] == 0 {
+            end -= 1;
+        }
+        if end == 0 {
+            return Err(TlsError::BadInnerPlaintext);
+        }
+        let content_type = inner[end - 1];
+        inner.truncate(end - 1);
+        Ok((content_type, inner))
+    }
+}
+
+#[total]
+pub fn tls_record_roundtrip(
+    keys: TlsTrafficKeys,
+    content_type: u8,
+    plaintext: &[u8],
+) -> Result<(u8, Vec<u8>), TlsError>
+    requires {
+        (length plaintext.now ≤ 16384) × (0 < content_type) × (keys.seq < 2 ^ 64 - 1)
+    }
+    ensures { result ≡ Ok (content_type, plaintext.now) }
+{
+    let mut enc_keys = keys;
+    let mut dec_keys = keys;
+    let rec = enc_keys.encrypt_record(content_type, plaintext)?;
+    if rec.len() < 5 {
+        return Err(TlsError::DecryptFailed);
+    }
+    let mut hdr = [0u8; 5];
+    hdr.copy_from_slice(&rec.as_slice()[0..5]);
+    dec_keys.decrypt_record(&hdr, &rec.as_slice()[5..rec.len()])
+}
+
+impl TlsClientKeys {
+    #[total]
+    pub fn from_entropy(entropy: &[u8; 96]) -> Option<TlsClientKeys> {
+        let mut client_random = [0u8; 32];
+        client_random.copy_from_slice(&entropy[0..32]);
+        let mut p256_raw = [0u8; 32];
+        p256_raw.copy_from_slice(&entropy[32..64]);
+        let mut x25519_sk = [0u8; 32];
+        x25519_sk.copy_from_slice(&entropy[64..96]);
+        let x25519_pk = x25519_base(&x25519_sk);
+        p256_raw[0] = p256_raw[0] & 0x7f;
+        let mut p256_sk = U256::from_be_bytes(&p256_raw);
+        let n = p256_n();
+        if p256_sk.is_zero() || !p256_sk.lt(n) {
+            p256_sk = U256::one();
+        }
+        let Affine256::Point { x, y } = p256_base_mul(p256_sk) else {
+            return None;
+        };
+        let xb = x.to_be_bytes();
+        let yb = y.to_be_bytes();
+        let mut p256_pk = [0u8; 65];
+        p256_pk[0] = 0x04;
+        let mut i: usize = 0;
+        'cp_pk: while i < 32 {
+            p256_pk[1 + i] = xb[i];
+            p256_pk[33 + i] = yb[i];
+            i += 1;
+        }
+        Some(TlsClientKeys {
+            client_random,
+            p256_sk,
+            p256_pk,
+            x25519_sk,
+            x25519_pk,
+        })
+    }
+}
+
+#[total]
+fn is_ip_literal(host: &str) -> bool {
+    let b = host.as_bytes();
+    if b.is_empty() {
+        return true;
+    }
+    let mut has_colon = false;
+    let mut all_v4_chars = true;
+    let mut i: usize = 0;
+    'ip_c: while i < b.len() {
+        let c = b[i];
+        if c == 58 {
+            has_colon = true;
+        }
+        if !((c >= 48 && c <= 57) || c == 46) {
+            all_v4_chars = false;
+        }
+        i += 1;
+    }
+    has_colon || all_v4_chars
+}
+
+#[total]
+pub fn build_client_hello(
+    hostname: &str,
+    keys: &TlsClientKeys,
+    legacy_session_id: &[u8; 32],
+) -> Result<Vec<u8>, TlsError> {
+    let hb = hostname.as_bytes();
+    if hb.len() > 255 {
+        return Err(TlsError::InvalidParameter);
+    }
+    let mut exts: Vec<u8> = Vec::with_capacity(256);
+
+    if !is_ip_literal(hostname) && !hb.is_empty() {
+        let list_len = 3 + hb.len();
+        let ext_len = 2 + list_len;
+        push_u16_be(&mut exts, 0x0000);
+        push_u16_be(&mut exts, ext_len as u16);
+        push_u16_be(&mut exts, list_len as u16);
+        exts.push(0x00);
+        push_u16_be(&mut exts, hb.len() as u16);
+        exts.extend_from_copies(hb);
+    }
+
+    push_u16_be(&mut exts, 0x002b);
+    push_u16_be(&mut exts, 3);
+    exts.push(2);
+    push_u16_be(&mut exts, 0x0304);
+
+    push_u16_be(&mut exts, 0x000a);
+    push_u16_be(&mut exts, 6);
+    push_u16_be(&mut exts, 4);
+    push_u16_be(&mut exts, GROUP_SECP256R1);
+    push_u16_be(&mut exts, GROUP_X25519);
+
+    push_u16_be(&mut exts, 0x000d);
+    push_u16_be(&mut exts, 14);
+    push_u16_be(&mut exts, 12);
+    push_u16_be(&mut exts, 0x0804);
+    push_u16_be(&mut exts, 0x0805);
+    push_u16_be(&mut exts, 0x0403);
+    push_u16_be(&mut exts, 0x0503);
+    push_u16_be(&mut exts, 0x0401);
+    push_u16_be(&mut exts, 0x0501);
+
+    push_u16_be(&mut exts, 0x002d);
+    push_u16_be(&mut exts, 2);
+    exts.push(1);
+    exts.push(1);
+
+    push_u16_be(&mut exts, 0x0010);
+    push_u16_be(&mut exts, 11);
+    push_u16_be(&mut exts, 9);
+    exts.push(8);
+    exts.extend_from_copies(b"http/1.1");
+
+    let ks_list_len: u16 = (4 + 65) + (4 + 32);
+    push_u16_be(&mut exts, 0x0033);
+    push_u16_be(&mut exts, ks_list_len + 2);
+    push_u16_be(&mut exts, ks_list_len);
+    push_u16_be(&mut exts, GROUP_SECP256R1);
+    push_u16_be(&mut exts, 65);
+    exts.extend_from_copies(&keys.p256_pk);
+    push_u16_be(&mut exts, GROUP_X25519);
+    push_u16_be(&mut exts, 32);
+    exts.extend_from_copies(&keys.x25519_pk);
+
+    if exts.len() > 65535 {
+        return Err(TlsError::RecordTooLarge);
+    }
+
+    let mut body: Vec<u8> = Vec::with_capacity(80 + exts.len());
+    body.push(0x03);
+    body.push(0x03);
+    body.extend_from_copies(&keys.client_random);
+    body.push(32);
+    body.extend_from_copies(legacy_session_id);
+    push_u16_be(&mut body, 2);
+    push_u16_be(&mut body, TLS_AES_128_GCM_SHA256);
+    body.push(1);
+    body.push(0);
+    push_u16_be(&mut body, exts.len() as u16);
+    body.extend_from_copies(exts.as_slice());
+
+    let mut msg = Vec::with_capacity(4 + body.len());
+    msg.push(HS_CLIENT_HELLO);
+    push_u24_be(&mut msg, body.len());
+    msg.extend_from_copies(body.as_slice());
+    Ok(msg)
+}
+
+#[total]
+pub fn wrap_plaintext_record(
+    content_type: u8,
+    legacy_minor: u8,
+    payload: &[u8],
+) -> Result<Vec<u8>, TlsError> {
+    if payload.len() > 16384 {
+        return Err(TlsError::RecordTooLarge);
+    }
+    let mut out = Vec::with_capacity(5 + payload.len());
+    out.push(content_type);
+    out.push(0x03);
+    out.push(legacy_minor);
+    push_u16_be(&mut out, payload.len() as u16);
+    out.extend_from_copies(payload);
+    Ok(out)
+}
+
+#[total]
+pub fn parse_server_hello(hs_body: &[u8]) -> Result<ParsedServerHello, TlsError> {
+    if hs_body.len() < 38 {
+        return Err(TlsError::InvalidHandshakeMessage);
+    }
+    if hs_body[0] != 0x03 || hs_body[1] != 0x03 {
+        return Err(TlsError::UnsupportedVersion);
+    }
+    let mut server_random = [0u8; 32];
+    server_random.copy_from_slice(&hs_body[2..34]);
+    if server_random == HELLO_RETRY_RANDOM {
+        return Err(TlsError::HelloRetryUnsupported);
+    }
+    if is_downgrade_random(&server_random) {
+        return Err(TlsError::DowngradeDetected);
+    }
+    let sid_len = hs_body[34] as usize;
+    if sid_len > 32 || hs_body.len() < 35 + sid_len + 5 {
+        return Err(TlsError::InvalidHandshakeMessage);
+    }
+    let mut legacy_session_id = Vec::with_capacity(sid_len);
+    legacy_session_id.extend_from_copies(&hs_body[35..35 + sid_len]);
+    let off = 35 + sid_len;
+    let Some(cipher) = read_u16_be(hs_body, off) else {
+        return Err(TlsError::InvalidHandshakeMessage);
+    };
+    if cipher != TLS_AES_128_GCM_SHA256 {
+        return Err(TlsError::UnsupportedCipherSuite);
+    }
+    if hs_body[off + 2] != 0 {
+        return Err(TlsError::InvalidHandshakeMessage);
+    }
+    let Some(ext_total) = read_u16_be(hs_body, off + 3) else {
+        return Err(TlsError::InvalidHandshakeMessage);
+    };
+    let ext_start = off + 5;
+    let ext_len = ext_total as usize;
+    if hs_body.len() - ext_start != ext_len {
+        return Err(TlsError::InvalidHandshakeMessage);
+    }
+    let exts = &hs_body[ext_start..hs_body.len()];
+    let mut pos: usize = 0;
+    let mut got_v13 = false;
+    let mut chosen_group: Option<TlsGroup> = None;
+    let mut peer_key: Vec<u8> = Vec::new();
+    'sh_ext: while pos < exts.len() {
+        let Some(ext_type) = read_u16_be(exts, pos) else {
+            return Err(TlsError::InvalidHandshakeMessage);
+        };
+        let Some(elen_u16) = read_u16_be(exts, pos + 2) else {
+            return Err(TlsError::InvalidHandshakeMessage);
+        };
+        let elen = elen_u16 as usize;
+        pos += 4;
+        if elen > exts.len() - pos {
+            return Err(TlsError::InvalidHandshakeMessage);
+        }
+        let edata = &exts[pos..pos + elen];
+        pos += elen;
+        if ext_type == 0x002b {
+            if got_v13 {
+                return Err(TlsError::InvalidHandshakeMessage);
+            }
+            if edata.len() == 2 && edata[0] == 0x03 && edata[1] == 0x04 {
+                got_v13 = true;
+            } else {
+                return Err(TlsError::UnsupportedVersion);
+            }
+        } else if ext_type == 0x0033 {
+            if chosen_group.is_some() {
+                return Err(TlsError::InvalidHandshakeMessage);
+            }
+            let Some(grp) = read_u16_be(edata, 0) else {
+                return Err(TlsError::InvalidKeyShare);
+            };
+            let Some(klen_u16) = read_u16_be(edata, 2) else {
+                return Err(TlsError::InvalidKeyShare);
+            };
+            let klen = klen_u16 as usize;
+            if 4 + klen != edata.len() {
+                return Err(TlsError::InvalidKeyShare);
+            }
+            if grp == GROUP_SECP256R1 && klen == 65 {
+                chosen_group = Some(TlsGroup::Secp256r1);
+                peer_key.clear();
+                peer_key.extend_from_copies(&edata[4..4 + klen]);
+            } else if grp == GROUP_X25519 && klen == 32 {
+                chosen_group = Some(TlsGroup::X25519);
+                peer_key.clear();
+                peer_key.extend_from_copies(&edata[4..4 + klen]);
+            } else {
+                return Err(TlsError::InvalidKeyShare);
+            }
+        }
+    }
+    if !got_v13 {
+        return Err(TlsError::UnsupportedVersion);
+    }
+    let Some(group) = chosen_group else {
+        return Err(TlsError::MissingKeyShare);
+    };
+    Ok(ParsedServerHello {
+        server_random,
+        legacy_session_id,
+        session_id_nonempty: sid_len > 0,
+        group,
+        peer_public_key: peer_key,
+    })
+}
+
+#[total]
+pub fn validate_encrypted_extensions(body: &[u8]) -> Result<(), TlsError> {
+    let Some(total_u16) = read_u16_be(body, 0) else {
+        return Err(TlsError::InvalidHandshakeMessage);
+    };
+    let total = total_u16 as usize;
+    if 2 + total != body.len() {
+        return Err(TlsError::InvalidHandshakeMessage);
+    }
+    let exts = &body[2..body.len()];
+    let mut pos: usize = 0;
+    let mut saw_alpn = false;
+    'ee_ext: while pos < exts.len() {
+        let Some(ext_type) = read_u16_be(exts, pos) else {
+            return Err(TlsError::InvalidHandshakeMessage);
+        };
+        let Some(elen_u16) = read_u16_be(exts, pos + 2) else {
+            return Err(TlsError::InvalidHandshakeMessage);
+        };
+        let elen = elen_u16 as usize;
+        pos += 4;
+        if elen > exts.len() - pos {
+            return Err(TlsError::InvalidHandshakeMessage);
+        }
+        let edata = &exts[pos..pos + elen];
+        pos += elen;
+        if ext_type == 0x0010 {
+            if saw_alpn
+                || edata.len() != 11
+                || edata != &[0x00, 0x09, 0x08, b'h', b't', b't', b'p', b'/', b'1', b'.', b'1']
+            {
+                return Err(TlsError::InvalidHandshakeMessage);
+            }
+            saw_alpn = true;
+        }
+    }
+    Ok(())
+}
+
+#[total]
+pub fn compute_shared_secret(
+    keys: &TlsClientKeys,
+    sh: &ParsedServerHello,
+) -> Option<[u8; 32]> {
+    match sh.group {
+        TlsGroup::X25519 => {
+            if sh.peer_public_key.len() != 32 {
+                return None;
+            }
+            let mut peer = [0u8; 32];
+            peer.copy_from_slice(sh.peer_public_key.as_slice());
+            let shared = x25519(&keys.x25519_sk, &peer);
+            if x25519_is_zero(&shared) {
+                None
+            } else {
+                Some(shared)
+            }
+        }
+        TlsGroup::Secp256r1 => {
+            if sh.peer_public_key.len() != 65 || sh.peer_public_key[0] != 0x04 {
+                return None;
+            }
+            let mut xb = [0u8; 32];
+            let mut yb = [0u8; 32];
+            xb.copy_from_slice(&sh.peer_public_key[1..33]);
+            yb.copy_from_slice(&sh.peer_public_key[33..65]);
+            let px = U256::from_be_bytes(&xb);
+            let py = U256::from_be_bytes(&yb);
+            let p = p256_p();
+            if !px.lt(p) || !py.lt(p) || !is_on_p256(px, py) {
+                return None;
+            }
+            let Affine256::Point { x, y: _ } = p256_scalar_mul(keys.p256_sk, px, py) else {
+                return None;
+            };
+            Some(x.to_be_bytes())
+        }
+    }
+}
+
+#[total]
+pub fn parse_certificate_message(hs_body: &[u8]) -> Result<Vec<Vec<u8>>, TlsError> {
+    if hs_body.len() < 4 {
+        return Err(TlsError::InvalidCertificateList);
+    }
+    let ctx_len = hs_body[0] as usize;
+    if hs_body.len() < 1 + ctx_len + 3 {
+        return Err(TlsError::InvalidCertificateList);
+    }
+    let list_off = 1 + ctx_len;
+    let Some(list_len) = read_u24_be(hs_body, list_off) else {
+        return Err(TlsError::InvalidCertificateList);
+    };
+    let entries_start = list_off + 3;
+    if hs_body.len() - entries_start != list_len {
+        return Err(TlsError::InvalidCertificateList);
+    }
+    let entries = &hs_body[entries_start..hs_body.len()];
+    let mut certs: Vec<Vec<u8>> = Vec::new();
+    let mut pos: usize = 0;
+    'cert_e: while pos < entries.len() {
+        let Some(clen) = read_u24_be(entries, pos) else {
+            return Err(TlsError::InvalidCertificateList);
+        };
+        pos += 3;
+        if clen == 0 || clen > entries.len() - pos {
+            return Err(TlsError::InvalidCertificateList);
+        }
+        let mut der = Vec::with_capacity(clen);
+        der.extend_from_copies(&entries[pos..pos + clen]);
+        certs.push(der);
+        pos += clen;
+        let Some(elen_u16) = read_u16_be(entries, pos) else {
+            return Err(TlsError::InvalidCertificateList);
+        };
+        let elen = elen_u16 as usize;
+        pos += 2;
+        if elen > entries.len() - pos {
+            return Err(TlsError::InvalidCertificateList);
+        }
+        pos += elen;
+    }
+    if certs.is_empty() {
+        return Err(TlsError::InvalidCertificateList);
+    }
+    Ok(certs)
+}
+
+#[total]
+pub fn verify_certificate_verify(
+    hs_body: &[u8],
+    leaf_key: &CertPublicKey,
+    transcript_hash: &[u8; 32],
+) -> Result<(), TlsError> {
+    if hs_body.len() < 4 {
+        return Err(TlsError::InvalidHandshakeMessage);
+    }
+    let Some(scheme) = read_u16_be(hs_body, 0) else {
+        return Err(TlsError::InvalidHandshakeMessage);
+    };
+    let Some(slen_u16) = read_u16_be(hs_body, 2) else {
+        return Err(TlsError::InvalidHandshakeMessage);
+    };
+    let slen = slen_u16 as usize;
+    if 4 + slen != hs_body.len() {
+        return Err(TlsError::InvalidHandshakeMessage);
+    }
+    let sig = &hs_body[4..hs_body.len()];
+
+    let mut content = Vec::with_capacity(130);
+    content.extend_with_copies(0x20u8, 64);
+    content.extend_from_copies(b"TLS 1.3, server CertificateVerify");
+    content.push(0x00);
+    content.extend_from_copies(transcript_hash);
+
+    let ok = match (scheme, leaf_key) {
+        (0x0804, CertPublicKey::Rsa { n, e }) => {
+            rsa_verify_pss(RsaPssAlg::Sha256, n.as_slice(), e.as_slice(), content.as_slice(), sig)
+        }
+        (0x0805, CertPublicKey::Rsa { n, e }) => {
+            rsa_verify_pss(RsaPssAlg::Sha384, n.as_slice(), e.as_slice(), content.as_slice(), sig)
+        }
+        (0x0401, CertPublicKey::Rsa { n, e }) => rsa_verify_pkcs1_v15(
+            RsaHashAlg::Sha256,
+            n.as_slice(),
+            e.as_slice(),
+            content.as_slice(),
+            sig,
+            128,
+        ),
+        (0x0501, CertPublicKey::Rsa { n, e }) => rsa_verify_pkcs1_v15(
+            RsaHashAlg::Sha384,
+            n.as_slice(),
+            e.as_slice(),
+            content.as_slice(),
+            sig,
+            128,
+        ),
+        (0x0403, CertPublicKey::EcP256(vk)) => verify_es256_der(vk, content.as_slice(), sig),
+        (0x0503, CertPublicKey::EcP384(vk)) => verify_es384_der(vk, content.as_slice(), sig),
+        _ => return Err(TlsError::UnsupportedSignatureScheme),
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(TlsError::BadCertificateVerify)
+    }
+}
+
+#[total]
+pub fn build_client_finished(
+    client_finished_key: &[u8; 32],
+    transcript_hash: &[u8; 32],
+) -> Vec<u8>
+    ensures { length result ≡ 36 }
+{
+    let vd = compute_finished_verify_data(client_finished_key, transcript_hash);
+    let mut out = Vec::with_capacity(36);
+    out.push(HS_FINISHED);
+    out.push(0);
+    out.push(0);
+    out.push(32);
+    out.extend_from_copies(&vd);
+    out
+}

@@ -1,0 +1,17 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.crypto_tls_tests.crate.given use from_hex-given, test_x25519_rfc7748-given
+from RattleGenerated.Prelude use ◌-◌, ◌≤◌
+
+abbrev pub from_hex {𝓁} : from_hex-given {𝓁, _}
+from_hex = record {
+  hx = λ now. now.i ≤ now.pairs;
+  hx-measure = λ now. now.pairs - now.i;
+}
+
+abbrev pub test_x25519_rfc7748 {𝓁} : test_x25519_rfc7748-given {𝓁, _}
+test_x25519_rfc7748 = record {
+  x_iter = λ now. now.iter ≤ 1000;
+  x_iter-measure = λ now. 1000 - now.iter;
+}

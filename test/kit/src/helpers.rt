@@ -1,0 +1,502 @@
+use endgate_auth::{
+    AUTH_SELF_SIGNED, ES384, JsonWebToken, encode_long_string, encode_subject_public_key_info,
+};
+use endgate_crypto::P384SigningKey;
+use endgate_formats::{
+    Compression, JsonValue, Level, Levels, batch, push_u64_dec, to_json_string,
+};
+use endgate_kernel::{ProxyConfig, ServerPing, parse_server_ping};
+use endgate_net::{
+    Connection, answer_sdp, offer_request, parse_response, probe_request, response_complete,
+};
+use endgate_protocol::{BStr, Bytes, ProtocolVersion, encode, ids};
+use endgate_shell::{
+    Logger, ProxyServer, ProxyStartOptions, RollingRandomAccessFileAppender,
+    TerminalConsoleAppender, UdpSocketOs, format_host_port, sockaddr_to_std, std_to_sockaddr,
+};
+use endgate_wire::{Reader, Writer};
+use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::os::linux;
+use std::sync::Arc;
+use std::time::{Duration, UNIX_EPOCH};
+
+const START_GAME_V2259_TAIL: [u8; 1026] = [
+    2, 0, 0, 128, 63, 0, 0, 0, 64, 0, 0, 64, 64, 0, 0, 128, 64, 0, 0, 160, 64, 7, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 6, 112, 108, 97, 105, 110, 115, 2, 2, 4, 1, 4, 2, 128, 1, 4, 1, 0, 1, 1, 1, 208, 15,
+    1, 1, 3, 101, 100, 117, 0, 0, 0, 63, 0, 0, 128, 62, 1, 1, 1, 4, 4, 1, 1, 40, 18, 99, 111, 109,
+    109, 97, 110, 100, 66, 108, 111, 99, 107, 79, 117, 116, 112, 117, 116, 1, 1, 1, 15, 100, 111,
+    68, 97, 121, 76, 105, 103, 104, 116, 67, 121, 99, 108, 101, 1, 1, 1, 13, 100, 111, 69, 110,
+    116, 105, 116, 121, 68, 114, 111, 112, 115, 1, 1, 1, 10, 100, 111, 70, 105, 114, 101, 84, 105,
+    99, 107, 1, 1, 1, 13, 114, 101, 99, 105, 112, 101, 115, 85, 110, 108, 111, 99, 107, 1, 1, 1,
+    17, 100, 111, 76, 105, 109, 105, 116, 101, 100, 67, 114, 97, 102, 116, 105, 110, 103, 1, 1, 0,
+    9, 100, 111, 77, 111, 98, 76, 111, 111, 116, 1, 1, 1, 13, 100, 111, 77, 111, 98, 83, 112, 97,
+    119, 110, 105, 110, 103, 1, 1, 1, 11, 100, 111, 84, 105, 108, 101, 68, 114, 111, 112, 115, 1,
+    1, 1, 14, 100, 111, 87, 101, 97, 116, 104, 101, 114, 67, 121, 99, 108, 101, 1, 1, 1, 14, 100,
+    114, 111, 119, 110, 105, 110, 103, 68, 97, 109, 97, 103, 101, 1, 1, 1, 10, 102, 97, 108, 108,
+    68, 97, 109, 97, 103, 101, 1, 1, 1, 10, 102, 105, 114, 101, 68, 97, 109, 97, 103, 101, 1, 1, 1,
+    13, 107, 101, 101, 112, 73, 110, 118, 101, 110, 116, 111, 114, 121, 1, 1, 0, 11, 109, 111, 98,
+    71, 114, 105, 101, 102, 105, 110, 103, 1, 1, 1, 3, 112, 118, 112, 1, 1, 1, 15, 115, 104, 111,
+    119, 67, 111, 111, 114, 100, 105, 110, 97, 116, 101, 115, 1, 1, 0, 15, 112, 108, 97, 121, 101,
+    114, 87, 97, 121, 112, 111, 105, 110, 116, 115, 1, 2, 1, 0, 0, 0, 10, 108, 111, 99, 97, 116,
+    111, 114, 98, 97, 114, 1, 1, 1, 14, 115, 104, 111, 119, 68, 97, 121, 115, 80, 108, 97, 121,
+    101, 100, 1, 1, 0, 19, 110, 97, 116, 117, 114, 97, 108, 82, 101, 103, 101, 110, 101, 114, 97,
+    116, 105, 111, 110, 1, 1, 1, 11, 116, 110, 116, 69, 120, 112, 108, 111, 100, 101, 115, 1, 1, 1,
+    19, 115, 101, 110, 100, 67, 111, 109, 109, 97, 110, 100, 70, 101, 101, 100, 98, 97, 99, 107, 1,
+    1, 1, 21, 109, 97, 120, 67, 111, 109, 109, 97, 110, 100, 67, 104, 97, 105, 110, 76, 101, 110,
+    103, 116, 104, 1, 2, 254, 255, 1, 0, 10, 100, 111, 73, 110, 115, 111, 109, 110, 105, 97, 1, 1,
+    1, 20, 99, 111, 109, 109, 97, 110, 100, 66, 108, 111, 99, 107, 115, 69, 110, 97, 98, 108, 101,
+    100, 1, 1, 1, 15, 114, 97, 110, 100, 111, 109, 84, 105, 99, 107, 83, 112, 101, 101, 100, 1, 2,
+    1, 0, 0, 0, 18, 100, 111, 73, 109, 109, 101, 100, 105, 97, 116, 101, 82, 101, 115, 112, 97,
+    119, 110, 1, 1, 0, 17, 115, 104, 111, 119, 68, 101, 97, 116, 104, 77, 101, 115, 115, 97, 103,
+    101, 115, 1, 1, 1, 20, 102, 117, 110, 99, 116, 105, 111, 110, 67, 111, 109, 109, 97, 110, 100,
+    76, 105, 109, 105, 116, 1, 2, 16, 39, 0, 0, 11, 115, 112, 97, 119, 110, 82, 97, 100, 105, 117,
+    115, 1, 2, 10, 0, 0, 0, 8, 115, 104, 111, 119, 84, 97, 103, 115, 1, 1, 1, 12, 102, 114, 101,
+    101, 122, 101, 68, 97, 109, 97, 103, 101, 1, 1, 1, 20, 114, 101, 115, 112, 97, 119, 110, 66,
+    108, 111, 99, 107, 115, 69, 120, 112, 108, 111, 100, 101, 1, 1, 1, 16, 115, 104, 111, 119, 66,
+    111, 114, 100, 101, 114, 69, 102, 102, 101, 99, 116, 1, 1, 1, 18, 115, 104, 111, 119, 82, 101,
+    99, 105, 112, 101, 77, 101, 115, 115, 97, 103, 101, 115, 1, 1, 1, 25, 112, 108, 97, 121, 101,
+    114, 115, 83, 108, 101, 101, 112, 105, 110, 103, 80, 101, 114, 99, 101, 110, 116, 97, 103, 101,
+    1, 2, 100, 0, 0, 0, 25, 112, 114, 111, 106, 101, 99, 116, 105, 108, 101, 115, 67, 97, 110, 66,
+    114, 101, 97, 107, 66, 108, 111, 99, 107, 115, 1, 1, 1, 21, 116, 110, 116, 69, 120, 112, 108,
+    111, 115, 105, 111, 110, 68, 114, 111, 112, 68, 101, 99, 97, 121, 1, 1, 0, 14, 105, 110, 118,
+    105, 115, 105, 98, 108, 101, 65, 114, 109, 111, 114, 1, 1, 0, 0, 0, 0, 0, 1, 1, 1, 1, 4, 0, 0,
+    0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 7, 49, 46, 50, 54, 46, 52, 48, 16, 0, 0, 0, 16, 0, 0, 0, 1, 3,
+    98, 116, 110, 10, 104, 116, 116, 112, 58, 47, 47, 101, 100, 117, 0, 1, 1, 4, 1, 3, 108, 118,
+    108, 5, 119, 111, 114, 108, 100, 36, 49, 49, 49, 49, 49, 49, 49, 49, 45, 50, 50, 50, 50, 45,
+    51, 51, 51, 51, 45, 52, 52, 52, 52, 45, 53, 53, 53, 53, 53, 53, 53, 53, 53, 53, 53, 53, 1, 80,
+    1, 100, 0, 0, 0, 0, 0, 0, 0, 242, 192, 1, 0, 6, 99, 111, 114, 114, 45, 49, 1, 7, 49, 46, 50,
+    54, 46, 52, 48, 10, 0, 0, 20, 26, 153, 190, 28, 0, 0, 0, 136, 136, 119, 119, 102, 102, 102,
+    102, 0, 0, 0, 0, 0, 0, 153, 153, 1, 1, 1, 0, 3, 115, 114, 118, 3, 115, 99, 110, 3, 119, 108,
+    100, 3, 111, 119, 110,
+];
+
+const CMD_REQ_V2259_TAIL: [u8; 92] = [
+    16, 97, 117, 116, 111, 109, 97, 116, 105, 111, 110, 112, 108, 97, 121, 101, 114, 239, 205, 171,
+    137, 103, 69, 35, 1, 16, 50, 84, 118, 152, 186, 220, 254, 5, 114, 101, 113, 45, 49, 254, 255,
+    255, 255, 255, 255, 255, 255, 1, 42, 116, 101, 115, 116, 102, 111, 114, 98, 108, 111, 99, 107,
+    99, 111, 109, 109, 97, 110, 100, 100, 111, 101, 115, 110, 111, 116, 105, 103, 110, 111, 114,
+    101, 98, 108, 111, 99, 107, 115, 116, 97, 116, 101, 0,
+];
+
+#[partial]
+#[unconfined]
+pub fn real_unix_u64() -> u64 {
+    match UNIX_EPOCH.try_elapsed() {
+        Ok(d) => d.as_secs(),
+        Err(_) => 1_750_000_000,
+    }
+}
+
+#[partial]
+#[unconfined]
+pub fn real_unix_i64() -> i64 {
+    let u = real_unix_u64();
+    if u <= (i64::MAX as u64) {
+        u as i64
+    } else {
+        i64::MAX
+    }
+}
+
+#[total]
+pub fn make_p384_key(seed: u8) -> Option<P384SigningKey> {
+    let mut raw = [0u8; 48];
+    let mut i: usize = 0;
+    'mpk: while i < 48 {
+        raw[i] = seed.wrapping_add((((i.wrapping_mul(13)).wrapping_add(7)) & 0xff) as u8);
+        i += 1;
+    }
+    raw[0] = raw[0] & 0x3f;
+    raw[47] = raw[47] | 1;
+    P384SigningKey::from_bytes(raw)
+}
+
+#[total]
+pub fn fill_det_entropy(seed: u8) -> [u8; 160] {
+    let mut out = [0u8; 160];
+    let mut i: usize = 0;
+    'fde: while i < 160 {
+        out[i] = seed.wrapping_add((((i.wrapping_mul(19)).wrapping_add(11)) & 0xff) as u8);
+        i += 1;
+    }
+    out
+}
+
+#[total]
+pub fn decode_raw_text(body: &Bytes) -> Option<BStr> {
+    let mut r = Reader::new(body);
+    let _ = r.bool().ok()?;
+    let _ = r.uvarint32().ok()?;
+    let _ = r.u8().ok()?;
+    r.str().ok()
+}
+
+#[total]
+pub fn encode_one(frame: Vec<u8>, comp: Option<Compression>) -> Vec<u8> {
+    let mut v = Vec::with_capacity(1);
+    v.push(frame);
+    match batch::encode(v.as_slice(), comp) {
+        Ok(out) => out,
+        Err(_) => Vec::new(),
+    }
+}
+
+#[total]
+pub fn make_start_game(unique_id: i64, runtime_id: u64, dim_zz: u8) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.uvarint32(ids::START_GAME_PACKET);
+    w.varint64(unique_id);
+    w.uvarint64(runtime_id);
+    w.put_slice(&START_GAME_V2259_TAIL[0..38]);
+    w.u8(dim_zz);
+    w.put_slice(&START_GAME_V2259_TAIL[39..START_GAME_V2259_TAIL.len()]);
+    w.into_bytes().into_vec()
+}
+
+#[total]
+pub fn make_command_request(cmd: &str) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.uvarint32(ids::COMMAND_REQUEST_PACKET);
+    w.str_raw(cmd.as_bytes());
+    w.put_slice(&CMD_REQ_V2259_TAIL[..91]);
+    w.into_bytes().into_vec()
+}
+
+#[total]
+pub fn build_client_login(cli_sk: &P384SigningKey, name: &str) -> Option<Vec<u8>> {
+    build_client_login_for(ProtocolVersion::MAXIMUM_VERSION, cli_sk, name)
+}
+
+#[total]
+pub fn build_client_login_for(
+    v: ProtocolVersion,
+    cli_sk: &P384SigningKey,
+    name: &str,
+) -> Option<Vec<u8>> {
+    let vk = cli_sk.verifying_key()?;
+    let cpk = encode_subject_public_key_info(&vk);
+    let mut hdr_f = Vec::with_capacity(2);
+    hdr_f.push((String::from("alg"), JsonValue::Str(String::from(ES384))));
+    hdr_f.push((String::from("x5u"), JsonValue::Str(cpk.clone())));
+    let header = JsonValue::Object(hdr_f);
+
+    let mut tok_f = Vec::with_capacity(2);
+    tok_f.push((String::from("cpk"), JsonValue::Str(cpk)));
+    tok_f.push((String::from("xname"), JsonValue::Str(String::from(name))));
+    let token = JsonWebToken::sign(cli_sk, &header, &JsonValue::Object(tok_f))?;
+
+    let mut cd_f = Vec::with_capacity(1);
+    cd_f.push((
+        String::from("ThirdPartyName"),
+        JsonValue::Str(String::from(name)),
+    ));
+    let cd = JsonWebToken::sign(cli_sk, &header, &JsonValue::Object(cd_f))?;
+
+    let mut auth_f = Vec::with_capacity(2);
+    auth_f.push((
+        String::from("AuthenticationType"),
+        JsonValue::Int(AUTH_SELF_SIGNED),
+    ));
+    auth_f.push((String::from("Token"), JsonValue::Str(token)));
+    let auth_s = to_json_string(&JsonValue::Object(auth_f));
+    if auth_s.as_bytes().len() > 2147483647 || cd.as_bytes().len() > 2147483647 {
+        return None;
+    }
+    let mut req = Vec::new();
+    encode_long_string(&mut req, auth_s.as_bytes());
+    encode_long_string(&mut req, cd.as_bytes());
+    Some(encode::encode_login(v, v.get_protocol(), &Bytes::from_vec(req)).into_vec())
+}
+
+#[partial]
+#[unconfined]
+pub fn http_roundtrip(host: &str, port: u16, req: &[u8], timeout_ms: u64) -> Option<Vec<u8>> {
+    let target = format_host_port(host, port);
+    let mut s = TcpStream::connect(target.as_str()).ok()?;
+    let dur = Duration::from_millis(timeout_ms);
+    let _ = s.set_read_timeout(Some(dur));
+    let _ = s.set_write_timeout(Some(dur));
+    s.write_all(req).ok()?;
+    let mut out = Vec::with_capacity(2048);
+    let mut buf = [0u8; 4096];
+    let mut spins: usize = 0;
+    while spins < 256 {
+        spins += 1;
+        match s.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let lim = if n <= buf.len() { n } else { buf.len() };
+                out.extend_from_copies(&buf[0..lim]);
+                if response_complete(out.as_slice()) {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    Some(out)
+}
+
+#[partial]
+#[unconfined]
+pub fn nethernet_ping(host: &str, port: u16, timeout_ms: u64) -> Option<ServerPing> {
+    let authority = format_host_port(host, port);
+    let req = probe_request(authority.as_str());
+    let raw = http_roundtrip(host, port, req.as_slice(), timeout_ms)?;
+    let (status, body) = parse_response(raw.as_slice()).ok()?;
+    if status != 200 {
+        return None;
+    }
+    let text = core::str::from_utf8(body).ok()?;
+    parse_server_ping(text)
+}
+
+#[partial]
+#[unconfined]
+pub fn nethernet_post_offer(
+    host: &str,
+    port: u16,
+    network_id: u64,
+    offer_sdp: &str,
+    timeout_ms: u64,
+) -> Option<String> {
+    let authority = format_host_port(host, port);
+    let req = offer_request(authority.as_str(), network_id, offer_sdp);
+    let raw = http_roundtrip(host, port, req.as_slice(), timeout_ms)?;
+    answer_sdp(raw.as_slice()).ok()
+}
+
+#[partial]
+#[unconfined]
+pub fn pump_client_udp(conn: &mut Connection, udp: &UdpSocketOs, t: u64, buf: &mut [u8]) {
+    while let Some(tx) = conn.poll_transmit() {
+        let _ = udp.sendto(tx.contents.as_slice(), std_to_sockaddr(tx.destination));
+    }
+    let mut g: usize = 0;
+    while g < 64 {
+        g += 1;
+        match udp.recvfrom(buf) {
+            Ok((n, src_sa)) if n <= buf.len() => {
+                conn.handle_datagram(t, sockaddr_to_std(src_sa), &buf[0..n]);
+            }
+            _ => break,
+        }
+    }
+    conn.handle_timeout(t);
+    while let Some(tx) = conn.poll_transmit() {
+        let _ = udp.sendto(tx.contents.as_slice(), std_to_sockaddr(tx.destination));
+    }
+}
+
+#[partial]
+#[unconfined]
+pub fn build_proxy_config(motd: &str, servers: &[(&str, u16)]) -> Option<ProxyConfig> {
+    let mut toml = String::from("config-version = \"0.0.1\"\nbind = \"127.0.0.1:0\"\nmotd = \"");
+    toml.push_str(motd);
+    toml.push_str("\"\nshow-max-players = 100\nonline-mode = false\nplayer-info-forwarding-mode = \"none\"\n[packet-limiter]\ninterval = 7\npackets-per-second = -1\nbytes-per-second = -1\ndecompressed-bytes-per-second = -1\n[servers]\n");
+    let mut i: usize = 0;
+    while i < servers.len() {
+        let (name, port) = servers[i];
+        let hp = format_host_port("127.0.0.1", port);
+        toml.push_str(name);
+        toml.push_str(" = \"");
+        toml.push_str(hp.as_str());
+        toml.push_str("\"\n");
+        i += 1;
+    }
+    toml.push_str("try = [");
+    let mut j: usize = 0;
+    while j < servers.len() {
+        if j > 0 {
+            toml.push_str(", ");
+        }
+        toml.push_str("\"");
+        toml.push_str(servers[j].0);
+        toml.push_str("\"");
+        j += 1;
+    }
+    toml.push_str("]\n[advanced]\nlogin-ratelimit = 0\ncommand-rate-limit = 0\n");
+    ProxyConfig::from_toml_str(toml.as_str()).ok()
+}
+
+#[partial]
+#[unconfined]
+pub fn build_proxy_config_with_control(
+    motd: &str,
+    servers: &[(&str, u16)],
+) -> Option<ProxyConfig> {
+    let mut toml = String::from("config-version = \"0.0.1\"\nbind = \"127.0.0.1:0\"\nmotd = \"");
+    toml.push_str(motd);
+    toml.push_str("\"\nshow-max-players = 100\nonline-mode = false\nplayer-info-forwarding-mode = \"none\"\n[packet-limiter]\ninterval = 7\npackets-per-second = -1\nbytes-per-second = -1\ndecompressed-bytes-per-second = -1\n[servers]\n");
+    let mut i: usize = 0;
+    while i < servers.len() {
+        let (name, port) = servers[i];
+        let hp = format_host_port("127.0.0.1", port);
+        toml.push_str(name);
+        toml.push_str(" = \"");
+        toml.push_str(hp.as_str());
+        toml.push_str("\"\n");
+        i += 1;
+    }
+    toml.push_str("try = [");
+    let mut j: usize = 0;
+    while j < servers.len() {
+        if j > 0 {
+            toml.push_str(", ");
+        }
+        toml.push_str("\"");
+        toml.push_str(servers[j].0);
+        toml.push_str("\"");
+        j += 1;
+    }
+    toml.push_str("]\n[advanced]\nlogin-ratelimit = 0\ncommand-rate-limit = 0\n[plugins]\nping-timeout-ms = 500\nauth-timeout-ms = 2000\nroute-timeout-ms = 1500\ncommand-timeout-ms = 1000\n");
+    ProxyConfig::from_toml_str(toml.as_str()).ok()
+}
+
+pub struct LogCapture {
+    pub path: String,
+    pub logger: Arc<Logger>,
+}
+
+impl Drop for LogCapture {
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn drop(&mut self) {
+        let _ = fs::remove_file(self.path.as_str());
+    }
+}
+
+impl LogCapture {
+    #[partial]
+    #[unconfined]
+    pub fn new(tag: &str) -> Option<LogCapture> {
+        let mut path = String::from("/tmp/endgate_test_");
+        path.push_str(tag);
+        path.push_str("_");
+        push_u64_dec(&mut path, real_unix_u64());
+        path.push_str(".log");
+        let _ = fs::remove_file(path.as_str());
+        let appender = RollingRandomAccessFileAppender::new(path.as_str(), 1).ok()?;
+        let levels = Levels::default_info();
+        let logger = Arc::new(Logger::new(
+            levels,
+            TerminalConsoleAppender::new_with_colors(false),
+            Some(appender),
+        ));
+        Some(LogCapture { path, logger })
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn read_all(&self) -> String {
+        self.logger.flush();
+        match fs::read_to_string(self.path.as_str()) {
+            Ok(s) => s,
+            Err(_) => String::new(),
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn has_malformed(&self) -> bool {
+        let text = self.read_all();
+        crate::fixture::contains_bytes(text.as_bytes(), b"malformed packet id")
+    }
+}
+
+#[partial]
+#[unconfined]
+pub fn start_proxy_with_capture(
+    cfg: ProxyConfig,
+    key_seed: u8,
+    log_tag: &str,
+) -> Option<(ProxyServer, LogCapture)> {
+    let sk = make_p384_key(key_seed)?;
+    let log = LogCapture::new(log_tag)?;
+    let proxy = ProxyServer::start_with_logger(
+        ProxyStartOptions {
+            config: cfg,
+            config_path: None,
+            key_path: None,
+            server_key: Some(sk),
+            enable_online_keys: false,
+            log_to_stdout: false,
+        },
+        Some(Arc::clone(&log.logger)),
+    )
+    .ok()?;
+    Some((proxy, log))
+}
+
+#[partial]
+#[unconfined]
+pub fn write_stdout(s: &str) {
+    let bytes = s.as_bytes();
+    let mut off: usize = 0;
+    while off < bytes.len() {
+        let rc = linux::write(1, &bytes[off..bytes.len()]);
+        if rc <= 0 {
+            break;
+        }
+        off = off.saturating_add(rc as usize);
+    }
+}
+
+#[partial]
+#[unconfined]
+pub fn write_stdout_u64(v: u64) {
+    let mut s = String::with_capacity(24);
+    push_u64_dec(&mut s, v);
+    write_stdout(s.as_str());
+}
+
+#[partial]
+#[unconfined]
+pub fn read_proc_status_kib(prefix: &str) -> u64 {
+    let Ok(s) = fs::read_to_string("/proc/self/status") else {
+        return 0;
+    };
+    let pb = prefix.as_bytes();
+    let sb = s.as_bytes();
+    let mut line_start: usize = 0;
+    let mut i: usize = 0;
+    while i <= sb.len() {
+        if i == sb.len() || sb[i] == b'\n' {
+            if line_start <= i {
+                let line = &sb[line_start..i];
+                if line.len() >= pb.len() && &line[0..pb.len()] == pb {
+                    let mut j = pb.len();
+                    while j < line.len() && (line[j] == b' ' || line[j] == b'\t') {
+                        j += 1;
+                    }
+                    let mut acc: u64 = 0;
+                    while j < line.len() && line[j] >= b'0' && line[j] <= b'9' {
+                        acc = acc.saturating_mul(10).saturating_add((line[j] - b'0') as u64);
+                        j += 1;
+                    }
+                    return acc;
+                }
+            }
+            line_start = i.saturating_add(1);
+        }
+        i = i.saturating_add(1);
+    }
+    0
+}
+
+#[partial]
+#[unconfined]
+pub fn run_case(name: &str, ok: bool, passed: &mut usize, failed: &mut usize) {
+    if ok {
+        *passed = (*passed).saturating_add(1);
+        write_stdout("PASS ");
+    } else {
+        *failed = (*failed).saturating_add(1);
+        write_stdout("FAIL ");
+    }
+    write_stdout(name);
+    write_stdout("\n");
+}

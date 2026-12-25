@@ -1,0 +1,59 @@
+from Prim.Native.Nat use bit_xor, suc, zero, ℕ, ◌+◌, ◌-◌, ◌/◌
+from Rattle.endgate_crypto.specs.Sha256 use sha256
+from Rattle.endgate_crypto.specs.Sha512 use sha384
+from native.Bool use eqb, leb, ltb
+from native.List use length, replicate, take
+from std.Bool use cond
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none as None, some as Some
+
+abbrev pub xor_bytes : ℕ → List ℕ → List ℕ
+xor_bytes _ [] = []
+xor_bytes pad (b ∷ rest) = bit_xor b pad ∷ xor_bytes pad rest
+
+abbrev pub hmac_key_block_256 : List ℕ → List ℕ
+hmac_key_block_256 key =
+    cond (ltb 64 (length key))
+      (sha256 key ++ replicate 32 0)
+      (key ++ replicate (64 - length key) 0)
+
+abbrev pub hmac_sha256 : List ℕ → List ℕ → List ℕ
+hmac_sha256 key msg =
+    let kb = hmac_key_block_256 key in
+    let inner = sha256 (xor_bytes 0x36 kb ++ msg) in
+    sha256 (xor_bytes 0x5c kb ++ inner)
+
+abbrev pub hmac_key_block_384 : List ℕ → List ℕ
+hmac_key_block_384 key =
+    cond (ltb 128 (length key))
+      (sha384 key ++ replicate 80 0)
+      (key ++ replicate (128 - length key) 0)
+
+abbrev pub hmac_sha384 : List ℕ → List ℕ → List ℕ
+hmac_sha384 key msg =
+    let kb = hmac_key_block_384 key in
+    let inner = sha384 (xor_bytes 0x36 kb ++ msg) in
+    sha384 (xor_bytes 0x5c kb ++ inner)
+
+abbrev pub hkdf_extract_sha256 : List ℕ → List ℕ → List ℕ
+hkdf_extract_sha256 salt ikm =
+    cond (eqb (length salt) 0)
+      (hmac_sha256 (replicate 32 0) ikm)
+      (hmac_sha256 salt ikm)
+
+abbrev pub hkdf_step_block : List ℕ → List ℕ → List ℕ → ℕ → List ℕ
+hkdf_step_block prk info prev counter =
+    hmac_sha256 prk ((prev ++ info) ++ [ counter ])
+
+unfoldable pub hkdf_expand_from : List ℕ → List ℕ → ℕ → ℕ → List ℕ → List ℕ → List ℕ
+hkdf_expand_from _ _ _ zero _ acc = acc
+hkdf_expand_from prk info counter (suc rem) prev acc =
+    let blk = hkdf_step_block prk info prev counter in
+    hkdf_expand_from prk info (counter + 1) rem blk (acc ++ blk)
+
+abbrev pub hkdf_expand_sha256 : List ℕ → List ℕ → ℕ → Option (List ℕ)
+hkdf_expand_sha256 prk info out_len =
+    cond (leb out_len 8160)
+      (let n = (out_len + 31) / 32 in
+       Some (take out_len (hkdf_expand_from prk info 1 n [] [])))
+      None

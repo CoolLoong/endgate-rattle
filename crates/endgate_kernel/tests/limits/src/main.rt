@@ -1,0 +1,498 @@
+#![targets("x86_64-linux")]
+#![never_panics]
+
+use endgate_auth::{
+    AUTH_SELF_SIGNED, ES384, GameProfile, JsonWebToken, encode_long_string,
+    encode_subject_public_key_info, verify_connection_request,
+};
+use endgate_crypto::{P384SigningKey, sign_es384, verify_es384};
+use endgate_formats::{JsonValue, to_json_string};
+use endgate_kernel::{
+    COALESCE_MS, IntervalledCounter, PRUNE_AT, PacketLimiterConfig, PacketLimits, ProxyVersion,
+    RatelimiterCore, SimpleBytesPerSecondLimiter, Tristate, push_i64_dec,
+};
+use endgate_session::build_backend_login_request;
+use std::os::linux;
+
+const BENCH_D: [u8; 48] = [
+    0x6b, 0x9d, 0x3d, 0xad, 0x2e, 0x1b, 0x8c, 0x1c, 0x05, 0xb1, 0x98, 0x75, 0xb6, 0x65, 0x9f, 0x4d,
+    0xe2, 0x3c, 0x3b, 0x66, 0x7b, 0xf2, 0x97, 0xba, 0x9a, 0xa4, 0x77, 0x40, 0x78, 0x71, 0x37, 0xd8,
+    0x96, 0xd5, 0x72, 0x4e, 0x4c, 0x70, 0xa8, 0x25, 0xf8, 0x72, 0xc9, 0xea, 0x60, 0xd2, 0xed, 0xf5,
+];
+
+#[total]
+fn test_proxy_version() -> bool {
+    let v1 = ProxyVersion::new("Endgate", "EndstoneMC", "0.0.1");
+    let v1_copy = v1.clone();
+    let v2 = ProxyVersion::new("Endgate", "EndstoneMC", "0.2.0");
+    let mut s_name = String::new();
+    s_name.push_str("Custom");
+    let mut s_vendor = String::new();
+    s_vendor.push_str("Org");
+    let mut s_ver = String::new();
+    s_ver.push_str("1.2.3");
+    let v3 = ProxyVersion::from_strings(s_name, s_vendor, s_ver);
+
+    v1.get_name() == "Endgate"
+        && v1.get_vendor() == "EndstoneMC"
+        && v1.get_version() == "0.0.1"
+        && v1 == v1_copy
+        && v1 != v2
+        && v3.get_name() == "Custom"
+        && v3.get_vendor() == "Org"
+        && v3.get_version() == "1.2.3"
+}
+
+#[total]
+fn test_tristate() -> bool {
+    let t = Tristate::True;
+    let f = Tristate::False;
+    let u = Tristate::Undefined;
+
+    t.as_boolean()
+        && !f.as_boolean()
+        && !u.as_boolean()
+        && Tristate::from_bool(true) == Tristate::True
+        && Tristate::from_bool(false) == Tristate::False
+        && Tristate::from_option(Some(true)) == Tristate::True
+        && Tristate::from_option(Some(false)) == Tristate::False
+        && Tristate::from_option(None) == Tristate::Undefined
+        && t.to_option() == Some(true)
+        && f.to_option() == Some(false)
+        && u.to_option() == None
+        && t != f
+        && f != u
+        && t != u
+}
+
+#[total]
+fn test_intervalled_counter_eviction_and_coalescing() -> bool {
+    let mut counter = IntervalledCounter::new(1000);
+    let init_ok = counter.sum() == 0 && counter.interval_ms() == 1000 && counter.entry_count() == 0;
+
+    counter.update_and_add(50, 1000);
+    counter.update_and_add(30, 1500);
+    let two_ok = counter.sum() == 80 && counter.entry_count() == 2;
+
+    counter.update_and_add(5, 2000);
+    let evict1_ok = counter.sum() == 35
+        && counter.entry_count() == 2
+        && !counter.exceeds_rate_per_sec(35)
+        && counter.exceeds_rate_per_sec(34);
+
+    counter.update_and_add(7, 3500);
+    let evict_all_ok = counter.sum() == 7 && counter.entry_count() == 1;
+
+    let mut coalesce = IntervalledCounter::new(1000);
+    let mut i: u64 = 0;
+    'burst: while i < COALESCE_MS {
+        coalesce.update_and_add(1, 1000 + i);
+        i += 1;
+    }
+    let burst_ok = coalesce.sum() == 50 && coalesce.entry_count() == 1;
+
+    coalesce.update_and_add(1, 1000 + COALESCE_MS);
+    let split_ok = coalesce.sum() == 51 && coalesce.entry_count() == 2;
+
+    let mut flood = IntervalledCounter::new(1000);
+    let mut step: u64 = 0;
+    'flood: while step < 200 {
+        flood.update_and_add(1, 5000 + step * 10);
+        step += 1;
+    }
+    let flood_bound_ok = flood.entry_count() <= 21 && flood.sum() <= 105;
+
+    let mut sat = IntervalledCounter::new(1000);
+    sat.update_and_add(u64::MAX - 5, 100);
+    sat.update_and_add(20, 110);
+    let sat_ok = sat.sum() == u64::MAX && sat.entry_count() == 1;
+
+    init_ok && two_ok && evict1_ok && evict_all_ok && burst_ok && split_ok && flood_bound_ok && sat_ok
+}
+
+#[total]
+fn test_simple_limiter_exact_boundaries() -> bool {
+    let mut packets = SimpleBytesPerSecondLimiter::new(10, -1, 1);
+    let mut p_ok = true;
+    let mut k: u32 = 0;
+    'ten_pkts: while k < 10 {
+        if !packets.account_at(1, 0, 500) {
+            p_ok = false;
+        }
+        k += 1;
+    }
+    let eleventh_refused = !packets.account_at(1, 0, 500);
+    let pkt_reset_ok = packets.account_at(10, 0, 1500) && !packets.account_at(1, 0, 1500);
+
+    let mut bytes = SimpleBytesPerSecondLimiter::new(-1, 100, 2);
+    let exact_200_ok = bytes.account_at(1, 200, 1000);
+    let plus_one_refused = !bytes.account_at(1, 1, 1000);
+    let still_refused_before_2s = !bytes.account_at(1, 0, 2999);
+    let byte_reset_ok = bytes.account_at(1, 200, 3000) && !bytes.account_at(1, 1, 3000);
+
+    p_ok
+        && eleventh_refused
+        && pkt_reset_ok
+        && exact_200_ok
+        && plus_one_refused
+        && still_refused_before_2s
+        && byte_reset_ok
+}
+
+#[total]
+fn test_packet_limits_configs_and_accounting() -> bool {
+    let zero_interval = PacketLimits::from_config(PacketLimiterConfig {
+        interval: 0,
+        pps: 10,
+        bytes: 100,
+        bytes_after_decompression: 100,
+    })
+    .is_none();
+    let neg_interval = PacketLimits::from_config(PacketLimiterConfig {
+        interval: -1,
+        pps: 10,
+        bytes: 100,
+        bytes_after_decompression: 100,
+    })
+    .is_none();
+    let all_disabled = PacketLimits::from_config(PacketLimiterConfig {
+        interval: 1,
+        pps: 0,
+        bytes: -1,
+        bytes_after_decompression: 0,
+    })
+    .is_none();
+
+    let wire_only_ok = match PacketLimits::from_config(PacketLimiterConfig {
+        interval: 1,
+        pps: 5,
+        bytes: 100,
+        bytes_after_decompression: 0,
+    }) {
+        Some(mut lim) => {
+            lim.account_at(100, 5, 999_999, 1000)
+                && !lim.account_at(0, 1, 0, 1000)
+                && lim.account_at(100, 5, 999_999, 2000)
+                && !lim.account_at(1, 0, 0, 2000)
+        }
+        None => false,
+    };
+
+    let decomp_only_ok = match PacketLimits::from_config(PacketLimiterConfig {
+        interval: 1,
+        pps: 0,
+        bytes: 0,
+        bytes_after_decompression: 500,
+    }) {
+        Some(mut lim) => {
+            lim.account_at(999_999, 999, 500, 1000)
+                && !lim.account_at(1, 1, 1, 1100)
+                && lim.account_at(999_999, 999, 499, 2000)
+                && !lim.account_at(1, 1, 1, 2000)
+                && lim.account_at(999_999, 999, 500, 3000)
+        }
+        None => false,
+    };
+
+    let both_ok = match PacketLimits::from_config(PacketLimiterConfig {
+        interval: 1,
+        pps: 10,
+        bytes: 200,
+        bytes_after_decompression: 400,
+    }) {
+        Some(mut lim) => {
+            lim.account_at(100, 5, 300, 1000)
+                && lim.account_at(100, 5, 100, 1000)
+                && !lim.account_at(0, 0, 1, 1000)
+                && lim.account_at(200, 10, 400, 2000)
+        }
+        None => false,
+    };
+
+    zero_interval && neg_interval && all_disabled && wire_only_ok && decomp_only_ok && both_ok
+}
+
+#[total]
+fn test_ratelimiter_core_and_pruning() -> bool {
+    let mut limiter = RatelimiterCore::create_with_milliseconds(60_000);
+    let win_ok = limiter.window_ms() == 60_000 && limiter.is_empty();
+    let first_a = limiter.attempt_at("a", 1_000);
+    let second_a_refused = !limiter.attempt_at("a", 1_000);
+    let late_a_refused = !limiter.attempt_at("a", 60_999);
+    let first_b = limiter.attempt_at("b", 30_000);
+    let reopen_a = limiter.attempt_at("a", 61_000);
+    let after_reopen_refused = !limiter.attempt_at("a", 61_001);
+    let still_active_b_refused = !limiter.attempt_at("b", 89_999);
+    let reopen_b = limiter.attempt_at("b", 90_000);
+    let dedup_len_ok = limiter.len() == 2;
+
+    let mut unlimited_zero = RatelimiterCore::create_with_milliseconds(0);
+    let zero_ok = unlimited_zero.window_ms() == 0
+        && unlimited_zero.attempt_at("a", 0)
+        && unlimited_zero.attempt_at("a", 0)
+        && unlimited_zero.is_empty();
+
+    let mut unlimited_neg = RatelimiterCore::create_with_milliseconds(-250);
+    let neg_ok = unlimited_neg.window_ms() == 0
+        && unlimited_neg.attempt_at("a", 0)
+        && unlimited_neg.attempt_at("a", 0)
+        && unlimited_neg.is_empty();
+
+    let mut pruner = RatelimiterCore::<usize>::create_with_milliseconds(1_000);
+    let mut fill_ok = true;
+    let mut idx: usize = 0;
+    'fill_expired: while idx + 1 < PRUNE_AT {
+        if !pruner.attempt_at(idx, 100) {
+            fill_ok = false;
+        }
+        idx += 1;
+    }
+    let live_inserted = pruner.attempt_at(50_000, 1_500);
+    let reached_prune_at = pruner.len() == PRUNE_AT;
+    let trigger_prune = pruner.attempt_at(60_000, 2_000);
+    let pruned_len_ok = pruner.len() == 2;
+    let live_kept = !pruner.attempt_at(50_000, 2_000) && !pruner.attempt_at(60_000, 2_000);
+    let expired_reallowed = pruner.attempt_at(0, 2_000);
+
+    win_ok
+        && first_a
+        && second_a_refused
+        && late_a_refused
+        && first_b
+        && reopen_a
+        && after_reopen_refused
+        && still_active_b_refused
+        && reopen_b
+        && dedup_len_ok
+        && zero_ok
+        && neg_ok
+        && fill_ok
+        && live_inserted
+        && reached_prune_at
+        && trigger_prune
+        && pruned_len_ok
+        && live_kept
+        && expired_reallowed
+}
+
+#[unconfined]
+#[never_panics]
+fn mono_ns() -> u64 {
+    let mut raw = [0u8; 16];
+    if linux::clock_gettime(1, &mut raw) != 0 {
+        return 0;
+    }
+    let sec = u64::from_le_bytes([
+        raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+    ]);
+    let nsec = u64::from_le_bytes([
+        raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
+    ]);
+    sec.saturating_mul(1_000_000_000).saturating_add(nsec)
+}
+
+#[total]
+fn sort_u64_100(a: &mut [u64; 100]) {
+    let mut i: usize = 0;
+    's_o: while i < 100 {
+        let mut min_j = i;
+        let mut j = i + 1;
+        's_i: while j < 100 {
+            if a[j] < a[min_j] {
+                min_j = j;
+            }
+            j += 1;
+        }
+        let tmp = a[i];
+        a[i] = a[min_j];
+        a[min_j] = tmp;
+        i += 1;
+    }
+}
+
+#[unconfined]
+#[never_panics]
+fn print_bench(label: &str, samples: &mut [u64; 100]) {
+    sort_u64_100(samples);
+    let med_us = samples[50] / 1000;
+    let p99_us = samples[99] / 1000;
+    let mut line = String::from("BENCH ");
+    line.push_str(label);
+    line.push_str(" median_us=");
+    push_i64_dec(&mut line, med_us as i64);
+    line.push_str(" p99_us=");
+    push_i64_dec(&mut line, p99_us as i64);
+    line.push_str("\n");
+    let _ = linux::write(1, line.as_bytes());
+}
+
+#[total]
+fn obj1(k1: &str, v1: JsonValue) -> JsonValue {
+    let mut e = Vec::with_capacity(1);
+    e.push((String::from(k1), v1));
+    JsonValue::Object(e)
+}
+
+#[total]
+fn obj2(k1: &str, v1: JsonValue, k2: &str, v2: JsonValue) -> JsonValue {
+    let mut e = Vec::with_capacity(2);
+    e.push((String::from(k1), v1));
+    e.push((String::from(k2), v2));
+    JsonValue::Object(e)
+}
+
+#[unconfined]
+#[never_panics]
+fn bench_ecdsa_gate() -> bool {
+    let Some(sk) = P384SigningKey::from_bytes(BENCH_D) else {
+        return false;
+    };
+    let Some(vk) = sk.verifying_key() else {
+        return false;
+    };
+    let msg = b"endgate-p2-ecdsa-benchmark-payload-message-0123456789";
+    let Some(sig) = sign_es384(&sk, msg) else {
+        return false;
+    };
+
+    let mut samples = [0u64; 100];
+    let mut i: usize = 0;
+    'b_ver: while i < 100 {
+        let t0 = mono_ns();
+        let ok = verify_es384(&vk, msg, &sig);
+        let t1 = mono_ns();
+        if !ok {
+            return false;
+        }
+        samples[i] = t1.saturating_sub(t0);
+        i += 1;
+    }
+    print_bench("verify_es384", &mut samples);
+
+    let mut i2: usize = 0;
+    'b_sgn: while i2 < 100 {
+        let t0 = mono_ns();
+        let res = sign_es384(&sk, msg);
+        let t1 = mono_ns();
+        if res.is_none() {
+            return false;
+        }
+        samples[i2] = t1.saturating_sub(t0);
+        i2 += 1;
+    }
+    print_bench("sign_es384", &mut samples);
+
+    let cpk = encode_subject_public_key_info(&vk);
+    let tok_hdr = obj1("alg", JsonValue::Str(String::from(ES384)));
+    let tok_clm = obj1("cpk", JsonValue::Str(cpk.clone()));
+    let Some(tok_str) = JsonWebToken::sign(&sk, &tok_hdr, &tok_clm) else {
+        return false;
+    };
+    let cd_hdr = obj2(
+        "alg",
+        JsonValue::Str(String::from(ES384)),
+        "x5u",
+        JsonValue::Str(cpk),
+    );
+    let cd_clm = obj1("ThirdPartyName", JsonValue::Str(String::from("BenchPlayer")));
+    let Some(cd_str) = JsonWebToken::sign(&sk, &cd_hdr, &cd_clm) else {
+        return false;
+    };
+    let info_json = to_json_string(&obj2(
+        "AuthenticationType",
+        JsonValue::Int(AUTH_SELF_SIGNED),
+        "Token",
+        JsonValue::Str(tok_str),
+    ));
+    let mut req_vec = Vec::new();
+    if info_json.as_bytes().len() > 2147483647 || cd_str.as_bytes().len() > 2147483647 {
+        return false;
+    }
+    encode_long_string(&mut req_vec, info_json.as_bytes());
+    encode_long_string(&mut req_vec, cd_str.as_bytes());
+
+    let mut i3: usize = 0;
+    'b_vcr: while i3 < 100 {
+        let t0 = mono_ns();
+        let res = verify_connection_request(req_vec.as_slice());
+        let t1 = mono_ns();
+        if res.is_err() {
+            return false;
+        }
+        samples[i3] = t1.saturating_sub(t0);
+        i3 += 1;
+    }
+    print_bench("verify_connection_request", &mut samples);
+
+    let Ok(id) = verify_connection_request(req_vec.as_slice()) else {
+        return false;
+    };
+    let profile = GameProfile::from_identity(&id);
+
+    let mut i4: usize = 0;
+    'b_blr: while i4 < 100 {
+        let t0 = mono_ns();
+        let res = build_backend_login_request(&sk, &profile, 1700000000);
+        let t1 = mono_ns();
+        if res.is_none() {
+            return false;
+        }
+        samples[i4] = t1.saturating_sub(t0);
+        i4 += 1;
+    }
+    print_bench("build_backend_login_request", &mut samples);
+
+    true
+}
+
+#[unconfined]
+fn report(ok: bool, name: &[u8]) -> bool {
+    if ok {
+        let _ = linux::write(1, b"PASS ");
+    } else {
+        let _ = linux::write(1, b"FAIL ");
+    }
+    let _ = linux::write(1, name);
+    let _ = linux::write(1, b"\n");
+    ok
+}
+
+#[unconfined]
+#[never_panics]
+fn main() {
+    if !report(test_proxy_version(), b"proxy_version") {
+        linux::exit_group(1);
+    }
+    if !report(test_tristate(), b"tristate") {
+        linux::exit_group(2);
+    }
+    if !report(
+        test_intervalled_counter_eviction_and_coalescing(),
+        b"intervalled_counter_eviction_and_coalescing",
+    ) {
+        linux::exit_group(3);
+    }
+    if !report(
+        test_simple_limiter_exact_boundaries(),
+        b"simple_limiter_exact_boundaries",
+    ) {
+        linux::exit_group(4);
+    }
+    if !report(
+        test_packet_limits_configs_and_accounting(),
+        b"packet_limits_configs_and_accounting",
+    ) {
+        linux::exit_group(5);
+    }
+    if !report(
+        test_ratelimiter_core_and_pruning(),
+        b"ratelimiter_core_and_pruning",
+    ) {
+        linux::exit_group(6);
+    }
+    if !report(bench_ecdsa_gate(), b"ecdsa_measurement_gate") {
+        linux::exit_group(7);
+    }
+    let _ = linux::write(1, b"ALL_PASSED 7/7\n");
+    linux::exit_group(0);
+}

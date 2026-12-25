@@ -1,0 +1,1678 @@
+use crate::addr::{parse_ip_literal, sockaddr_to_std, std_to_sockaddr};
+use crate::blackbox::Blackbox;
+use crate::compute_pool::{ComputePoolHandle, ShellComputeJob};
+use crate::keyfile::fill_random_bytes;
+use crate::leg_handle::{LegHandle, LegStage, destroy_leg};
+use crate::os::{
+    EAGAIN, EINTR, EPOLLERR, EPOLLET, EPOLLHUP, EPOLLIN, EPOLLOUT, EPOLLRDHUP, EWOULDBLOCK,
+    EpollPoller, SockAddr, TcpStreamOs, UdpSocketOs,
+};
+use crate::resolver::{ResolveReq, ResolverHandle};
+use crate::tokens::{Token, encode_token};
+use endgate_auth::OfferCheck;
+use endgate_crypto::P384SigningKey;
+use endgate_net::{
+    ConnEvent, Connection, DtlsCert, Host, HostConfig, SignalingClient, SignalingProgress,
+    generate_libwebrtc_cert, identity_line_for_fingerprint, offline_identity,
+};
+use endgate_session::{
+    Clock, Event, LegCause, LegId, PlayerId, ServerTarget, SetupError, TransportPeer, min_opt_u64,
+};
+use rattle_ds::timer_queue::{TimerId, TimerQueue};
+use std::collections::{HashMap, VecDeque};
+use std::net::SocketAddr;
+
+pub const MAX_PENDING_OFFERS: usize = 512;
+const OFFER_CERT_TTL_SECS: u64 = 86400;
+const OFFER_ID_LINE_TTL_SECS: u64 = 30;
+const LEG_UDP_BUF_BYTES: u32 = 1024 * 1024;
+const MAX_TCP_IO_STEPS: usize = 16;
+const MAX_LEG_UDP_RECV_PER_POLL: usize = 256;
+const MAX_HOST_TX_PER_FLUSH: usize = 4096;
+const MAX_LEG_TX_PER_FLUSH: usize = 1024;
+const MAX_LEG_EVENTS_PER_POLL: usize = 128;
+const MAX_LEG_CONNECTING_MSGS: usize = 1024;
+const MAX_LEG_OPEN_MSGS: usize = 4096;
+const MAX_PENDING_LEG_DTLS_DGRAMS: usize = 16;
+const MAX_DUE_LEG_TIMERS_PER_SWEEP: usize = 512;
+
+#[total]
+const fn player_key(player: PlayerId) -> u64 {
+    ((player.index as u64) << 32) | (player.generation as u64)
+}
+
+pub struct TransportArena {
+    pub host: Host,
+    pub host_udp: UdpSocketOs,
+    pub udp_buf: Vec<u8>,
+    shard_idx: usize,
+    peer_to_player: HashMap<u64, PlayerId>,
+    player_to_peer: HashMap<u64, TransportPeer>,
+    pending_offers: HashMap<u64, OfferCheck>,
+    leg_slots: Vec<Option<LegHandle>>,
+    leg_to_slot: HashMap<u64, usize>,
+    free_leg_slots: Vec<usize>,
+    freed_leg_slots: Vec<usize>,
+    dirty_legs: Vec<usize>,
+    leg_timers: TimerQueue<(usize, u64)>,
+    active_legs: usize,
+    next_net_id: u64,
+    net_id_step: u64,
+    cached_offer_cert: Option<(DtlsCert, u64)>,
+    cached_offer_id_line: Option<(String, u64)>,
+}
+
+#[total]
+fn host_contains_colon(host: &str) -> bool {
+    let b = host.as_bytes();
+    let mut i: usize = 0;
+    'hcc: while i < b.len() {
+        if b[i] == b':' {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+#[total]
+fn choose_udp_bind_addr(host: &str) -> SockAddr {
+    if host == "::1" || host == "[::1]" {
+        SockAddr::v6([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], 0, 0, 0)
+    } else if host_contains_colon(host) {
+        SockAddr::v6([0u8; 16], 0, 0, 0)
+    } else if host == "127.0.0.1" || host == "localhost" {
+        SockAddr::v4([127, 0, 0, 1], 0)
+    } else {
+        SockAddr::v4([0, 0, 0, 0], 0)
+    }
+}
+
+#[partial]
+#[unconfined]
+fn replace_slot(
+    slots: &mut Vec<Option<LegHandle>>,
+    idx: usize,
+    val: Option<LegHandle>,
+    poller: &EpollPoller,
+) {
+    if idx < slots.len() {
+        let old = core::mem::replace(&mut slots[idx], val);
+        if let Some(leftover) = old {
+            destroy_leg(leftover, poller, false);
+        }
+    } else if let Some(h) = val {
+        destroy_leg(h, poller, false);
+    }
+}
+
+#[partial]
+#[unconfined]
+fn connect_leg_tcp(sa: SockAddr, slot: u32, poller: &EpollPoller) -> Result<TcpStreamOs, LegCause> {
+    let Ok(mut stream) = TcpStreamOs::connect(sa) else {
+        return Err(LegCause::SignalingFailed);
+    };
+    let _ = stream.set_nodelay(true);
+    let tok = encode_token(Token::LegTcp(slot));
+    if poller
+        .add(
+            stream.raw_fd(),
+            EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLET,
+            tok,
+        )
+        .is_err()
+    {
+        stream.close();
+        return Err(LegCause::Setup(SetupError::EpollRegister));
+    }
+    Ok(stream)
+}
+
+impl TransportArena {
+    #[partial]
+    #[unconfined]
+    pub fn new(server_key: P384SigningKey, host_udp: UdpSocketOs) -> TransportArena {
+        TransportArena::new_sharded(server_key, host_udp, 0, 1)
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn new_sharded(
+        server_key: P384SigningKey,
+        host_udp: UdpSocketOs,
+        shard_idx: usize,
+        shard_count: usize,
+    ) -> TransportArena {
+        let step = if shard_count == 0 {
+            1
+        } else {
+            shard_count as u64
+        };
+        let first = (shard_idx as u64).saturating_add(1);
+        let mut udp_buf = Vec::with_capacity(65536);
+        udp_buf.extend_with_copies(0u8, 65536);
+        TransportArena {
+            host: Host::new_strided(server_key, HostConfig::default_config(), first, step),
+            host_udp,
+            udp_buf,
+            shard_idx,
+            peer_to_player: HashMap::new(),
+            player_to_peer: HashMap::new(),
+            pending_offers: HashMap::new(),
+            leg_slots: Vec::new(),
+            leg_to_slot: HashMap::new(),
+            free_leg_slots: Vec::new(),
+            freed_leg_slots: Vec::new(),
+            dirty_legs: Vec::new(),
+            leg_timers: TimerQueue::new(),
+            active_legs: 0,
+            next_net_id: first,
+            net_id_step: step,
+            cached_offer_cert: None,
+            cached_offer_id_line: None,
+        }
+    }
+
+    #[total]
+    pub const fn has_active_legs(&self) -> bool {
+        self.active_legs > 0
+    }
+
+    #[total]
+    pub fn has_pending_work(&self) -> bool {
+        self.host.has_pending_work() || !self.dirty_legs.is_empty()
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn reclaim_freed(&mut self) {
+        while let Some(idx) = self.freed_leg_slots.pop() {
+            self.free_leg_slots.push(idx);
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    fn mark_leg_dirty(&mut self, idx: usize) {
+        if idx < self.leg_slots.len() {
+            if let Some(ref mut h) = self.leg_slots[idx] {
+                if !h.dirty {
+                    h.dirty = true;
+                    self.dirty_legs.push(idx);
+                }
+            }
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    fn finish_remove_leg(&mut self, idx: usize, id: LegId, timer_id: Option<TimerId>) {
+        if let Some(tid) = timer_id {
+            let _ = self.leg_timers.cancel(tid);
+        }
+        let _ = self.leg_to_slot.remove(&id.0);
+        self.active_legs = self.active_legs.saturating_sub(1);
+        self.freed_leg_slots.push(idx);
+    }
+
+    #[partial]
+    #[unconfined]
+    fn sync_leg_timer(&mut self, idx: usize) {
+        let Some(Some(h)) = self.leg_slots.get_mut(idx) else {
+            return;
+        };
+        let desired = match &h.stage {
+            LegStage::Resolving {
+                connect_timeout_ms,
+                started_ms,
+                ..
+            } => Some(started_ms.saturating_add(*connect_timeout_ms)),
+            LegStage::Signaling { client, .. } => Some(client.deadline_ms()),
+            LegStage::VerifyingAnswer {
+                connect_timeout_ms,
+                started_ms,
+            } => Some(started_ms.saturating_add(*connect_timeout_ms)),
+            LegStage::Connecting {
+                conn: Some(conn),
+                ..
+            } => conn.poll_timeout_ms(),
+            LegStage::Connecting { conn: None, .. } => None,
+            LegStage::Open { conn } => conn.poll_timeout_ms(),
+        };
+        if desired == h.timer_due {
+            return;
+        }
+        if let Some(old_tid) = h.timer_id.take() {
+            let _ = self.leg_timers.cancel(old_tid);
+        }
+        h.timer_due = desired;
+        if let Some(due) = desired {
+            h.timer_id = self.leg_timers.insert(due, (idx, h.id.0));
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn insert_pending_offer(&mut self, peer: TransportPeer, check: OfferCheck) -> bool {
+        if self.pending_offers.len() >= MAX_PENDING_OFFERS {
+            return false;
+        }
+        let _ = self.pending_offers.insert(peer.0, check);
+        true
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn take_pending_offer(&mut self, peer: TransportPeer) -> Option<OfferCheck> {
+        self.pending_offers.remove(&peer.0)
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn drop_pending_offer(&mut self, peer: TransportPeer) {
+        let _ = self.pending_offers.remove(&peer.0);
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn bind_player(&mut self, peer: TransportPeer, player: PlayerId) {
+        if let Some(prev_player) = self.peer_to_player.insert(peer.0, player) {
+            let _ = self.player_to_peer.remove(&player_key(prev_player));
+        }
+        let _ = self.player_to_peer.insert(player_key(player), peer);
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn unbind_peer(&mut self, peer: TransportPeer) -> Option<PlayerId> {
+        let player = self.peer_to_player.remove(&peer.0)?;
+        let _ = self.player_to_peer.remove(&player_key(player));
+        Some(player)
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn player_of(&self, peer: TransportPeer) -> Option<PlayerId> {
+        self.peer_to_player.get(&peer.0).copied()
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn peer_of(&self, player: PlayerId) -> Option<TransportPeer> {
+        self.player_to_peer.get(&player_key(player)).copied()
+    }
+
+    #[partial]
+    #[unconfined]
+    fn alloc_leg_slot(&mut self) -> usize {
+        if let Some(idx) = self.free_leg_slots.pop() {
+            if idx < self.leg_slots.len() && self.leg_slots[idx].is_none() {
+                return idx;
+            }
+        }
+        let idx = self.leg_slots.len();
+        self.leg_slots.push(None);
+        idx
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn open_leg(
+        &mut self,
+        player: PlayerId,
+        leg: LegId,
+        target: ServerTarget,
+        connect_timeout_ms: u64,
+        poller: &EpollPoller,
+        resolver: &ResolverHandle,
+        server_key: &P384SigningKey,
+        clock: Clock,
+    ) -> Result<(), LegCause> {
+        let bind_sa = choose_udp_bind_addr(target.host.as_str());
+        let Ok(mut udp) = UdpSocketOs::bind(bind_sa) else {
+            return Err(LegCause::Setup(SetupError::BindUdp));
+        };
+        udp.set_buf_sizes(LEG_UDP_BUF_BYTES, LEG_UDP_BUF_BYTES);
+        let Ok(local_sa) = udp.local_addr() else {
+            return Err(LegCause::Setup(SetupError::QueryPort));
+        };
+        let local_std = sockaddr_to_std(local_sa);
+        let mut entropy = [0u8; 160];
+        if !fill_random_bytes(&mut entropy) {
+            return Err(LegCause::Setup(SetupError::Entropy));
+        }
+        let unix_u64 = if clock.unix_s > 0 {
+            clock.unix_s as u64
+        } else {
+            0
+        };
+        let need_cert = match &self.cached_offer_cert {
+            Some((_, ts)) => unix_u64 < *ts || unix_u64 >= ts.saturating_add(OFFER_CERT_TTL_SECS),
+            None => true,
+        };
+        if need_cert {
+            let mut cert_key = [0u8; 32];
+            cert_key.copy_from_slice(&entropy[0..32]);
+            let mut cert_ser = [0u8; 8];
+            cert_ser.copy_from_slice(&entropy[32..40]);
+            let Some(cert) = generate_libwebrtc_cert(&cert_key, &cert_ser, unix_u64) else {
+                return Err(LegCause::Setup(SetupError::OfferCreation));
+            };
+            self.cached_offer_cert = Some((cert, unix_u64));
+            self.cached_offer_id_line = None;
+        }
+        let cert = match &self.cached_offer_cert {
+            Some((c, _)) => c.clone(),
+            None => return Err(LegCause::Setup(SetupError::OfferCreation)),
+        };
+        let need_id = match &self.cached_offer_id_line {
+            Some((_, ts)) => {
+                unix_u64 < *ts || unix_u64 >= ts.saturating_add(OFFER_ID_LINE_TTL_SECS)
+            }
+            None => true,
+        };
+        if need_id {
+            let Some(id) = offline_identity(server_key, clock.unix_s) else {
+                return Err(LegCause::Setup(SetupError::IdentitySigning));
+            };
+            let Some(line) = identity_line_for_fingerprint(cert.fingerprint_line.as_str(), &id)
+            else {
+                return Err(LegCause::Setup(SetupError::IdentitySigning));
+            };
+            self.cached_offer_id_line = Some((line, unix_u64));
+        }
+        let id_line = match &self.cached_offer_id_line {
+            Some((l, _)) => l.clone(),
+            None => return Err(LegCause::Setup(SetupError::IdentitySigning)),
+        };
+        let Ok((mut conn, offer_sdp)) =
+            Connection::offer_with_cert(local_std, cert, id_line.as_str(), &entropy)
+        else {
+            return Err(LegCause::Setup(SetupError::OfferCreation));
+        };
+        conn.allow_identityless_host();
+
+        let net_id = self.next_net_id;
+        self.next_net_id = net_id.wrapping_add(self.net_id_step);
+        let idx = self.alloc_leg_slot();
+        if idx > (u32::MAX as usize) {
+            self.free_leg_slots.push(idx);
+            udp.close();
+            return Err(LegCause::Setup(SetupError::EpollRegister));
+        }
+        let slot_u32 = idx as u32;
+
+        let direct = match parse_ip_literal(target.host.as_str(), target.port) {
+            Some(sa) => Some(sa),
+            None => {
+                if target.host.as_str() == "localhost" {
+                    Some(SockAddr::v4([127, 0, 0, 1], target.port))
+                } else {
+                    None
+                }
+            }
+        };
+
+        let stage = match direct {
+            Some(sa) => {
+                let stream = match connect_leg_tcp(sa, slot_u32, poller) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        self.free_leg_slots.push(idx);
+                        udp.close();
+                        return Err(e);
+                    }
+                };
+                let client = SignalingClient::new(
+                    target.host.as_str(),
+                    target.port,
+                    net_id,
+                    offer_sdp.as_str(),
+                    clock.mono_ms,
+                    connect_timeout_ms,
+                );
+                LegStage::Signaling {
+                    client,
+                    stream,
+                    write_interest: true,
+                    conn,
+                    connect_timeout_ms,
+                    started_ms: clock.mono_ms,
+                }
+            }
+            None => {
+                resolver.submit(ResolveReq::Leg {
+                    shard: self.shard_idx,
+                    leg,
+                    host: target.host.clone(),
+                    port: target.port,
+                });
+                LegStage::Resolving {
+                    offer_sdp,
+                    conn,
+                    net_id,
+                    connect_timeout_ms,
+                    started_ms: clock.mono_ms,
+                }
+            }
+        };
+
+        let handle = LegHandle {
+            id: leg,
+            player,
+            target,
+            udp,
+            udp_registered: false,
+            dirty: false,
+            timer_id: None,
+            timer_due: None,
+            stage,
+            slot: slot_u32,
+        };
+        replace_slot(&mut self.leg_slots, idx, Some(handle), poller);
+        let _ = self.leg_to_slot.insert(leg.0, idx);
+        self.active_legs = self.active_legs.saturating_add(1);
+        self.sync_leg_timer(idx);
+        Ok(())
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn on_leg_resolved(
+        &mut self,
+        leg: LegId,
+        addr: Option<SockAddr>,
+        poller: &EpollPoller,
+        clock: Clock,
+        deferred: &mut Vec<Event>,
+    ) {
+        let Some(&idx) = self.leg_to_slot.get(&leg.0) else {
+            return;
+        };
+        if idx >= self.leg_slots.len() {
+            return;
+        }
+        let Some(h) = core::mem::replace(&mut self.leg_slots[idx], None) else {
+            return;
+        };
+        let LegHandle {
+            id,
+            player,
+            target,
+            udp,
+            udp_registered,
+            dirty,
+            timer_id,
+            timer_due,
+            stage,
+            slot,
+        } = h;
+        match stage {
+            LegStage::Resolving {
+                offer_sdp,
+                conn,
+                net_id,
+                connect_timeout_ms,
+                started_ms: _,
+            } => {
+                let connected = match addr {
+                    Some(sa) => connect_leg_tcp(sa, slot, poller),
+                    None => Err(LegCause::Setup(SetupError::Resolve)),
+                };
+                match connected {
+                    Ok(stream) => {
+                        let client = SignalingClient::new(
+                            target.host.as_str(),
+                            target.port,
+                            net_id,
+                            offer_sdp.as_str(),
+                            clock.mono_ms,
+                            connect_timeout_ms,
+                        );
+                        let next = LegHandle {
+                            id,
+                            player,
+                            target,
+                            udp,
+                            udp_registered,
+                            dirty,
+                            timer_id,
+                            timer_due,
+                            stage: LegStage::Signaling {
+                                client,
+                                stream,
+                                write_interest: true,
+                                conn,
+                                connect_timeout_ms,
+                                started_ms: clock.mono_ms,
+                            },
+                            slot,
+                        };
+                        replace_slot(&mut self.leg_slots, idx, Some(next), poller);
+                        self.sync_leg_timer(idx);
+                    }
+                    Err(cause) => {
+                        let dead = LegHandle {
+                            id,
+                            player,
+                            target,
+                            udp,
+                            udp_registered,
+                            dirty,
+                            timer_id: None,
+                            timer_due: None,
+                            stage: LegStage::VerifyingAnswer {
+                                connect_timeout_ms,
+                                started_ms: clock.mono_ms,
+                            },
+                            slot,
+                        };
+                        destroy_leg(dead, poller, false);
+                        self.finish_remove_leg(idx, id, timer_id);
+                        deferred.push(Event::LegDown {
+                            player,
+                            leg: id,
+                            cause,
+                        });
+                    }
+                }
+            }
+            other => {
+                let back = LegHandle {
+                    id,
+                    player,
+                    target,
+                    udp,
+                    udp_registered,
+                    dirty,
+                    timer_id,
+                    timer_due,
+                    stage: other,
+                    slot,
+                };
+                replace_slot(&mut self.leg_slots, idx, Some(back), poller);
+            }
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn on_leg_tcp(
+        &mut self,
+        slot: u32,
+        events: u32,
+        poller: &EpollPoller,
+        compute: &ComputePoolHandle,
+        clock: Clock,
+        deferred: &mut Vec<Event>,
+    ) -> bool {
+        let idx = slot as usize;
+        if idx >= self.leg_slots.len() {
+            return false;
+        }
+        let Some(h) = core::mem::replace(&mut self.leg_slots[idx], None) else {
+            return false;
+        };
+        let LegHandle {
+            id,
+            player,
+            target,
+            udp,
+            udp_registered,
+            dirty,
+            timer_id,
+            timer_due,
+            stage,
+            slot: h_slot,
+        } = h;
+        match stage {
+            LegStage::Signaling {
+                mut client,
+                mut stream,
+                mut write_interest,
+                conn,
+                connect_timeout_ms,
+                started_ms,
+            } => {
+                let mut progress = SignalingProgress::Pending;
+                let mut failed = false;
+                let mut hit_cap = false;
+
+                let mut wg: usize = 0;
+                while wg < MAX_TCP_IO_STEPS && !client.pending_output().is_empty() {
+                    wg += 1;
+                    let pending = client.pending_output();
+                    match stream.write(pending) {
+                        Ok(0) => {
+                            failed = true;
+                            break;
+                        }
+                        Ok(n) => {
+                            client.advance_output(n);
+                        }
+                        Err(e) => {
+                            if e == EAGAIN || e == EINTR {
+                                break;
+                            }
+                            failed = true;
+                            break;
+                        }
+                    }
+                }
+                if !failed && !client.pending_output().is_empty() && wg >= MAX_TCP_IO_STEPS {
+                    hit_cap = true;
+                }
+                if !failed && client.pending_output().is_empty() && write_interest {
+                    let tok = encode_token(Token::LegTcp(h_slot));
+                    let _ = poller.modify(stream.raw_fd(), EPOLLIN | EPOLLRDHUP | EPOLLET, tok);
+                    write_interest = false;
+                }
+                if !failed {
+                    let mut buf = [0u8; 4096];
+                    let mut rg: usize = 0;
+                    let mut got_eagain = false;
+                    while rg < MAX_TCP_IO_STEPS {
+                        rg += 1;
+                        match stream.read(&mut buf) {
+                            Ok(0) => {
+                                progress = client.on_eof();
+                                got_eagain = true;
+                                break;
+                            }
+                            Ok(n) => {
+                                let lim = if n <= buf.len() { n } else { buf.len() };
+                                progress = client.on_bytes(&buf[0..lim]);
+                                match &progress {
+                                    SignalingProgress::Pending => {}
+                                    _ => {
+                                        got_eagain = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                if e == EAGAIN {
+                                    got_eagain = true;
+                                    break;
+                                }
+                                if e == EINTR {
+                                    continue;
+                                }
+                                failed = true;
+                                got_eagain = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !got_eagain && rg >= MAX_TCP_IO_STEPS {
+                        hit_cap = true;
+                    }
+                }
+                if !failed {
+                    if let SignalingProgress::Pending = &progress {
+                        if (events & (EPOLLERR | EPOLLHUP | EPOLLRDHUP)) != 0 {
+                            progress = client.on_eof();
+                        }
+                    }
+                }
+                if failed {
+                    let dead = LegHandle {
+                        id,
+                        player,
+                        target,
+                        udp,
+                        udp_registered,
+                        dirty,
+                        timer_id: None,
+                        timer_due: None,
+                        stage: LegStage::Signaling {
+                            client,
+                            stream,
+                            write_interest,
+                            conn,
+                            connect_timeout_ms,
+                            started_ms,
+                        },
+                        slot: h_slot,
+                    };
+                    destroy_leg(dead, poller, false);
+                    self.finish_remove_leg(idx, id, timer_id);
+                    deferred.push(Event::LegDown {
+                        player,
+                        leg: id,
+                        cause: LegCause::SignalingFailed,
+                    });
+                    return false;
+                }
+                match progress {
+                    SignalingProgress::Pending => {
+                        let back = LegHandle {
+                            id,
+                            player,
+                            target,
+                            udp,
+                            udp_registered,
+                            dirty,
+                            timer_id,
+                            timer_due,
+                            stage: LegStage::Signaling {
+                                client,
+                                stream,
+                                write_interest,
+                                conn,
+                                connect_timeout_ms,
+                                started_ms,
+                            },
+                            slot: h_slot,
+                        };
+                        replace_slot(&mut self.leg_slots, idx, Some(back), poller);
+                        hit_cap
+                    }
+                    SignalingProgress::Answer(sdp) => {
+                        let _ = poller.delete(stream.raw_fd());
+                        stream.close();
+                        let next = LegHandle {
+                            id,
+                            player,
+                            target,
+                            udp,
+                            udp_registered,
+                            dirty,
+                            timer_id,
+                            timer_due,
+                            stage: LegStage::VerifyingAnswer {
+                                connect_timeout_ms,
+                                started_ms,
+                            },
+                            slot: h_slot,
+                        };
+                        replace_slot(&mut self.leg_slots, idx, Some(next), poller);
+                        self.sync_leg_timer(idx);
+                        compute.submit(ShellComputeJob::AcceptBackendAnswer {
+                            shard: self.shard_idx,
+                            slot: h_slot,
+                            leg: id,
+                            conn,
+                            answer_sdp: sdp,
+                            now_unix_s: clock.unix_s,
+                            now_ms: clock.mono_ms,
+                        });
+                        false
+                    }
+                    SignalingProgress::Failed(_) => {
+                        let dead = LegHandle {
+                            id,
+                            player,
+                            target,
+                            udp,
+                            udp_registered,
+                            dirty,
+                            timer_id: None,
+                            timer_due: None,
+                            stage: LegStage::Signaling {
+                                client,
+                                stream,
+                                write_interest,
+                                conn,
+                                connect_timeout_ms,
+                                started_ms,
+                            },
+                            slot: h_slot,
+                        };
+                        destroy_leg(dead, poller, false);
+                        self.finish_remove_leg(idx, id, timer_id);
+                        deferred.push(Event::LegDown {
+                            player,
+                            leg: id,
+                            cause: LegCause::SignalingFailed,
+                        });
+                        false
+                    }
+                }
+            }
+            other => {
+                let back = LegHandle {
+                    id,
+                    player,
+                    target,
+                    udp,
+                    udp_registered,
+                    dirty,
+                    timer_id,
+                    timer_due,
+                    stage: other,
+                    slot: h_slot,
+                };
+                replace_slot(&mut self.leg_slots, idx, Some(back), poller);
+                false
+            }
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn on_backend_answer_ready(
+        &mut self,
+        slot: u32,
+        leg: LegId,
+        mut conn: Connection,
+        ok: bool,
+        poller: &EpollPoller,
+        deferred: &mut Vec<Event>,
+    ) {
+        let idx = slot as usize;
+        if idx >= self.leg_slots.len() {
+            conn.close();
+            return;
+        }
+        let matches = match &self.leg_slots[idx] {
+            Some(h) => h.id == leg,
+            None => false,
+        };
+        if !matches {
+            conn.close();
+            return;
+        }
+        let Some(h) = core::mem::replace(&mut self.leg_slots[idx], None) else {
+            conn.close();
+            return;
+        };
+        let LegHandle {
+            id,
+            player,
+            target,
+            udp,
+            udp_registered,
+            dirty: _,
+            timer_id,
+            timer_due,
+            stage,
+            slot: h_slot,
+        } = h;
+        let (connect_timeout_ms, started_ms) = match stage {
+            LegStage::VerifyingAnswer {
+                connect_timeout_ms,
+                started_ms,
+            } => (connect_timeout_ms, started_ms),
+            other => {
+                conn.close();
+                let back = LegHandle {
+                    id,
+                    player,
+                    target,
+                    udp,
+                    udp_registered,
+                    dirty: false,
+                    timer_id,
+                    timer_due,
+                    stage: other,
+                    slot: h_slot,
+                };
+                replace_slot(&mut self.leg_slots, idx, Some(back), poller);
+                return;
+            }
+        };
+        if !ok {
+            conn.close();
+            let dead = LegHandle {
+                id,
+                player,
+                target,
+                udp,
+                udp_registered,
+                dirty: false,
+                timer_id: None,
+                timer_due: None,
+                stage: LegStage::VerifyingAnswer {
+                    connect_timeout_ms,
+                    started_ms,
+                },
+                slot: h_slot,
+            };
+            destroy_leg(dead, poller, false);
+            self.finish_remove_leg(idx, id, timer_id);
+            deferred.push(Event::LegDown {
+                player,
+                leg: id,
+                cause: LegCause::AnswerInvalid,
+            });
+            return;
+        }
+        let udp_tok = encode_token(Token::LegUdp(h_slot));
+        if poller.add(udp.raw_fd(), EPOLLIN | EPOLLET, udp_tok).is_err() {
+            conn.close();
+            let dead = LegHandle {
+                id,
+                player,
+                target,
+                udp,
+                udp_registered,
+                dirty: false,
+                timer_id: None,
+                timer_due: None,
+                stage: LegStage::VerifyingAnswer {
+                    connect_timeout_ms,
+                    started_ms,
+                },
+                slot: h_slot,
+            };
+            destroy_leg(dead, poller, false);
+            self.finish_remove_leg(idx, id, timer_id);
+            deferred.push(Event::LegDown {
+                player,
+                leg: id,
+                cause: LegCause::Setup(SetupError::EpollRegister),
+            });
+            return;
+        }
+        let next = LegHandle {
+            id,
+            player,
+            target,
+            udp,
+            udp_registered: true,
+            dirty: false,
+            timer_id,
+            timer_due,
+            stage: LegStage::Connecting {
+                conn: Some(conn),
+                pending_dgrams: VecDeque::new(),
+                close_when_returned: false,
+            },
+            slot: h_slot,
+        };
+        replace_slot(&mut self.leg_slots, idx, Some(next), poller);
+        self.sync_leg_timer(idx);
+        self.mark_leg_dirty(idx);
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn on_leg_udp(
+        &mut self,
+        slot: u32,
+        clock: Clock,
+        compute: &ComputePoolHandle,
+    ) -> bool {
+        let idx = slot as usize;
+        if idx >= self.leg_slots.len() {
+            return false;
+        }
+        let mut buf = core::mem::replace(&mut self.udp_buf, Vec::new());
+        let mut rg: usize = 0;
+        let mut got_eagain = false;
+        let mut touched = false;
+        while rg < MAX_LEG_UDP_RECV_PER_POLL {
+            rg += 1;
+            let recv_res = match self.leg_slots.get(idx) {
+                Some(Some(h)) => h.udp.recvfrom(buf.as_mut_slice()),
+                _ => {
+                    self.udp_buf = buf;
+                    return false;
+                }
+            };
+            match recv_res {
+                Ok((n, src)) => {
+                    let lim = if n <= buf.len() { n } else { buf.len() };
+                    let src_std = sockaddr_to_std(src);
+                    let mut offload_job: Option<ShellComputeJob> = None;
+                    if let Some(Some(h)) = self.leg_slots.get_mut(idx) {
+                        match &mut h.stage {
+                            LegStage::Connecting {
+                                conn,
+                                pending_dgrams,
+                                close_when_returned: _,
+                            } => {
+                                let need_offload = match conn {
+                                    Some(c) => c.needs_dtls_handshake_offload(&buf.as_slice()[0..lim]),
+                                    None => {
+                                        if pending_dgrams.len() < MAX_PENDING_LEG_DTLS_DGRAMS {
+                                            let mut copy = Vec::with_capacity(lim);
+                                            copy.extend_from_copies(&buf.as_slice()[0..lim]);
+                                            pending_dgrams.push_back((src_std, copy));
+                                        }
+                                        false
+                                    }
+                                };
+                                if need_offload {
+                                    if let Some(c) = conn.take() {
+                                        let mut copy = Vec::with_capacity(lim);
+                                        copy.extend_from_copies(&buf.as_slice()[0..lim]);
+                                        offload_job = Some(ShellComputeJob::LegDtlsStep {
+                                            shard: self.shard_idx,
+                                            slot,
+                                            leg: h.id,
+                                            conn: c,
+                                            source: src_std,
+                                            data: copy,
+                                            now_ms: clock.mono_ms,
+                                        });
+                                    }
+                                } else if let Some(c) = conn {
+                                    c.handle_datagram_mut(
+                                        clock.mono_ms,
+                                        src_std,
+                                        &mut buf.as_mut_slice()[0..lim],
+                                    );
+                                    touched = true;
+                                }
+                            }
+                            LegStage::Open { conn } => {
+                                conn.handle_datagram_mut_deferred(
+                                    clock.mono_ms,
+                                    src_std,
+                                    &mut buf.as_mut_slice()[0..lim],
+                                );
+                                touched = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if let Some(job) = offload_job {
+                        compute.submit(job);
+                    }
+                }
+                Err(e) => {
+                    if e == EINTR {
+                        continue;
+                    }
+                    got_eagain = true;
+                    break;
+                }
+            }
+        }
+        self.udp_buf = buf;
+        if touched {
+            self.sync_leg_timer(idx);
+            self.mark_leg_dirty(idx);
+        }
+        !got_eagain && rg >= MAX_LEG_UDP_RECV_PER_POLL
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn on_leg_dtls_done(
+        &mut self,
+        slot: u32,
+        leg: LegId,
+        mut conn: Connection,
+        clock: Clock,
+        compute: &ComputePoolHandle,
+        poller: &EpollPoller,
+        deferred: &mut Vec<Event>,
+    ) {
+        let idx = slot as usize;
+        if idx >= self.leg_slots.len() {
+            conn.close();
+            return;
+        }
+        let matches = match &self.leg_slots[idx] {
+            Some(h) => h.id == leg,
+            None => false,
+        };
+        if !matches {
+            conn.close();
+            return;
+        }
+        let mut close_now = false;
+        let mut next_job: Option<ShellComputeJob> = None;
+        if let Some(ref mut h) = self.leg_slots[idx] {
+            match &mut h.stage {
+                LegStage::Connecting {
+                    conn: slot_conn,
+                    pending_dgrams,
+                    close_when_returned,
+                } => {
+                    if *close_when_returned {
+                        close_now = true;
+                        conn.close();
+                    }
+                    *slot_conn = Some(conn);
+                    if !close_now {
+                        let mut pg: usize = 0;
+                        while pg < MAX_PENDING_LEG_DTLS_DGRAMS {
+                            pg += 1;
+                            let Some((src, dgram)) = pending_dgrams.pop_front() else {
+                                break;
+                            };
+                            let need_off = match slot_conn {
+                                Some(c) => c.needs_dtls_handshake_offload(dgram.as_slice()),
+                                None => false,
+                            };
+                            if need_off {
+                                if let Some(c) = slot_conn.take() {
+                                    next_job = Some(ShellComputeJob::LegDtlsStep {
+                                        shard: self.shard_idx,
+                                        slot,
+                                        leg: h.id,
+                                        conn: c,
+                                        source: src,
+                                        data: dgram,
+                                        now_ms: clock.mono_ms,
+                                    });
+                                    break;
+                                }
+                            } else if let Some(c) = slot_conn {
+                                c.handle_datagram(clock.mono_ms, src, dgram.as_slice());
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    conn.close();
+                    return;
+                }
+            }
+        }
+        if close_now {
+            if let Some(dead) = core::mem::replace(&mut self.leg_slots[idx], None) {
+                let player = dead.player;
+                let id = dead.id;
+                let tid = dead.timer_id;
+                destroy_leg(dead, poller, false);
+                self.finish_remove_leg(idx, id, tid);
+                deferred.push(Event::LegDown {
+                    player,
+                    leg: id,
+                    cause: LegCause::TransportClosed,
+                });
+            }
+            return;
+        }
+        if let Some(job) = next_job {
+            compute.submit(job);
+        }
+        self.sync_leg_timer(idx);
+        self.mark_leg_dirty(idx);
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn send_leg(&mut self, leg: LegId, batch: Vec<u8>, now_ms: u64) -> bool {
+        let Some(&idx) = self.leg_to_slot.get(&leg.0) else {
+            return false;
+        };
+        if idx >= self.leg_slots.len() {
+            return false;
+        }
+        let mut sent = false;
+        if let Some(ref mut h) = self.leg_slots[idx] {
+            if let LegStage::Open { ref mut conn } = h.stage {
+                conn.enqueue_send(batch);
+                sent = true;
+            }
+        }
+        if sent {
+            self.sync_leg_timer(idx);
+            self.mark_leg_dirty(idx);
+        }
+        sent
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn leg_sctp_stats(&self, leg: LegId) -> Option<(endgate_net::SctpStats, usize, usize)> {
+        let &idx = self.leg_to_slot.get(&leg.0)?;
+        let h = self.leg_slots.get(idx)?.as_ref()?;
+        match &h.stage {
+            LegStage::Open { conn } => {
+                Some((conn.sctp_stats(), conn.unsent_len(), conn.messages_len()))
+            }
+            LegStage::Connecting { conn: Some(conn), .. } => {
+                Some((conn.sctp_stats(), conn.unsent_len(), conn.messages_len()))
+            }
+            _ => None,
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn close_leg(&mut self, leg: LegId, poller: &EpollPoller, graceful: bool) {
+        let Some(&idx) = self.leg_to_slot.get(&leg.0) else {
+            return;
+        };
+        if idx >= self.leg_slots.len() {
+            return;
+        }
+        if let Some(h) = core::mem::replace(&mut self.leg_slots[idx], None) {
+            let tid = h.timer_id;
+            destroy_leg(h, poller, graceful);
+            self.finish_remove_leg(idx, leg, tid);
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn drive_timeouts(&mut self, poller: &EpollPoller, clock: Clock, deferred: &mut Vec<Event>) {
+        self.host.handle_timeout(clock.mono_ms);
+        match self.leg_timers.next_due() {
+            Some(due) if due <= clock.mono_ms => {}
+            _ => return,
+        }
+        let mut g: usize = 0;
+        while g < MAX_DUE_LEG_TIMERS_PER_SWEEP {
+            let Some((_, (i, expected_leg_id))) = self.leg_timers.pop_due(clock.mono_ms) else {
+                break;
+            };
+            g += 1;
+            if i >= self.leg_slots.len() {
+                continue;
+            }
+            let mut fail_cause: Option<LegCause> = None;
+            let mut touched = false;
+            let mut valid = false;
+            if let Some(ref mut h) = self.leg_slots[i] {
+                if h.id.0 == expected_leg_id {
+                    valid = true;
+                    h.timer_id = None;
+                    h.timer_due = None;
+                    match &mut h.stage {
+                        LegStage::Resolving {
+                            connect_timeout_ms,
+                            started_ms,
+                            ..
+                        } => {
+                            if clock.mono_ms >= started_ms.saturating_add(*connect_timeout_ms) {
+                                fail_cause = Some(LegCause::Setup(SetupError::Resolve));
+                            }
+                        }
+                        LegStage::Signaling { client, .. } => {
+                            if let SignalingProgress::Failed(_) = client.on_timeout(clock.mono_ms) {
+                                fail_cause = Some(LegCause::SignalingFailed);
+                            }
+                        }
+                        LegStage::VerifyingAnswer {
+                            connect_timeout_ms,
+                            started_ms,
+                        } => {
+                            if clock.mono_ms >= started_ms.saturating_add(*connect_timeout_ms) {
+                                fail_cause = Some(LegCause::SignalingFailed);
+                            }
+                        }
+                        LegStage::Connecting {
+                            conn: Some(c),
+                            ..
+                        } => {
+                            c.handle_timeout(clock.mono_ms);
+                            if c.has_pending_work() {
+                                touched = true;
+                            }
+                        }
+                        LegStage::Connecting { conn: None, .. } => {}
+                        LegStage::Open { conn } => {
+                            conn.handle_timeout(clock.mono_ms);
+                            if conn.has_pending_work() {
+                                touched = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if !valid {
+                continue;
+            }
+            if let Some(cause) = fail_cause {
+                if let Some(h) = core::mem::replace(&mut self.leg_slots[i], None) {
+                    let player = h.player;
+                    let leg = h.id;
+                    let tid = h.timer_id;
+                    destroy_leg(h, poller, false);
+                    self.finish_remove_leg(i, leg, tid);
+                    deferred.push(Event::LegDown { player, leg, cause });
+                }
+            } else {
+                self.sync_leg_timer(i);
+                if touched {
+                    self.mark_leg_dirty(i);
+                }
+            }
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn flush_transmits(&mut self, now_ms: u64, blackbox: &Blackbox) -> bool {
+        let mut hit_cap = false;
+        self.host.flush_dirty(now_ms);
+        let mut hg: usize = 0;
+        while hg < MAX_HOST_TX_PER_FLUSH {
+            let Some((dst, data)) = self.host.poll_transmit() else {
+                break;
+            };
+            hg += 1;
+            match self.host_udp.sendto(data.as_slice(), std_to_sockaddr(dst)) {
+                Ok(_) => {}
+                Err(e) if e == EAGAIN || e == EWOULDBLOCK => {
+                    blackbox.note_udp_backpressure();
+                    self.host.requeue_transmit(dst, data);
+                    hit_cap = true;
+                    break;
+                }
+                Err(_) => {}
+            }
+        }
+        if hg >= MAX_HOST_TX_PER_FLUSH && self.host.has_pending_work() {
+            hit_cap = true;
+        }
+        let dirty = core::mem::replace(&mut self.dirty_legs, Vec::new());
+        let mut di: usize = 0;
+        while di < dirty.len() {
+            let idx = dirty[di];
+            di += 1;
+            if idx >= self.leg_slots.len() {
+                continue;
+            }
+            let mut still_dirty = false;
+            if let Some(ref mut h) = self.leg_slots[idx] {
+                match &mut h.stage {
+                    LegStage::Connecting {
+                        conn: Some(conn),
+                        ..
+                    } => conn.drive(now_ms),
+                    LegStage::Open { conn } => conn.drive(now_ms),
+                    _ => {}
+                }
+                let mut lg: usize = 0;
+                while lg < MAX_LEG_TX_PER_FLUSH {
+                    let tx_opt = match &mut h.stage {
+                        LegStage::Connecting {
+                            conn: Some(conn),
+                            ..
+                        } => conn.poll_transmit(),
+                        LegStage::Open { conn } => conn.poll_transmit(),
+                        _ => None,
+                    };
+                    let Some(tx) = tx_opt else {
+                        break;
+                    };
+                    lg += 1;
+                    match h.udp.sendto(tx.contents.as_slice(), std_to_sockaddr(tx.destination)) {
+                        Ok(_) => {}
+                        Err(e) if e == EAGAIN || e == EWOULDBLOCK => {
+                            blackbox.note_udp_backpressure();
+                            match &mut h.stage {
+                                LegStage::Connecting {
+                                    conn: Some(conn),
+                                    ..
+                                } => conn.requeue_transmit(tx),
+                                LegStage::Open { conn } => conn.requeue_transmit(tx),
+                                _ => {}
+                            }
+                            hit_cap = true;
+                            break;
+                        }
+                        Err(_) => {}
+                    }
+                }
+                let has_more = match &h.stage {
+                    LegStage::Connecting {
+                        conn: Some(conn),
+                        ..
+                    } => conn.has_pending_work(),
+                    LegStage::Open { conn } => conn.has_pending_work(),
+                    _ => false,
+                };
+                if has_more {
+                    still_dirty = true;
+                    if lg >= MAX_LEG_TX_PER_FLUSH {
+                        hit_cap = true;
+                    }
+                }
+                h.dirty = still_dirty;
+            }
+            if still_dirty {
+                self.dirty_legs.push(idx);
+            }
+        }
+        hit_cap
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn collect_leg_events(&mut self, poller: &EpollPoller, out: &mut Vec<Event>) -> bool {
+        let mut hit_cap = false;
+        let dirty = core::mem::replace(&mut self.dirty_legs, Vec::new());
+        let mut di: usize = 0;
+        while di < dirty.len() {
+            let idx = dirty[di];
+            di += 1;
+            if idx >= self.leg_slots.len() {
+                continue;
+            }
+            let Some(h) = core::mem::replace(&mut self.leg_slots[idx], None) else {
+                continue;
+            };
+            let LegHandle {
+                id,
+                player,
+                target,
+                udp,
+                udp_registered,
+                dirty: _,
+                timer_id,
+                timer_due,
+                stage,
+                slot,
+            } = h;
+            match stage {
+                LegStage::Connecting {
+                    conn: Some(mut conn),
+                    pending_dgrams,
+                    close_when_returned,
+                } => {
+                    let mut opened = false;
+                    let mut closed = false;
+                    let mut eg: usize = 0;
+                    while eg < MAX_LEG_EVENTS_PER_POLL {
+                        let Some(ev) = conn.poll_event() else {
+                            break;
+                        };
+                        eg += 1;
+                        match ev {
+                            ConnEvent::Open => {
+                                opened = true;
+                                out.push(Event::LegUp { player, leg: id });
+                            }
+                            ConnEvent::Closed => {
+                                closed = true;
+                            }
+                        }
+                    }
+                    if opened && !closed {
+                        let mut mg: usize = 0;
+                        while mg < MAX_LEG_CONNECTING_MSGS {
+                            let Some(batch) = conn.poll_message() else {
+                                break;
+                            };
+                            mg += 1;
+                            out.push(Event::LegBatch {
+                                player,
+                                leg: id,
+                                batch,
+                            });
+                        }
+                        if mg >= MAX_LEG_CONNECTING_MSGS && conn.has_pending_work() {
+                            hit_cap = true;
+                        }
+                    }
+                    if closed {
+                        let dead = LegHandle {
+                            id,
+                            player,
+                            target,
+                            udp,
+                            udp_registered,
+                            dirty: false,
+                            timer_id: None,
+                            timer_due: None,
+                            stage: LegStage::Connecting {
+                                conn: Some(conn),
+                                pending_dgrams,
+                                close_when_returned,
+                            },
+                            slot,
+                        };
+                        destroy_leg(dead, poller, false);
+                        self.finish_remove_leg(idx, id, timer_id);
+                        out.push(Event::LegDown {
+                            player,
+                            leg: id,
+                            cause: LegCause::TransportClosed,
+                        });
+                    } else {
+                        let still_pending = conn.has_pending_work();
+                        let next_stage = if opened {
+                            LegStage::Open { conn }
+                        } else {
+                            LegStage::Connecting {
+                                conn: Some(conn),
+                                pending_dgrams,
+                                close_when_returned,
+                            }
+                        };
+                        let back = LegHandle {
+                            id,
+                            player,
+                            target,
+                            udp,
+                            udp_registered,
+                            dirty: still_pending,
+                            timer_id,
+                            timer_due,
+                            stage: next_stage,
+                            slot,
+                        };
+                        replace_slot(&mut self.leg_slots, idx, Some(back), poller);
+                        self.sync_leg_timer(idx);
+                        if still_pending {
+                            self.dirty_legs.push(idx);
+                        }
+                    }
+                }
+                LegStage::Open { mut conn } => {
+                    let mut mg: usize = 0;
+                    while mg < MAX_LEG_OPEN_MSGS {
+                        let Some(batch) = conn.poll_message() else {
+                            break;
+                        };
+                        mg += 1;
+                        out.push(Event::LegBatch {
+                            player,
+                            leg: id,
+                            batch,
+                        });
+                    }
+                    let mut closed = false;
+                    let mut eg: usize = 0;
+                    while eg < MAX_LEG_EVENTS_PER_POLL {
+                        let Some(ev) = conn.poll_event() else {
+                            break;
+                        };
+                        eg += 1;
+                        if let ConnEvent::Closed = ev {
+                            closed = true;
+                        }
+                    }
+                    if closed {
+                        let dead = LegHandle {
+                            id,
+                            player,
+                            target,
+                            udp,
+                            udp_registered,
+                            dirty: false,
+                            timer_id: None,
+                            timer_due: None,
+                            stage: LegStage::Open { conn },
+                            slot,
+                        };
+                        destroy_leg(dead, poller, false);
+                        self.finish_remove_leg(idx, id, timer_id);
+                        out.push(Event::LegDown {
+                            player,
+                            leg: id,
+                            cause: LegCause::TransportClosed,
+                        });
+                    } else {
+                        let still_pending = conn.has_pending_work();
+                        if mg >= MAX_LEG_OPEN_MSGS && still_pending {
+                            hit_cap = true;
+                        }
+                        let back = LegHandle {
+                            id,
+                            player,
+                            target,
+                            udp,
+                            udp_registered,
+                            dirty: still_pending,
+                            timer_id,
+                            timer_due,
+                            stage: LegStage::Open { conn },
+                            slot,
+                        };
+                        replace_slot(&mut self.leg_slots, idx, Some(back), poller);
+                        self.sync_leg_timer(idx);
+                        if still_pending {
+                            self.dirty_legs.push(idx);
+                        }
+                    }
+                }
+                other => {
+                    let back = LegHandle {
+                        id,
+                        player,
+                        target,
+                        udp,
+                        udp_registered,
+                        dirty: false,
+                        timer_id,
+                        timer_due,
+                        stage: other,
+                        slot,
+                    };
+                    replace_slot(&mut self.leg_slots, idx, Some(back), poller);
+                }
+            }
+        }
+        hit_cap
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn poll_timeout_ms(&self) -> Option<u64> {
+        min_opt_u64(self.host.poll_timeout_ms(), self.leg_timers.next_due())
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn destroy(self, poller: &EpollPoller) {
+        let TransportArena {
+            host: _,
+            mut host_udp,
+            udp_buf: _,
+            shard_idx: _,
+            peer_to_player: _,
+            player_to_peer: _,
+            pending_offers: _,
+            mut leg_slots,
+            leg_to_slot: _,
+            free_leg_slots: _,
+            freed_leg_slots: _,
+            dirty_legs: _,
+            leg_timers: _,
+            active_legs: _,
+            next_net_id: _,
+            net_id_step: _,
+            cached_offer_cert: _,
+            cached_offer_id_line: _,
+        } = self;
+        while let Some(slot) = leg_slots.pop() {
+            if let Some(h) = slot {
+                destroy_leg(h, poller, true);
+            }
+        }
+        leg_slots.destroy_empty();
+        let _ = poller.delete(host_udp.raw_fd());
+        host_udp.close();
+    }
+}

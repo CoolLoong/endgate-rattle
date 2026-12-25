@@ -1,0 +1,76 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="4 -14 1122 668" width="1122" height="668">
+  <defs>
+    <filter id="softShadow" x="-4%" y="-4%" width="108%" height="112%">
+      <feDropShadow dx="0" dy="1.4" stdDeviation="1.5" flood-color="#0f172a" flood-opacity="0.06"/>
+    </filter>
+  </defs>
+  <rect x="4" y="-14" width="1122" height="668" fill="#ffffff"/>
+  <rect x="36" y="88" width="1058" height="96" rx="12" ry="12" fill="#fffaf5" stroke="#ffc078" stroke-width="1.5" stroke-dasharray="7 5"/>
+  <rect x="36" y="198" width="1058" height="96" rx="12" ry="12" fill="#f4fdf9" stroke="#63e6be" stroke-width="1.5" stroke-dasharray="7 5"/>
+  <rect x="36" y="308" width="1058" height="98" rx="12" ry="12" fill="#f8fbff" stroke="#74c0fc" stroke-width="1.5" stroke-dasharray="7 5"/>
+  <rect x="36" y="420" width="1058" height="94" rx="12" ry="12" fill="#faf8ff" stroke="#b197fc" stroke-width="1.5" stroke-dasharray="7 5"/>
+  <rect x="36" y="528" width="1058" height="94" rx="12" ry="12" fill="#f8f9fa" stroke="#adb5bd" stroke-width="1.5" stroke-dasharray="7 5"/>
+  <rect x="704" y="22" width="178" height="28" rx="6" ry="6" fill="#e6fcf5" stroke="#099268" stroke-width="1.5"/>
+  <rect x="894" y="22" width="200" height="28" rx="6" ry="6" fill="#fff4e6" stroke="#d9480f" stroke-width="1.5"/>
+  <rect x="56" y="122" width="214" height="50" rx="10" ry="10" fill="#fff4e6" stroke="#d9480f" stroke-width="1.8" filter="url(#softShadow)"/>
+  <rect x="286" y="122" width="788" height="50" rx="10" ry="10" fill="#fff4e6" stroke="#d9480f" stroke-width="1.8" filter="url(#softShadow)"/>
+  <rect x="56" y="232" width="502" height="50" rx="10" ry="10" fill="#e6fcf5" stroke="#099268" stroke-width="1.8" filter="url(#softShadow)"/>
+  <rect x="574" y="232" width="500" height="50" rx="10" ry="10" fill="#e6fcf5" stroke="#099268" stroke-width="1.8" filter="url(#softShadow)"/>
+  <rect x="56" y="342" width="290" height="52" rx="10" ry="10" fill="#e7f5ff" stroke="#1971c2" stroke-width="1.8" filter="url(#softShadow)"/>
+  <rect x="374" y="342" width="236" height="52" rx="10" ry="10" fill="#e7f5ff" stroke="#1971c2" stroke-width="1.8" filter="url(#softShadow)"/>
+  <rect x="626" y="342" width="216" height="52" rx="10" ry="10" fill="#e7f5ff" stroke="#1971c2" stroke-width="1.8" filter="url(#softShadow)"/>
+  <rect x="858" y="342" width="216" height="52" rx="10" ry="10" fill="#f3f0ff" stroke="#6741d9" stroke-width="1.8" filter="url(#softShadow)"/>
+  <rect x="56" y="454" width="290" height="48" rx="10" ry="10" fill="#e7f5ff" stroke="#1971c2" stroke-width="1.8" filter="url(#softShadow)"/>
+  <rect x="374" y="454" width="700" height="48" rx="10" ry="10" fill="#fff0f6" stroke="#c2255c" stroke-width="1.8" filter="url(#softShadow)"/>
+  <rect x="56" y="562" width="290" height="48" rx="10" ry="10" fill="#f8f9fa" stroke="#495057" stroke-width="1.8" filter="url(#softShadow)"/>
+  <rect x="374" y="562" width="700" height="48" rx="10" ry="10" fill="#f8f9fa" stroke="#495057" stroke-width="1.8" filter="url(#softShadow)"/>
+  <path d="M 270.0 147.0 L 286.0 147.0" fill="none" stroke="#d9480f" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+  <polygon points="286.0,147.0 277.0,151.3 277.0,142.7" fill="#d9480f"/>
+  <path d="M 558.0 257.0 L 574.0 257.0" fill="none" stroke="#099268" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+  <polygon points="574.0,257.0 565.0,261.3 565.0,252.7" fill="#099268"/>
+  <path d="M 316.0 394.0 L 316.0 454.0" fill="none" stroke="#1971c2" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+  <polygon points="316.0,454.0 311.7,445.0 320.3,445.0" fill="#1971c2"/>
+  <path d="M 316.0 502.0 L 316.0 562.0" fill="none" stroke="#495057" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+  <polygon points="316.0,562.0 311.7,553.0 320.3,553.0" fill="#495057"/>
+  <path d="M 492.0 394.0 L 492.0 454.0" fill="none" stroke="#c2255c" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+  <polygon points="492.0,454.0 487.7,445.0 496.3,445.0" fill="#c2255c"/>
+  <path d="M 734.0 394.0 L 734.0 454.0" fill="none" stroke="#c2255c" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+  <polygon points="734.0,454.0 729.7,445.0 738.3,445.0" fill="#c2255c"/>
+  <path d="M 966.0 394.0 L 966.0 454.0" fill="none" stroke="#6741d9" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+  <polygon points="966.0,454.0 961.7,445.0 970.3,445.0" fill="#6741d9"/>
+  <path d="M 724.0 502.0 L 724.0 562.0" fill="none" stroke="#495057" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+  <polygon points="724.0,562.0 719.7,553.0 728.3,553.0" fill="#495057"/>
+  <text x="793.0" y="36.0" font-family='"DejaVu Sans", "Liberation Sans", sans-serif' font-size="12" font-weight="600" fill="#1e1e1e" text-anchor="middle" dominant-baseline="central">Proved pure (#![total])</text>
+  <text x="994.0" y="36.0" font-family='"DejaVu Sans", "Liberation Sans", sans-serif' font-size="12" font-weight="600" fill="#1e1e1e" text-anchor="middle" dominant-baseline="central">Runtime (#![never_panics])</text>
+  <text x="163.0" y="138.4" font-family='"DejaVu Sans", "Liberation Sans", sans-serif' font-size="13" font-weight="600" fill="#1e1e1e" text-anchor="middle" dominant-baseline="central">endgate_bin</text>
+  <text x="163.0" y="155.6" font-family='"DejaVu Sans", "Liberation Sans", sans-serif' font-size="11.5" font-weight="500" fill="#495057" text-anchor="middle" dominant-baseline="central">CLI · Config Loader · TTY Shell</text>
+  <text x="680.0" y="138.4" font-family='"DejaVu Sans", "Liberation Sans", sans-serif' font-size="13" font-weight="600" fill="#1e1e1e" text-anchor="middle" dominant-baseline="central">endgate_shell</text>
+  <text x="680.0" y="155.6" font-family='"DejaVu Sans", "Liberation Sans", sans-serif' font-size="11.5" font-weight="500" fill="#495057" text-anchor="middle" dominant-baseline="central">Multicore epoll Shards · Signaling &amp; MOTD · Compute Pool (ECDSA/JWKS/DNS/IO) · Control Plane · Blackbox · OS</text>
+  <text x="307.0" y="248.4" font-family='"DejaVu Sans", "Liberation Sans", sans-serif' font-size="13" font-weight="600" fill="#1e1e1e" text-anchor="middle" dominant-baseline="central">endgate_kernel</text>
+  <text x="307.0" y="265.6" font-family='"DejaVu Sans", "Liberation Sans", sans-serif' font-size="11.5" font-weight="500" fill="#495057" text-anchor="middle" dominant-baseline="central">Player Scheduling · Routing &amp; Failover · Registry · Config &amp; Commands</text>
+  <text x="824.0" y="248.4" font-family='"DejaVu Sans", "Liberation Sans", sans-serif' font-size="13" font-weight="600" fill="#1e1e1e" text-anchor="middle" dominant-baseline="central">endgate_session</text>
+  <text x="824.0" y="265.6" font-family='"DejaVu Sans", "Liberation Sans", sans-serif' font-size="11.5" font-weight="500" fill="#495057" text-anchor="middle" dominant-baseline="central">Player Lifecycle · Server Switching · Batching &amp; World Cleanup</text>
+  <text x="201.0" y="359.4" font-family='"DejaVu Sans", "Liberation Sans", sans-serif' font-size="13" font-weight="600" fill="#1e1e1e" text-anchor="middle" dominant-baseline="central">endgate_protocol</text>
+  <text x="201.0" y="376.6" font-family='"DejaVu Sans", "Liberation Sans", sans-serif' font-size="11.5" font-weight="500" fill="#495057" text-anchor="middle" dominant-baseline="central">Scan-Splice · Views · Cmd Inject · 1023</text>
+  <text x="492.0" y="359.8" font-family='"DejaVu Sans", "Liberation Sans", sans-serif' font-size="12.5" font-weight="600" fill="#1e1e1e" text-anchor="middle" dominant-baseline="central">endgate_net</text>
+  <text x="492.0" y="376.2" font-family='"DejaVu Sans", "Liberation Sans", sans-serif' font-size="11.5" font-weight="500" fill="#495057" text-anchor="middle" dominant-baseline="central">NetherNet / DTLS / SCTP / TLS 1.3</text>
+  <text x="734.0" y="359.8" font-family='"DejaVu Sans", "Liberation Sans", sans-serif' font-size="12.5" font-weight="600" fill="#1e1e1e" text-anchor="middle" dominant-baseline="central">endgate_auth</text>
+  <text x="734.0" y="376.2" font-family='"DejaVu Sans", "Liberation Sans", sans-serif' font-size="11.5" font-weight="500" fill="#495057" text-anchor="middle" dominant-baseline="central">Offer Binding · JWKS · JWT</text>
+  <text x="966.0" y="359.8" font-family='"DejaVu Sans", "Liberation Sans", sans-serif' font-size="12.5" font-weight="600" fill="#1e1e1e" text-anchor="middle" dominant-baseline="central">endgate_control</text>
+  <text x="966.0" y="376.2" font-family='"DejaVu Sans", "Liberation Sans", sans-serif' font-size="11.5" font-weight="500" fill="#495057" text-anchor="middle" dominant-baseline="central">EGCP v1 Frames &amp; Local Auth</text>
+  <text x="201.0" y="469.8" font-family='"DejaVu Sans", "Liberation Sans", sans-serif' font-size="12.5" font-weight="600" fill="#1e1e1e" text-anchor="middle" dominant-baseline="central">endgate_protocol_gen</text>
+  <text x="201.0" y="486.2" font-family='"DejaVu Sans", "Liberation Sans", sans-serif' font-size="11.5" font-weight="500" fill="#495057" text-anchor="middle" dominant-baseline="central">5-Version Scanners / Views / Encoders</text>
+  <text x="724.0" y="469.4" font-family='"DejaVu Sans", "Liberation Sans", sans-serif' font-size="13" font-weight="600" fill="#1e1e1e" text-anchor="middle" dominant-baseline="central">endgate_crypto</text>
+  <text x="724.0" y="486.6" font-family='"DejaVu Sans", "Liberation Sans", sans-serif' font-size="11.5" font-weight="500" fill="#495057" text-anchor="middle" dominant-baseline="central">SIMD AES-128-GCM · ECDSA P-256/384 · RSA · X25519 · HMAC-DRBG</text>
+  <text x="201.0" y="577.4" font-family='"DejaVu Sans", "Liberation Sans", sans-serif' font-size="13" font-weight="600" fill="#1e1e1e" text-anchor="middle" dominant-baseline="central">endgate_wire</text>
+  <text x="201.0" y="594.6" font-family='"DejaVu Sans", "Liberation Sans", sans-serif' font-size="11.5" font-weight="500" fill="#495057" text-anchor="middle" dominant-baseline="central">Binary Codec · Entity Map · Scan-Splice</text>
+  <text x="724.0" y="577.4" font-family='"DejaVu Sans", "Liberation Sans", sans-serif' font-size="13" font-weight="600" fill="#1e1e1e" text-anchor="middle" dominant-baseline="central">endgate_formats</text>
+  <text x="724.0" y="594.6" font-family='"DejaVu Sans", "Liberation Sans", sans-serif' font-size="11.5" font-weight="500" fill="#495057" text-anchor="middle" dominant-baseline="central">8-Way CRC32C · Deflate / Snappy / Gzip · Batching · JSON / TOML · LogFmt</text>
+  <text x="36.0" y="33.6" font-family='"DejaVu Sans", "Liberation Sans", sans-serif' font-size="24" font-weight="600" fill="#1e1e1e" text-anchor="start" dominant-baseline="central">endgate-rattle Layered Architecture</text>
+  <text x="36.0" y="60.8" font-family='"DejaVu Sans", "Liberation Sans", sans-serif' font-size="13.5" font-weight="400" fill="#5c6370" text-anchor="start" dominant-baseline="central">12 Rattle crates stacked bottom-up: 10 proved pure libraries (#![total]) + 2 runtime crates (#![never_panics])</text>
+  <text x="50.0" y="104.5" font-family='"DejaVu Sans", "Liberation Sans", sans-serif' font-size="13" font-weight="600" fill="#c2410c" text-anchor="start" dominant-baseline="central">L4  Runtime &amp; Entrypoint (#![never_panics] · Multicore I/O &amp; Worker Pools)</text>
+  <text x="50.0" y="214.4" font-family='"DejaVu Sans", "Liberation Sans", sans-serif' font-size="13" font-weight="600" fill="#087f5b" text-anchor="start" dominant-baseline="central">L3  Pure Core (#![total] · Sans-I/O · Linear State Machines)</text>
+  <text x="50.0" y="324.4" font-family='"DejaVu Sans", "Liberation Sans", sans-serif' font-size="13" font-weight="600" fill="#1971c2" text-anchor="start" dominant-baseline="central">L2  Protocol, Transport, Auth &amp; Control (#![total])</text>
+  <text x="50.0" y="436.4" font-family='"DejaVu Sans", "Liberation Sans", sans-serif' font-size="13" font-weight="600" fill="#5f3dc4" text-anchor="start" dominant-baseline="central">L1  Codegen &amp; Crypto (#![total])</text>
+  <text x="50.0" y="544.5" font-family='"DejaVu Sans", "Liberation Sans", sans-serif' font-size="13" font-weight="600" fill="#495057" text-anchor="start" dominant-baseline="central">L0  Wire &amp; Formats (#![total])</text>
+</svg>

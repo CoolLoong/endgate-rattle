@@ -1,0 +1,12 @@
+load("//bazel:defs.bzl", "endgate_test")
+
+endgate_test(
+    name = "session_tests",
+    deps = [
+        "//crates/endgate_auth",
+        "//crates/endgate_crypto",
+        "//crates/endgate_formats",
+        "//crates/endgate_protocol",
+        "//crates/endgate_session",
+    ],
+)

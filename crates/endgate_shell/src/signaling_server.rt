@@ -1,0 +1,1243 @@
+use crate::addr::{
+    is_announceable_ip, parse_host_header_addr, sockaddr_to_std, std_to_sockaddr,
+};
+use crate::cluster::{ClusterState, MAX_PENDING_PEERS};
+use crate::compute_pool::{ComputePoolHandle, ShellComputeJob};
+use crate::keyfile::fill_random_bytes;
+use crate::os::{
+    EAGAIN, EINTR, EPOLLERR, EPOLLET, EPOLLHUP, EPOLLIN, EPOLLOUT, EPOLLRDHUP, EpollPoller,
+    TcpListenerOs, TcpStreamOs,
+};
+use crate::tokens::{Token, encode_token};
+use crate::transport::TransportArena;
+use endgate_auth::{OfferCheck, OfferIdentity, clean_vhost};
+use endgate_kernel::{eq_ci, is_join_offer_path};
+use endgate_net::{
+    ConnError, Connection, PROBE_PATH, PeerId, RawOfferIdentity, TLS_REFUSAL, TlsError,
+    TlsServerConfig, TlsServerSession, extract_client_hello_from_record, is_tls, parse_request,
+    request_complete, response, verify_offer,
+};
+use endgate_session::{Clock, Event, MotdTable, OfferDecision};
+use rattle_ds::timer_queue::{TimerId, TimerQueue};
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
+
+pub const MAX_SIGNALING_REQ: usize = 64 * 1024;
+pub const MAX_SIGNALING_CONNS: usize = 256;
+pub const SIGNALING_TIMEOUT_MS: u64 = 15_000;
+const MAX_ACCEPT_PER_POLL: usize = 64;
+const MAX_TCP_IO_STEPS: usize = 16;
+const MAX_INITIAL_STUN_TX: usize = 32;
+
+#[derive(Clone, Drop)]
+pub struct PendingProbe {
+    pub ticket: u64,
+    pub peer: SocketAddr,
+    pub host: String,
+    pub fallback_json: String,
+}
+
+#[derive(Drop)]
+pub enum SignalConnState {
+    TlsReadingClientHello,
+    TlsHandshaking,
+    Reading,
+    AwaitingPingDecision { fallback_json: String },
+    AwaitingVerdict { offer_sdp: String, host: String },
+    PreparingAnswer,
+    Writing { reply: Vec<u8>, sent: usize },
+}
+
+pub struct SignalConn {
+    id: u64,
+    stream: TcpStreamOs,
+    peer: SocketAddr,
+    local_sock: Option<SocketAddr>,
+    buf: Vec<u8>,
+    tls: Option<TlsServerSession>,
+    tls_tx: Vec<u8>,
+    tls_tx_sent: usize,
+    tls_pending_in: Vec<u8>,
+    deadline_ms: u64,
+    timer_id: Option<TimerId>,
+    watched: bool,
+    state: SignalConnState,
+}
+
+impl Drop for SignalConn {
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn drop(&mut self) {}
+}
+
+pub struct SignalingServer {
+    shard_idx: usize,
+    tls_cfg: Option<Arc<TlsServerConfig>>,
+    slots: Vec<Option<SignalConn>>,
+    free_slots: Vec<usize>,
+    freed_slots: Vec<usize>,
+    ticket_to_slot: HashMap<u64, usize>,
+    timers: TimerQueue<usize>,
+    active: usize,
+    next_id: u64,
+    id_step: u64,
+}
+
+impl Drop for SignalingServer {
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn drop(&mut self) {}
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum RequestKind<'a> {
+    Probe { host: &'a str },
+    Offer { host: &'a str, body: &'a [u8] },
+    NotFound,
+    BadRequest,
+}
+
+#[total]
+pub fn motd_for<'a>(motd: &'a MotdTable, host_hdr: &str) -> &'a str {
+    let vhost = clean_vhost(host_hdr);
+    if !vhost.is_empty() {
+        let mut i: usize = 0;
+        'mf_l: while i < motd.forced.len() {
+            if eq_ci(motd.forced[i].0.as_bytes(), vhost.as_bytes()) {
+                return motd.forced[i].1.as_str();
+            }
+            i += 1;
+        }
+    }
+    motd.default_json.as_str()
+}
+
+#[total]
+pub fn classify_request<'a>(raw: &'a [u8]) -> RequestKind<'a> {
+    match parse_request(raw) {
+        Ok(req) => {
+            if req.method == "GET" && req.path == PROBE_PATH {
+                RequestKind::Probe { host: req.host }
+            } else if req.method == "POST" && is_join_offer_path(req.path) {
+                RequestKind::Offer {
+                    host: req.host,
+                    body: req.body,
+                }
+            } else {
+                RequestKind::NotFound
+            }
+        }
+        Err(_) => RequestKind::BadRequest,
+    }
+}
+
+#[total]
+fn convert_raw_offer(raw: RawOfferIdentity) -> OfferIdentity {
+    OfferIdentity {
+        key: raw.key,
+        cpk_is_der: raw.cpk_is_der,
+        token: raw.token,
+        domain: raw.domain,
+        self_signed: raw.self_signed,
+    }
+}
+
+#[total]
+fn gather_answer_candidates(
+    local_addr: SocketAddr,
+    sock_local: Option<SocketAddr>,
+    peer: SocketAddr,
+    host_hdr: &str,
+) -> Vec<SocketAddr> {
+    let mut out: Vec<SocketAddr> = Vec::with_capacity(2);
+    if !local_addr.ip().is_unspecified() {
+        out.push(local_addr);
+        return out;
+    }
+    let port = local_addr.port();
+    if let Some(reached) = parse_host_header_addr(host_hdr, port) {
+        if is_announceable_ip(reached.ip()) {
+            out.push(reached);
+        }
+    }
+    if let Some(sl) = sock_local {
+        if is_announceable_ip(sl.ip()) {
+            let cand = SocketAddr::new(sl.ip(), port);
+            let dup = !out.is_empty() && out[0] == cand;
+            if !dup {
+                out.push(cand);
+            }
+        }
+    }
+    if out.is_empty() {
+        let fb_ip = match peer.ip() {
+            IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        };
+        out.push(SocketAddr::new(fb_ip, port));
+    }
+    out
+}
+
+#[partial]
+#[unconfined]
+fn flush_reply(conn: &mut SignalConn, poller: &EpollPoller) -> (bool, bool) {
+    let mut done = false;
+    let mut hit_cap = false;
+    if let SignalConnState::Writing { reply, sent } = &mut conn.state {
+        let mut wg: usize = 0;
+        while wg < MAX_TCP_IO_STEPS && *sent < reply.len() {
+            wg += 1;
+            let rem = &reply.as_slice()[*sent..reply.len()];
+            match conn.stream.write(rem) {
+                Ok(0) => {
+                    done = true;
+                    break;
+                }
+                Ok(n) => {
+                    *sent = (*sent).saturating_add(n);
+                }
+                Err(e) => {
+                    if e == EAGAIN {
+                        break;
+                    }
+                    if e == EINTR {
+                        continue;
+                    }
+                    done = true;
+                    break;
+                }
+            }
+        }
+        if *sent >= reply.len() {
+            done = true;
+        } else if wg >= MAX_TCP_IO_STEPS {
+            hit_cap = true;
+        }
+    }
+    if done {
+        if conn.watched {
+            let _ = poller.delete(conn.stream.raw_fd());
+        }
+        conn.stream.close();
+        return (true, false);
+    }
+    (false, hit_cap)
+}
+
+#[partial]
+#[unconfined]
+fn flush_tls_tx(conn: &mut SignalConn) -> (bool, bool) {
+    if conn.tls_tx_sent >= conn.tls_tx.len() {
+        return (false, false);
+    }
+    let mut wg: usize = 0;
+    while wg < MAX_TCP_IO_STEPS && conn.tls_tx_sent < conn.tls_tx.len() {
+        wg += 1;
+        let rem = &conn.tls_tx.as_slice()[conn.tls_tx_sent..conn.tls_tx.len()];
+        match conn.stream.write(rem) {
+            Ok(0) => return (true, false),
+            Ok(n) => {
+                conn.tls_tx_sent = conn.tls_tx_sent.saturating_add(n);
+            }
+            Err(e) => {
+                if e == EAGAIN {
+                    break;
+                }
+                if e == EINTR {
+                    continue;
+                }
+                return (true, false);
+            }
+        }
+    }
+    if conn.tls_tx_sent >= conn.tls_tx.len() {
+        conn.tls_tx.clear();
+        conn.tls_tx_sent = 0;
+        (false, false)
+    } else {
+        (false, wg >= MAX_TCP_IO_STEPS)
+    }
+}
+
+#[partial]
+fn wrap_tls_reply_if_needed(conn: &mut SignalConn, reply: Vec<u8>) -> Option<Vec<u8>> {
+    match &mut conn.tls {
+        Some(sess) => {
+            let Ok(enc) = sess.encrypt_app_and_close(reply.as_slice()) else {
+                return None;
+            };
+            if conn.tls_tx_sent < conn.tls_tx.len() {
+                let rem = &conn.tls_tx.as_slice()[conn.tls_tx_sent..conn.tls_tx.len()];
+                let mut combined = Vec::with_capacity(rem.len().saturating_add(enc.len()));
+                combined.extend_from_copies(rem);
+                combined.extend_from_copies(enc.as_slice());
+                conn.tls_tx.clear();
+                conn.tls_tx_sent = 0;
+                Some(combined)
+            } else {
+                Some(enc)
+            }
+        }
+        None => Some(reply),
+    }
+}
+
+#[partial]
+#[unconfined]
+fn close_conn_stream(conn: &mut SignalConn, poller: &EpollPoller) {
+    if conn.watched {
+        let _ = poller.delete(conn.stream.raw_fd());
+    }
+    conn.stream.close();
+}
+
+#[partial]
+#[unconfined]
+fn send_tls_refusal(conn: &mut SignalConn, poller: &EpollPoller) -> (bool, bool, bool) {
+    let mut reply = Vec::with_capacity(TLS_REFUSAL.len());
+    reply.extend_from_copies(&TLS_REFUSAL);
+    conn.tls = None;
+    conn.state = SignalConnState::Writing { reply, sent: 0 };
+    let (done, cap) = flush_reply(conn, poller);
+    (!done, cap, false)
+}
+
+#[partial]
+#[unconfined]
+fn drive_conn_io(
+    conn: &mut SignalConn,
+    events: u32,
+    shard_idx: usize,
+    tls_cfg: Option<&Arc<TlsServerConfig>>,
+    compute: &ComputePoolHandle,
+    poller: &EpollPoller,
+    motd: &MotdTable,
+    hook_ping: bool,
+    ping_timeout_ms: u64,
+    show_ping_requests: bool,
+    now_ms: u64,
+    out_events: &mut Vec<Event>,
+    out_probes: &mut Vec<PendingProbe>,
+    out_ping_peers: &mut Vec<SocketAddr>,
+) -> (bool, bool, bool) {
+    match &conn.state {
+        SignalConnState::Writing { .. } => {
+            let (done, cap) = flush_reply(conn, poller);
+            return (!done, cap, false);
+        }
+        SignalConnState::TlsReadingClientHello => {
+            let mut eof_or_err = false;
+            let mut got_eagain = false;
+            let mut buf = [0u8; 4096];
+            let mut rg: usize = 0;
+            let mut extracted: Option<(Vec<u8>, usize)> = None;
+            let mut bad_ch = false;
+            while rg < MAX_TCP_IO_STEPS {
+                rg += 1;
+                match conn.stream.read(&mut buf) {
+                    Ok(0) => {
+                        eof_or_err = true;
+                        got_eagain = true;
+                        break;
+                    }
+                    Ok(n) => {
+                        let lim = if n <= buf.len() { n } else { buf.len() };
+                        if conn.buf.len() > MAX_SIGNALING_REQ
+                            || lim > MAX_SIGNALING_REQ - conn.buf.len()
+                        {
+                            bad_ch = true;
+                            got_eagain = true;
+                            break;
+                        }
+                        conn.buf.extend_from_copies(&buf[0..lim]);
+                        match extract_client_hello_from_record(conn.buf.as_slice()) {
+                            Ok(Some(found)) => {
+                                extracted = Some(found);
+                                got_eagain = true;
+                                break;
+                            }
+                            Ok(None) => {}
+                            Err(_) => {
+                                bad_ch = true;
+                                got_eagain = true;
+                                break;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        if e == EAGAIN {
+                            got_eagain = true;
+                            break;
+                        }
+                        if e == EINTR {
+                            continue;
+                        }
+                        eof_or_err = true;
+                        got_eagain = true;
+                        break;
+                    }
+                }
+            }
+            if bad_ch {
+                return send_tls_refusal(conn, poller);
+            }
+            if let Some((ch_raw, consumed)) = extracted {
+                let mut trailing = Vec::new();
+                if consumed < conn.buf.len() {
+                    trailing.extend_from_copies(&conn.buf.as_slice()[consumed..conn.buf.len()]);
+                }
+                conn.buf.clear();
+                conn.tls_pending_in = trailing;
+                let Some(cfg) = tls_cfg else {
+                    return send_tls_refusal(conn, poller);
+                };
+                let mut entropy = [0u8; 96];
+                if !fill_random_bytes(&mut entropy) {
+                    return send_tls_refusal(conn, poller);
+                }
+                conn.state = SignalConnState::TlsHandshaking;
+                compute.submit(ShellComputeJob::TlsServerHandshake {
+                    shard: shard_idx,
+                    ticket: conn.id,
+                    ch_raw,
+                    tls_cfg: Arc::clone(cfg),
+                    entropy,
+                });
+                return (true, false, false);
+            }
+            if eof_or_err || (events & (EPOLLERR | EPOLLHUP | EPOLLRDHUP)) != 0 {
+                close_conn_stream(conn, poller);
+                return (false, false, false);
+            }
+            return (true, !got_eagain && rg >= MAX_TCP_IO_STEPS, false);
+        }
+        SignalConnState::Reading => {}
+        _ => {
+            if (events & (EPOLLERR | EPOLLHUP | EPOLLRDHUP)) != 0 {
+                close_conn_stream(conn, poller);
+                return (false, false, false);
+            }
+            return (true, false, false);
+        }
+    }
+
+    let mut eof_or_err = false;
+    let mut got_eagain = false;
+    let mut write_cap = false;
+    let mut rg: usize = 0;
+
+    if conn.tls.is_some() {
+        let (w_err, w_cap) = flush_tls_tx(conn);
+        if w_err {
+            close_conn_stream(conn, poller);
+            return (false, false, false);
+        }
+        write_cap = w_cap;
+        let mut tls_err = false;
+        if let Some(ref mut sess) = conn.tls {
+            while let Some(plain) = sess.poll_app() {
+                if conn.buf.len() > MAX_SIGNALING_REQ
+                    || plain.len() > MAX_SIGNALING_REQ - conn.buf.len()
+                {
+                    tls_err = true;
+                    break;
+                }
+                conn.buf.extend_from_copies(plain.as_slice());
+            }
+        }
+        if tls_err {
+            close_conn_stream(conn, poller);
+            return (false, false, false);
+        }
+        let mut buf = [0u8; 4096];
+        while !request_complete(conn.buf.as_slice()) && rg < MAX_TCP_IO_STEPS {
+            rg += 1;
+            match conn.stream.read(&mut buf) {
+                Ok(0) => {
+                    eof_or_err = true;
+                    got_eagain = true;
+                    break;
+                }
+                Ok(n) => {
+                    let lim = if n <= buf.len() { n } else { buf.len() };
+                    let mut feed_err = false;
+                    let mut queued_out = false;
+                    if let Some(ref mut sess) = conn.tls {
+                        if sess.feed(&buf[0..lim]).is_err() {
+                            feed_err = true;
+                        } else {
+                            while let Some(rec) = sess.poll_output() {
+                                conn.tls_tx.extend_from_copies(rec.as_slice());
+                                queued_out = true;
+                            }
+                            while let Some(plain) = sess.poll_app() {
+                                if conn.buf.len() > MAX_SIGNALING_REQ
+                                    || plain.len() > MAX_SIGNALING_REQ - conn.buf.len()
+                                {
+                                    feed_err = true;
+                                    break;
+                                }
+                                conn.buf.extend_from_copies(plain.as_slice());
+                            }
+                            if sess.is_peer_closed() && !request_complete(conn.buf.as_slice()) {
+                                eof_or_err = true;
+                            }
+                        }
+                    }
+                    if queued_out && !feed_err {
+                        let (w_err2, w_cap2) = flush_tls_tx(conn);
+                        if w_err2 {
+                            feed_err = true;
+                        } else if w_cap2 {
+                            write_cap = true;
+                        }
+                    }
+                    if feed_err {
+                        close_conn_stream(conn, poller);
+                        return (false, false, false);
+                    }
+                    if eof_or_err || request_complete(conn.buf.as_slice()) {
+                        got_eagain = true;
+                        break;
+                    }
+                }
+                Err(e) => {
+                    if e == EAGAIN {
+                        got_eagain = true;
+                        break;
+                    }
+                    if e == EINTR {
+                        continue;
+                    }
+                    eof_or_err = true;
+                    got_eagain = true;
+                    break;
+                }
+            }
+        }
+    } else {
+        let mut buf = [0u8; 4096];
+        while rg < MAX_TCP_IO_STEPS {
+            rg += 1;
+            match conn.stream.read(&mut buf) {
+                Ok(0) => {
+                    eof_or_err = true;
+                    got_eagain = true;
+                    break;
+                }
+                Ok(n) => {
+                    let lim = if n <= buf.len() { n } else { buf.len() };
+                    if conn.buf.len() > MAX_SIGNALING_REQ
+                        || lim > MAX_SIGNALING_REQ - conn.buf.len()
+                    {
+                        eof_or_err = true;
+                        got_eagain = true;
+                        break;
+                    }
+                    conn.buf.extend_from_copies(&buf[0..lim]);
+                    if is_tls(conn.buf.as_slice()) || request_complete(conn.buf.as_slice()) {
+                        got_eagain = true;
+                        break;
+                    }
+                }
+                Err(e) => {
+                    if e == EAGAIN {
+                        got_eagain = true;
+                        break;
+                    }
+                    if e == EINTR {
+                        continue;
+                    }
+                    eof_or_err = true;
+                    got_eagain = true;
+                    break;
+                }
+            }
+        }
+        if is_tls(conn.buf.as_slice()) {
+            return send_tls_refusal(conn, poller);
+        }
+    }
+
+    if request_complete(conn.buf.as_slice()) {
+        let mut next_reply: Option<Vec<u8>> = None;
+        let mut pending_sdp: Option<(String, String, OfferIdentity)> = None;
+        let mut pending_probe: Option<(String, String)> = None;
+        match classify_request(conn.buf.as_slice()) {
+            RequestKind::Probe { host } => {
+                if show_ping_requests {
+                    out_ping_peers.push(conn.peer);
+                }
+                let body = motd_for(motd, host);
+                if hook_ping {
+                    pending_probe = Some((String::from(host), String::from(body)));
+                } else {
+                    next_reply = Some(response(200, "application/json", body));
+                }
+            }
+            RequestKind::Offer { host, body } => match core::str::from_utf8(body) {
+                Ok(sdp_str) => match verify_offer(sdp_str) {
+                    Ok(Some(raw)) => {
+                        pending_sdp = Some((
+                            String::from(sdp_str),
+                            String::from(host),
+                            convert_raw_offer(raw),
+                        ));
+                    }
+                    Ok(None) | Err(_) => {
+                        next_reply = Some(response(200, "application/sdp", "37"));
+                    }
+                },
+                Err(_) => {
+                    next_reply = Some(response(400, "text/plain", ""));
+                }
+            },
+            RequestKind::NotFound => {
+                next_reply = Some(response(404, "text/plain", ""));
+            }
+            RequestKind::BadRequest => {
+                next_reply = Some(response(400, "text/plain", ""));
+            }
+        }
+        if let Some((host, fallback_json)) = pending_probe {
+            let dl = now_ms.saturating_add(ping_timeout_ms);
+            conn.deadline_ms = dl;
+            conn.state = SignalConnState::AwaitingPingDecision {
+                fallback_json: fallback_json.clone(),
+            };
+            out_probes.push(PendingProbe {
+                ticket: conn.id,
+                peer: conn.peer,
+                host,
+                fallback_json,
+            });
+            return (true, false, true);
+        }
+        if let Some((offer_sdp, host, identity)) = pending_sdp {
+            conn.state = SignalConnState::AwaitingVerdict { offer_sdp, host };
+            out_events.push(Event::Offer {
+                ticket: conn.id,
+                identity,
+            });
+            return (true, false, false);
+        }
+        if let Some(reply) = next_reply {
+            let Some(wire) = wrap_tls_reply_if_needed(conn, reply) else {
+                close_conn_stream(conn, poller);
+                return (false, false, false);
+            };
+            conn.state = SignalConnState::Writing {
+                reply: wire,
+                sent: 0,
+            };
+            let (done, cap) = flush_reply(conn, poller);
+            return (!done, cap, false);
+        }
+        return (true, false, false);
+    }
+    if eof_or_err || (events & (EPOLLERR | EPOLLHUP | EPOLLRDHUP)) != 0 {
+        close_conn_stream(conn, poller);
+        return (false, false, false);
+    }
+    (true, write_cap || (!got_eagain && rg >= MAX_TCP_IO_STEPS), false)
+}
+
+impl SignalingServer {
+    #[total]
+    pub fn new() -> SignalingServer {
+        SignalingServer::new_sharded(0, 1, None)
+    }
+
+    #[total]
+    pub fn new_sharded(
+        shard_idx: usize,
+        shard_count: usize,
+        tls_cfg: Option<Arc<TlsServerConfig>>,
+    ) -> SignalingServer {
+        let step = if shard_count == 0 {
+            1
+        } else {
+            shard_count as u64
+        };
+        let first = (shard_idx as u64).saturating_add(1);
+        SignalingServer {
+            shard_idx,
+            tls_cfg,
+            slots: Vec::new(),
+            free_slots: Vec::new(),
+            freed_slots: Vec::new(),
+            ticket_to_slot: HashMap::new(),
+            timers: TimerQueue::new(),
+            active: 0,
+            next_id: first,
+            id_step: step,
+        }
+    }
+
+    #[total]
+    pub const fn has_active(&self) -> bool {
+        self.active > 0
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn reclaim_freed(&mut self) {
+        while let Some(idx) = self.freed_slots.pop() {
+            self.free_slots.push(idx);
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    fn alloc_slot(&mut self) -> usize {
+        if let Some(idx) = self.free_slots.pop() {
+            if idx < self.slots.len() && self.slots[idx].is_none() {
+                return idx;
+            }
+        }
+        let idx = self.slots.len();
+        self.slots.push(None);
+        idx
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn accept_all(
+        &mut self,
+        listener: &TcpListenerOs,
+        poller: &EpollPoller,
+        compute: &ComputePoolHandle,
+        motd: &MotdTable,
+        now_ms: u64,
+        hook_ping: bool,
+        ping_timeout_ms: u64,
+        show_ping_requests: bool,
+        out_events: &mut Vec<Event>,
+        out_probes: &mut Vec<PendingProbe>,
+        out_ping_peers: &mut Vec<SocketAddr>,
+    ) -> bool {
+        let mut g: usize = 0;
+        let mut got_eagain = false;
+        while g < MAX_ACCEPT_PER_POLL {
+            g += 1;
+            match listener.accept() {
+                Ok((mut stream, peer_sa)) => {
+                    if self.active >= MAX_SIGNALING_CONNS {
+                        stream.close();
+                        continue;
+                    }
+                    let id = self.next_id;
+                    self.next_id = id.wrapping_add(self.id_step);
+                    let local_sock = match stream.local_addr() {
+                        Ok(sa) => Some(sockaddr_to_std(sa)),
+                        Err(_) => None,
+                    };
+                    let init_state = if self.tls_cfg.is_some() {
+                        SignalConnState::TlsReadingClientHello
+                    } else {
+                        SignalConnState::Reading
+                    };
+                    let mut conn = SignalConn {
+                        id,
+                        stream,
+                        peer: sockaddr_to_std(peer_sa),
+                        local_sock,
+                        buf: Vec::with_capacity(2048),
+                        tls: None,
+                        tls_tx: Vec::new(),
+                        tls_tx_sent: 0,
+                        tls_pending_in: Vec::new(),
+                        deadline_ms: now_ms.saturating_add(SIGNALING_TIMEOUT_MS),
+                        timer_id: None,
+                        watched: false,
+                        state: init_state,
+                    };
+                    let (keep, _, _) = drive_conn_io(
+                        &mut conn,
+                        0,
+                        self.shard_idx,
+                        self.tls_cfg.as_ref(),
+                        compute,
+                        poller,
+                        motd,
+                        hook_ping,
+                        ping_timeout_ms,
+                        show_ping_requests,
+                        now_ms,
+                        out_events,
+                        out_probes,
+                        out_ping_peers,
+                    );
+                    if !keep {
+                        continue;
+                    }
+                    let idx = self.alloc_slot();
+                    if idx >= self.slots.len() || idx > (u32::MAX as usize) {
+                        conn.stream.close();
+                        continue;
+                    }
+                    let slot_u32 = idx as u32;
+                    let tok = encode_token(Token::SignalConn(slot_u32));
+                    if poller
+                        .add(
+                            conn.stream.raw_fd(),
+                            EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLET,
+                            tok,
+                        )
+                        .is_err()
+                    {
+                        conn.stream.close();
+                        continue;
+                    }
+                    conn.watched = true;
+                    conn.timer_id = self.timers.insert(conn.deadline_ms, idx);
+                    let _ = self.ticket_to_slot.insert(id, idx);
+                    self.slots[idx] = Some(conn);
+                    self.active = self.active.saturating_add(1);
+                }
+                Err(e) => {
+                    if e == EINTR {
+                        continue;
+                    }
+                    got_eagain = true;
+                    break;
+                }
+            }
+        }
+        !got_eagain && g >= MAX_ACCEPT_PER_POLL
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn on_ready(
+        &mut self,
+        slot: u32,
+        events: u32,
+        poller: &EpollPoller,
+        compute: &ComputePoolHandle,
+        motd: &MotdTable,
+        now_ms: u64,
+        hook_ping: bool,
+        ping_timeout_ms: u64,
+        show_ping_requests: bool,
+        out_events: &mut Vec<Event>,
+        out_probes: &mut Vec<PendingProbe>,
+        out_ping_peers: &mut Vec<SocketAddr>,
+    ) -> bool {
+        let idx = slot as usize;
+        if idx >= self.slots.len() {
+            return false;
+        }
+        let Some(mut conn) = self.slots[idx].take() else {
+            return false;
+        };
+        let (keep, hit_cap, rearm_timer) = drive_conn_io(
+            &mut conn,
+            events,
+            self.shard_idx,
+            self.tls_cfg.as_ref(),
+            compute,
+            poller,
+            motd,
+            hook_ping,
+            ping_timeout_ms,
+            show_ping_requests,
+            now_ms,
+            out_events,
+            out_probes,
+            out_ping_peers,
+        );
+        if keep {
+            if rearm_timer {
+                if let Some(tid) = conn.timer_id.take() {
+                    let _ = self.timers.cancel(tid);
+                }
+                conn.timer_id = self.timers.insert(conn.deadline_ms, idx);
+            }
+            self.slots[idx] = Some(conn);
+            hit_cap
+        } else {
+            self.release_slot(idx, &conn);
+            false
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    fn release_slot(&mut self, idx: usize, conn: &SignalConn) {
+        if let Some(tid) = conn.timer_id {
+            let _ = self.timers.cancel(tid);
+        }
+        let _ = self.ticket_to_slot.remove(&conn.id);
+        self.freed_slots.push(idx);
+        self.active = self.active.saturating_sub(1);
+    }
+
+    #[partial]
+    #[unconfined]
+    fn take_ticket_conn(&mut self, ticket: u64) -> Option<(usize, SignalConn)>
+        ensures {
+            elim result [
+              | Some found ↦ found.0 < length self.new.slots
+              | None ↦ ⊤
+            ]
+        }
+    {
+        let Some(&idx) = self.ticket_to_slot.get(&ticket) else {
+            return None;
+        };
+        if idx >= self.slots.len() {
+            return None;
+        }
+        let Some(conn) = self.slots[idx].take() else {
+            let _ = self.ticket_to_slot.remove(&ticket);
+            return None;
+        };
+        Some((idx, conn))
+    }
+
+    #[partial]
+    #[unconfined]
+    fn send_reply(&mut self, idx: usize, mut conn: SignalConn, reply: Vec<u8>, poller: &EpollPoller)
+        requires { idx < length self.old.slots }
+    {
+        let Some(wire) = wrap_tls_reply_if_needed(&mut conn, reply) else {
+            close_conn_stream(&mut conn, poller);
+            self.release_slot(idx, &conn);
+            return;
+        };
+        conn.state = SignalConnState::Writing {
+            reply: wire,
+            sent: 0,
+        };
+        let (done, _) = flush_reply(&mut conn, poller);
+        if done {
+            self.release_slot(idx, &conn);
+        } else {
+            self.slots[idx] = Some(conn);
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn finish_tls_handshake(
+        &mut self,
+        ticket: u64,
+        result: Result<(Vec<u8>, TlsServerSession), TlsError>,
+        poller: &EpollPoller,
+        compute: &ComputePoolHandle,
+        motd: &MotdTable,
+        now_ms: u64,
+        hook_ping: bool,
+        ping_timeout_ms: u64,
+        show_ping_requests: bool,
+        out_events: &mut Vec<Event>,
+        out_probes: &mut Vec<PendingProbe>,
+        out_ping_peers: &mut Vec<SocketAddr>,
+    ) {
+        let Some((idx, mut conn)) = self.take_ticket_conn(ticket) else {
+            return;
+        };
+        if !matches!(conn.state, SignalConnState::TlsHandshaking) {
+            self.slots[idx] = Some(conn);
+            return;
+        }
+        match result {
+            Ok((flight, mut session)) => {
+                let pending = core::mem::replace(&mut conn.tls_pending_in, Vec::new());
+                if !pending.is_empty() && session.feed(pending.as_slice()).is_err() {
+                    close_conn_stream(&mut conn, poller);
+                    self.release_slot(idx, &conn);
+                    return;
+                }
+                conn.tls_tx = flight;
+                conn.tls_tx_sent = 0;
+                conn.tls = Some(session);
+                conn.state = SignalConnState::Reading;
+                let (keep, _, rearm_timer) = drive_conn_io(
+                    &mut conn,
+                    0,
+                    self.shard_idx,
+                    self.tls_cfg.as_ref(),
+                    compute,
+                    poller,
+                    motd,
+                    hook_ping,
+                    ping_timeout_ms,
+                    show_ping_requests,
+                    now_ms,
+                    out_events,
+                    out_probes,
+                    out_ping_peers,
+                );
+                if keep {
+                    if rearm_timer {
+                        if let Some(tid) = conn.timer_id.take() {
+                            let _ = self.timers.cancel(tid);
+                        }
+                        conn.timer_id = self.timers.insert(conn.deadline_ms, idx);
+                    }
+                    self.slots[idx] = Some(conn);
+                } else {
+                    self.release_slot(idx, &conn);
+                }
+            }
+            Err(_) => {
+                let mut reply = Vec::with_capacity(TLS_REFUSAL.len());
+                reply.extend_from_copies(&TLS_REFUSAL);
+                conn.tls = None;
+                self.send_reply(idx, conn, reply, poller);
+            }
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn complete_ping(&mut self, ticket: u64, json_body: String, poller: &EpollPoller) {
+        let Some((idx, conn)) = self.take_ticket_conn(ticket) else {
+            return;
+        };
+        if !matches!(conn.state, SignalConnState::AwaitingPingDecision { .. }) {
+            self.slots[idx] = Some(conn);
+            return;
+        }
+        let reply = response(200, "application/json", json_body.as_str());
+        self.send_reply(idx, conn, reply, poller);
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn complete_offer(
+        &mut self,
+        ticket: u64,
+        decision: OfferDecision,
+        transports: &mut TransportArena,
+        cluster: &ClusterState,
+        compute: &ComputePoolHandle,
+        local_addr: SocketAddr,
+        poller: &EpollPoller,
+        clock: Clock,
+    ) {
+        let Some((idx, mut conn)) = self.take_ticket_conn(ticket) else {
+            return;
+        };
+        let (offer_sdp, host_hdr) = match core::mem::replace(&mut conn.state, SignalConnState::Reading) {
+            SignalConnState::AwaitingVerdict { offer_sdp, host } => (offer_sdp, host),
+            other => {
+                conn.state = other;
+                self.slots[idx] = Some(conn);
+                return;
+            }
+        };
+        let immediate_reply = match decision {
+            OfferDecision::Reject => Some(response(200, "application/sdp", "37")),
+            OfferDecision::Accept(check) => {
+                if cluster.pending_peers.len() >= MAX_PENDING_PEERS
+                    || transports.host.opening() >= transports.host.max_opening()
+                {
+                    Some(response(503, "text/plain", ""))
+                } else {
+                    let mut entropy = [0u8; 160];
+                    if !fill_random_bytes(&mut entropy) {
+                        Some(response(503, "text/plain", ""))
+                    } else {
+                        let local_candidates = gather_answer_candidates(
+                            local_addr,
+                            conn.local_sock,
+                            conn.peer,
+                            host_hdr.as_str(),
+                        );
+                        let dual_stack = match local_addr.ip() {
+                            IpAddr::V6(v6) => v6.is_unspecified(),
+                            _ => false,
+                        };
+                        let unix_u64 = if clock.unix_s > 0 {
+                            clock.unix_s as u64
+                        } else {
+                            0
+                        };
+                        match transports
+                            .host
+                            .cached_cert_and_id_line(&entropy, unix_u64)
+                        {
+                            Ok((cert, id_line)) => {
+                                let peer_id = transports.host.alloc_peer_id();
+                                let open_by_ms = clock
+                                    .mono_ms
+                                    .saturating_add(transports.host.handshake_timeout_ms());
+                                conn.state = SignalConnState::PreparingAnswer;
+                                self.slots[idx] = Some(conn);
+                                compute.submit(ShellComputeJob::PrepareAnswer {
+                                    shard: self.shard_idx,
+                                    ticket,
+                                    peer_id,
+                                    offer_sdp,
+                                    local_candidates,
+                                    dual_stack,
+                                    cert,
+                                    id_line,
+                                    entropy,
+                                    now_ms: clock.mono_ms,
+                                    check,
+                                    open_by_ms,
+                                });
+                                return;
+                            }
+                            Err(_) => Some(response(503, "text/plain", "")),
+                        }
+                    }
+                }
+            }
+        };
+        if let Some(reply) = immediate_reply {
+            self.send_reply(idx, conn, reply, poller);
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn finish_prepared_answer(
+        &mut self,
+        ticket: u64,
+        peer_id: PeerId,
+        result: Result<(Connection, String), ConnError>,
+        check: OfferCheck,
+        open_by_ms: u64,
+        transports: &mut TransportArena,
+        cluster: &ClusterState,
+        poller: &EpollPoller,
+    ) {
+        let Some((idx, sconn)) = self.take_ticket_conn(ticket) else {
+            return;
+        };
+        if !matches!(sconn.state, SignalConnState::PreparingAnswer) {
+            self.slots[idx] = Some(sconn);
+            return;
+        }
+        let reply = match result {
+            Ok((mut net_conn, answer_sdp)) => {
+                let mut initial_tx: Vec<(SocketAddr, Vec<u8>)> = Vec::new();
+                let mut tg: usize = 0;
+                while tg < MAX_INITIAL_STUN_TX {
+                    tg += 1;
+                    let Some(t) = net_conn.poll_transmit() else {
+                        break;
+                    };
+                    initial_tx.push((t.destination, t.contents));
+                }
+                if cluster
+                    .pending_peers
+                    .insert(peer_id, net_conn, check, open_by_ms)
+                {
+                    let mut si: usize = 0;
+                    while si < initial_tx.len() {
+                        let _ = transports.host_udp.sendto(
+                            initial_tx[si].1.as_slice(),
+                            std_to_sockaddr(initial_tx[si].0),
+                        );
+                        si += 1;
+                    }
+                    response(200, "application/sdp", answer_sdp.as_str())
+                } else {
+                    response(503, "text/plain", "")
+                }
+            }
+            Err(_) => response(503, "text/plain", ""),
+        };
+        self.send_reply(idx, sconn, reply, poller);
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn expire(&mut self, now_ms: u64, poller: &EpollPoller) -> Vec<(u64, SocketAddr, &'static str)> {
+        let mut timed_out: Vec<(u64, SocketAddr, &'static str)> = Vec::new();
+        match self.timers.next_due() {
+            Some(due) if due <= now_ms => {}
+            _ => return timed_out,
+        }
+        let mut g: usize = 0;
+        while g < MAX_SIGNALING_CONNS {
+            let Some((_, idx)) = self.timers.pop_due(now_ms) else {
+                break;
+            };
+            g += 1;
+            if idx < self.slots.len() {
+                if let Some(mut c) = self.slots[idx].take() {
+                    let prev_state = core::mem::replace(&mut c.state, SignalConnState::Reading);
+                    match prev_state {
+                        SignalConnState::AwaitingPingDecision { fallback_json } => {
+                            c.timer_id = None;
+                            let reply = response(200, "application/json", fallback_json.as_str());
+                            match wrap_tls_reply_if_needed(&mut c, reply) {
+                                Some(wire) => {
+                                    c.state = SignalConnState::Writing {
+                                        reply: wire,
+                                        sent: 0,
+                                    };
+                                    let (done, _) = flush_reply(&mut c, poller);
+                                    if done {
+                                        self.release_slot(idx, &c);
+                                    } else {
+                                        c.deadline_ms = now_ms.saturating_add(SIGNALING_TIMEOUT_MS);
+                                        c.timer_id = self.timers.insert(c.deadline_ms, idx);
+                                        self.slots[idx] = Some(c);
+                                    }
+                                }
+                                None => {
+                                    close_conn_stream(&mut c, poller);
+                                    self.release_slot(idx, &c);
+                                }
+                            }
+                        }
+                        other => {
+                            let stage_tag = match &other {
+                                SignalConnState::TlsReadingClientHello => "tls_client_hello",
+                                SignalConnState::TlsHandshaking => "tls_handshaking",
+                                SignalConnState::Reading => "reading",
+                                SignalConnState::AwaitingVerdict { .. } => "awaiting_verdict",
+                                SignalConnState::PreparingAnswer => "preparing_answer",
+                                SignalConnState::Writing { .. } => "writing",
+                                SignalConnState::AwaitingPingDecision { .. } => "ping_decision",
+                            };
+                            timed_out.push((c.id, c.peer, stage_tag));
+                            c.state = other;
+                            let _ = self.ticket_to_slot.remove(&c.id);
+                            if c.watched {
+                                let _ = poller.delete(c.stream.raw_fd());
+                            }
+                            c.stream.close();
+                            self.freed_slots.push(idx);
+                            self.active = self.active.saturating_sub(1);
+                        }
+                    }
+                }
+            }
+        }
+        timed_out
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn close_all(&mut self, poller: &EpollPoller) {
+        let mut i: usize = 0;
+        while i < self.slots.len() {
+            if let Some(mut c) = self.slots[i].take() {
+                if c.watched {
+                    let _ = poller.delete(c.stream.raw_fd());
+                }
+                c.stream.close();
+            }
+            i += 1;
+        }
+        self.slots.clear();
+        self.free_slots.clear();
+        self.freed_slots.clear();
+        self.ticket_to_slot.clear();
+        self.timers.clear();
+        self.active = 0;
+    }
+}

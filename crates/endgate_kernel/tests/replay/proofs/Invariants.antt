@@ -1,0 +1,118 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+use Rattle.kernel_replay_tests.crate.given as given
+from RattleGenerated.Prelude use length, ◌≤◌
+
+abbrev pub harness-impl-Script-feed {𝓁} : given.harness-impl-Script-feed-given {𝓁, _}
+harness-impl-Script-feed = record {
+  fd_fx = λ now. now.i ≤ length now.step_fx;
+  fd_sub = λ now. now.j ≤ length now.sub_fx;
+}
+
+abbrev pub harness-find_admit {𝓁} : given.harness-find_admit-given {𝓁, _}
+harness-find_admit = record {
+  fa_l = λ now. now.i ≤ length now.args.fx.now;
+}
+
+abbrev pub harness-find_open_leg {𝓁} : given.harness-find_open_leg-given {𝓁, _}
+harness-find_open_leg = record {
+  fo_l = λ now. now.i ≤ length now.args.fx.now;
+}
+
+abbrev pub harness-count_open_legs {𝓁} : given.harness-count_open_legs-given {𝓁, _}
+harness-count_open_legs = record {
+  col_l = λ now. now.i ≤ length now.args.fx.now;
+}
+
+abbrev pub harness-has_close_leg {𝓁} : given.harness-has_close_leg-given {𝓁, _}
+harness-has_close_leg = record {
+  hcl_l = λ now. now.i ≤ length now.args.fx.now;
+}
+
+abbrev pub harness-count_close_leg {𝓁} : given.harness-count_close_leg-given {𝓁, _}
+harness-count_close_leg = record {
+  ccl_l = λ now. now.i ≤ length now.args.fx.now;
+}
+
+abbrev pub harness-has_close_client {𝓁} : given.harness-has_close_client-given {𝓁, _}
+harness-has_close_client = record {
+  hcc_l = λ now. now.i ≤ length now.args.fx.now;
+}
+
+abbrev pub harness-count_fetch_keys {𝓁} : given.harness-count_fetch_keys-given {𝓁, _}
+harness-count_fetch_keys = record {
+  cfk_l = λ now. now.i ≤ length now.args.fx.now;
+}
+
+abbrev pub harness-count_warn_logs {𝓁} : given.harness-count_warn_logs-given {𝓁, _}
+harness-count_warn_logs = record {
+  cwl_l = λ now. now.i ≤ length now.args.fx.now;
+}
+
+abbrev pub harness-collect_client_frames {𝓁} : given.harness-collect_client_frames-given {𝓁, _}
+harness-collect_client_frames = record {
+  ccf_o = λ now. now.i ≤ length now.args.fx.now;
+  ccf_i = λ now. now.j ≤ length now.fs;
+}
+
+abbrev pub harness-collect_leg_frames {𝓁} : given.harness-collect_leg_frames-given {𝓁, _}
+harness-collect_leg_frames = record {
+  clf_o = λ now. now.i ≤ length now.args.fx.now;
+  clf_i = λ now. now.j ≤ length now.fs;
+}
+
+abbrev pub harness-frames_contain_id {𝓁} : given.harness-frames_contain_id-given {𝓁, _}
+harness-frames_contain_id = record {
+  fci_l = λ now. now.i ≤ length now.args.frames.now;
+}
+
+abbrev pub harness-bytes_contain {𝓁} : given.harness-bytes_contain-given {𝓁, _}
+harness-bytes_contain = record {
+  bc_o = λ now. now.i ≤ now.limit;
+  bc_i = λ now. now.j ≤ length now.args.needle.now;
+}
+
+abbrev pub harness-frames_contain_substring {𝓁} : given.harness-frames_contain_substring-given {𝓁, _}
+harness-frames_contain_substring = record {
+  fcs_l = λ now. now.i ≤ length now.args.frames.now;
+}
+
+abbrev pub scenarios_a-r1_offline_login_all_versions {𝓁} : given.scenarios_a-r1_offline_login_all_versions-given {𝓁, _}
+scenarios_a-r1_offline_login_all_versions = record {
+  r1_v = λ now. now.i ≤ 5;
+}
+
+abbrev pub scenarios_a-r4_online_unknown_kid_single_flight {𝓁} : given.scenarios_a-r4_online_unknown_kid_single_flight-given {𝓁, _}
+scenarios_a-r4_online_unknown_kid_single_flight = record {
+  r4_a = λ now. now.ai ≤ length now.s.fx;
+}
+
+abbrev pub scenarios_a-r8_mid_batch_start_game {𝓁} : given.scenarios_a-r8_mid_batch_start_game-given {𝓁, _}
+scenarios_a-r8_mid_batch_start_game = record {
+  r8_c = λ now. now.i ≤ length now.out;
+}
+
+abbrev pub scenarios_a-r9_post_switch_passthrough {𝓁} : given.scenarios_a-r9_post_switch_passthrough-given {𝓁, _}
+scenarios_a-r9_post_switch_passthrough = record {
+  r9_b = λ now. now.i ≤ 10;
+  r9_f = λ now. now.fi ≤ length now.s.fx;
+}
+
+abbrev pub scenarios_b-r21_command_rate_limit {𝓁} : given.scenarios_b-r21_command_rate_limit-given {𝓁, _}
+scenarios_b-r21_command_rate_limit = record {
+  r21_l = λ now. now.k ≤ 51;
+}
+
+abbrev pub scenarios_b-r22_console_reload_success_and_failure {𝓁} : given.scenarios_b-r22_console_reload_success_and_failure-given {𝓁, _}
+scenarios_b-r22_console_reload_success_and_failure = record {
+  r22_1 = λ now. now.i ≤ length now.s.fx;
+  r22_2 = λ now. now.j ≤ length now.s.fx;
+  r22_3 = λ now. now.k ≤ length now.s.fx;
+}
+
+abbrev pub scenarios_b-r23_shutdown_every_link_state {𝓁} : given.scenarios_b-r23_shutdown_every_link_state-given {𝓁, _}
+scenarios_b-r23_shutdown_every_link_state = record {
+  r23_l = λ now. now.li ≤ 8;
+  r23_p = λ now. now.pi ≤ 6;
+}

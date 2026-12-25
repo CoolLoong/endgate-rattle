@@ -1,0 +1,29 @@
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌/◌
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from native.Bool use leb, ltb
+from std.Bool use cond
+from std.List use List, [], ◌++◌, ◌∷◌
+
+abbrev pub hex_nibble_byte : ℕ → ℕ
+hex_nibble_byte n = cond (ltb n 10) (48 + n) (87 + n)
+
+abbrev pub dec_digits_fuel : ℕ → ℕ → List ℕ
+dec_digits_fuel zero n = [ 48 + (n % 10) ]
+dec_digits_fuel (suc f) n =
+    cond (ltb n 10)
+      [ 48 + (n % 10) ]
+      (dec_digits_fuel f (n / 10) ++ [ 48 + (n % 10) ])
+
+abbrev pub dec_digits : ℕ → List ℕ
+dec_digits n = dec_digits_fuel 19 n
+
+abbrev pub dec_digits_signed : ℤ → List ℕ
+dec_digits_signed (pos n) = dec_digits n
+dec_digits_signed (negsuc n) = [ 45 ] ++ dec_digits (suc n)
+
+abbrev pub hex_digits_lower : ℕ → List ℕ
+hex_digits_lower n =
+    let d3 = cond (leb 4096 n) [ hex_nibble_byte ((n / 4096) % 16) ] [] in
+    let d2 = cond (leb 256 n) (d3 ++ [ hex_nibble_byte ((n / 256) % 16) ]) d3 in
+    let d1 = cond (leb 16 n) (d2 ++ [ hex_nibble_byte ((n / 16) % 16) ]) d2 in
+    d1 ++ [ hex_nibble_byte (n % 16) ]

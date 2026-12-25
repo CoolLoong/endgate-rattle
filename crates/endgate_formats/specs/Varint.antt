@@ -1,0 +1,162 @@
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use auto
+from native.Bool use ltb
+from native.List use length, lengths
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+pub by_bool {ℓ} : {P : Type ℓ} (b : Bool) → (b ≡ true → P) → (b ≡ false → P) → P
+by_bool true on_t _ = on_t refl
+by_bool false _ on_f = on_f refl
+
+pub by_list {ℓ} : {A : Type 0} {P : Type ℓ} (xs : List A) → (xs ≡ [] → P) → ((x : A) (rest : List A) → xs ≡ x ∷ rest → P) → P
+by_list [] on_nil _ = on_nil refl
+by_list (x ∷ rest) _ on_cons = on_cons x rest refl
+
+pub by_opt {ℓ} : {A : Type 0} {P : Type ℓ} (o : Option A) → (o ≡ none → P) → ((x : A) → o ≡ some x → P) → P
+by_opt none on_none _ = on_none refl
+by_opt (some x) _ on_some = on_some x refl
+
+abbrev pub encode_uvarint32 : ℕ → List ℕ
+encode_uvarint32 n =
+    cond (ltb n 128)
+      [ n ]
+      (cond (ltb n 16384)
+        [ n % 128 + 128, n / 128 ]
+        (cond (ltb n 2097152)
+          [ n % 128 + 128, (n / 128) % 128 + 128, n / 16384 ]
+          (cond (ltb n 268435456)
+            [ n % 128 + 128, (n / 128) % 128 + 128, (n / 16384) % 128 + 128, n / 2097152 ]
+            [ n % 128 + 128, (n / 128) % 128 + 128, (n / 16384) % 128 + 128,
+              (n / 2097152) % 128 + 128, n / 268435456 ])))
+
+abbrev pub decode_uvarint32 : List ℕ → Option (ℕ × List ℕ)
+decode_uvarint32 s =
+    elim s [
+      | [] ↦ none
+      | b0 ∷ s1 ↦
+          cond (ltb b0 128)
+            (some (b0, s1))
+            (elim s1 [
+              | [] ↦ none
+              | b1 ∷ s2 ↦
+                  cond (ltb b1 128)
+                    (some (b0 % 128 + b1 * 128, s2))
+                    (elim s2 [
+                      | [] ↦ none
+                      | b2 ∷ s3 ↦
+                          cond (ltb b2 128)
+                            (some (b0 % 128 + (b1 % 128) * 128 + b2 * 16384, s3))
+                            (elim s3 [
+                              | [] ↦ none
+                              | b3 ∷ s4 ↦
+                                  cond (ltb b3 128)
+                                    (some (b0 % 128 + (b1 % 128) * 128 + (b2 % 128) * 16384 + b3 * 2097152, s4))
+                                    (elim s4 [
+                                      | [] ↦ none
+                                      | b4 ∷ s5 ↦
+                                          cond (ltb b4 16)
+                                            (some (
+                                              b0 % 128 + (b1 % 128) * 128 + (b2 % 128) * 16384
+                                                + (b3 % 128) * 2097152 + b4 * 268435456,
+                                              s5))
+                                            none
+                                    ])
+                            ])
+                    ])
+            ])
+    ]
+
+pub encode_uvarint32_nonempty : (n : ℕ) → 1 ≤ length (encode_uvarint32 n)
+encode_uvarint32_nonempty n =
+    by_bool (ltb n 128) (λ h. grind (auto, lengths)) (λ h1.
+    by_bool (ltb n 16384) (λ h2. grind (auto, lengths)) (λ h2.
+    by_bool (ltb n 2097152) (λ h3. grind (auto, lengths)) (λ h3.
+    by_bool (ltb n 268435456) (λ h4. grind (auto, lengths)) (λ h4. grind (auto, lengths)))))
+
+pub decode_encode_uvarint32 :
+    (n : ℕ) (rest : List ℕ)
+    → n < 4294967296
+    → decode_uvarint32 (encode_uvarint32 n ++ rest) ≡ some (n, rest)
+decode_encode_uvarint32 n rest bound =
+    by_bool (ltb n 128)
+      (λ h1. grind auto)
+      (λ h1.
+        by_bool (ltb n 16384)
+          (λ h2.
+            let eq1 : ltb (n % 128 + 128) 128 ≡ false = grind auto in
+            let eq2 : ltb (n / 128) 128 ≡ true = grind auto in
+            let val : (n % 128 + 128) % 128 + (n / 128) * 128 ≡ n = omega in
+            grind only (h1, h2, eq1, eq2, val))
+          (λ h2.
+            by_bool (ltb n 2097152)
+              (λ h3.
+                let eq1 : ltb (n % 128 + 128) 128 ≡ false = grind auto in
+                let eq2 : ltb ((n / 128) % 128 + 128) 128 ≡ false = grind auto in
+                let eq3 : ltb (n / 16384) 128 ≡ true = grind auto in
+                let val : (n % 128 + 128) % 128 + ((n / 128) % 128 + 128) % 128 * 128 + (n / 16384) * 16384 ≡ n = omega in
+                grind only (h1, h2, h3, eq1, eq2, eq3, val))
+              (λ h3.
+                by_bool (ltb n 268435456)
+                  (λ h4.
+                    let eq1 : ltb (n % 128 + 128) 128 ≡ false = grind auto in
+                    let eq2 : ltb ((n / 128) % 128 + 128) 128 ≡ false = grind auto in
+                    let eq3 : ltb ((n / 16384) % 128 + 128) 128 ≡ false = grind auto in
+                    let eq4 : ltb (n / 2097152) 128 ≡ true = grind auto in
+                    let val :
+                        (n % 128 + 128) % 128
+                        + ((n / 128) % 128 + 128) % 128 * 128
+                        + ((n / 16384) % 128 + 128) % 128 * 16384
+                        + (n / 2097152) * 2097152
+                        ≡ n = omega in
+                    grind only (h1, h2, h3, h4, eq1, eq2, eq3, eq4, val))
+                  (λ h4.
+                    let eq1 : ltb (n % 128 + 128) 128 ≡ false = grind auto in
+                    let eq2 : ltb ((n / 128) % 128 + 128) 128 ≡ false = grind auto in
+                    let eq3 : ltb ((n / 16384) % 128 + 128) 128 ≡ false = grind auto in
+                    let eq4 : ltb ((n / 2097152) % 128 + 128) 128 ≡ false = grind auto in
+                    let eq5 : ltb (n / 268435456) 16 ≡ true = grind auto in
+                    let val :
+                        (n % 128 + 128) % 128
+                        + ((n / 128) % 128 + 128) % 128 * 128
+                        + ((n / 16384) % 128 + 128) % 128 * 16384
+                        + ((n / 2097152) % 128 + 128) % 128 * 2097152
+                        + (n / 268435456) * 268435456
+                        ≡ n = omega in
+                    grind only (h1, h2, h3, h4, eq1, eq2, eq3, eq4, eq5, val)))))
+
+pub decode_uvarint32_shrinks :
+    (s : List ℕ) (p : ℕ × List ℕ)
+    → decode_uvarint32 s ≡ some p
+    → (length p.1 < length s) × (p.0 < 4294967296)
+decode_uvarint32_shrinks [] _ hit = absurd (grind auto)
+decode_uvarint32_shrinks (b0 ∷ s1) p hit =
+    by_bool (ltb b0 128)
+      (λ h0. grind (auto, lengths))
+      (λ h0.
+        by_list s1
+          (λ e1. absurd (grind only (h0, e1, hit)))
+          (λ b1 s2 e1.
+            by_bool (ltb b1 128)
+              (λ h1. grind (auto, lengths, e1))
+              (λ h1.
+                by_list s2
+                  (λ e2. absurd (grind only (h0, h1, e1, e2, hit)))
+                  (λ b2 s3 e2.
+                    by_bool (ltb b2 128)
+                      (λ h2. grind (auto, lengths, e1, e2))
+                      (λ h2.
+                        by_list s3
+                          (λ e3. absurd (grind only (h0, h1, h2, e1, e2, e3, hit)))
+                          (λ b3 s4 e3.
+                            by_bool (ltb b3 128)
+                              (λ h3. grind (auto, lengths, e1, e2, e3))
+                              (λ h3.
+                                by_list s4
+                                  (λ e4. absurd (grind only (h0, h1, h2, h3, e1, e2, e3, e4, hit)))
+                                  (λ b4 s5 e4.
+                                    by_bool (ltb b4 16)
+                                      (λ h4. grind (auto, lengths, e1, e2, e3, e4))
+                                      (λ h4. absurd (grind only (h0, h1, h2, h3, h4, e1, e2, e3, e4, hit)))))))))))

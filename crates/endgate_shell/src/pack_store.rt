@@ -1,0 +1,950 @@
+use endgate_control::PackEntryMsg;
+use endgate_crypto::{Uuid, parse_uuid, sha256};
+use endgate_formats::{JsonValue, MAX_DECOMPRESSED, parse_json, push_i64_dec, raw_inflate_bounded};
+use endgate_kernel::ResourcePacksConfig;
+use std::fs;
+use std::sync::Arc;
+
+pub const DEFAULT_PACKS_DIR: &str = "packs";
+
+#[derive(Clone, Drop)]
+pub struct LocalPack {
+    pub uuid: [u8; 16],
+    pub uuid_str: String,
+    pub version: String,
+    pub name: String,
+    pub file_name: String,
+    pub size: u64,
+    pub sha256: [u8; 32],
+    pub content_key: String,
+    pub content_identity: String,
+    pub subpacks: Vec<String>,
+    pub raytracing: bool,
+    pub cdn_url: Option<String>,
+    pub bytes: Arc<Vec<u8>>,
+}
+
+impl LocalPack {
+    #[partial]
+    pub fn to_wire_entry(&self) -> PackEntryMsg {
+        PackEntryMsg {
+            uuid: self.uuid,
+            version: self.version.clone(),
+            size: self.size,
+            cdn_url: self.cdn_url.clone(),
+            subpack: String::new(),
+            content_key: self.content_key.clone(),
+            content_identity: self.content_identity.clone(),
+            raytracing: self.raytracing,
+            name: self.name.clone(),
+            sha256: Some(self.sha256),
+            subpacks: self.subpacks.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Drop)]
+pub struct PackStore {
+    pub packs: Vec<LocalPack>,
+}
+
+#[partial]
+fn ascii_lower(b: u8) -> u8 {
+    if b >= b'A' && b <= b'Z' {
+        b + 32
+    } else {
+        b
+    }
+}
+
+#[partial]
+fn eq_ci_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < a.len() {
+        if ascii_lower(a[i]) != ascii_lower(b[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[partial]
+fn bytes_lt(a: &[u8], b: &[u8]) -> bool {
+    let min_len = if a.len() < b.len() { a.len() } else { b.len() };
+    let mut i: usize = 0;
+    while i < min_len {
+        if a[i] != b[i] {
+            return a[i] < b[i];
+        }
+        i += 1;
+    }
+    a.len() < b.len()
+}
+
+#[partial]
+fn is_ascii_bytes(b: &[u8]) -> bool {
+    let mut i: usize = 0;
+    while i < b.len() {
+        if b[i] >= 128 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[partial]
+fn read_u16_le(buf: &[u8], off: usize) -> Option<u16> {
+    if off > buf.len() || buf.len() - off < 2 {
+        return None;
+    }
+    Some(u16::from_le_bytes([buf[off], buf[off + 1]]))
+}
+
+#[partial]
+fn read_u32_le(buf: &[u8], off: usize) -> Option<u32> {
+    if off > buf.len() || buf.len() - off < 4 {
+        return None;
+    }
+    Some(u32::from_le_bytes([
+        buf[off],
+        buf[off + 1],
+        buf[off + 2],
+        buf[off + 3],
+    ]))
+}
+
+#[partial]
+fn strip_leading_dot_slash(s: &str) -> &str {
+    let b = s.as_bytes();
+    if b.len() >= 2 && b[0] == b'.' && b[1] == b'/' && s.is_char_boundary(2) {
+        let (_, rest) = s.split_at(2);
+        rest
+    } else if !b.is_empty() && b[0] == b'/' && s.is_char_boundary(1) {
+        let (_, rest) = s.split_at(1);
+        rest
+    } else {
+        s
+    }
+}
+
+#[partial]
+pub fn extract_zip_entry(zip: &[u8], target: &str) -> Option<Vec<u8>> {
+    if zip.len() < 22 {
+        return None;
+    }
+    let max_back: usize = if zip.len() > 65557 { 65557 } else { zip.len() };
+    let min_off = zip.len() - max_back;
+    let mut eocd_off: Option<usize> = None;
+    let mut pos = zip.len() - 22;
+    loop {
+        if let Some(sig) = read_u32_le(zip, pos) {
+            if sig == 0x0605_4b50 {
+                let comment_len = read_u16_le(zip, pos.saturating_add(20))? as usize;
+                let end_pos = pos.saturating_add(22).saturating_add(comment_len);
+                if end_pos == zip.len() {
+                    eocd_off = Some(pos);
+                    break;
+                }
+            }
+        }
+        if pos <= min_off || pos == 0 {
+            break;
+        }
+        pos -= 1;
+    }
+    let eocd = eocd_off?;
+    let total_entries = read_u16_le(zip, eocd.saturating_add(10))? as usize;
+    let cd_size = read_u32_le(zip, eocd.saturating_add(12))? as usize;
+    let cd_off = read_u32_le(zip, eocd.saturating_add(16))? as usize;
+    if cd_off > zip.len() || cd_size > zip.len() - cd_off {
+        return None;
+    }
+    let cd_end = cd_off + cd_size;
+    let mut cur = cd_off;
+    let mut seen: usize = 0;
+    while seen < total_entries && cur <= cd_end && cd_end - cur >= 46 {
+        let sig = read_u32_le(zip, cur)?;
+        if sig != 0x0201_4b50 {
+            return None;
+        }
+        let method = read_u16_le(zip, cur.saturating_add(10))?;
+        let comp_size = read_u32_le(zip, cur.saturating_add(20))? as usize;
+        let name_len = read_u16_le(zip, cur.saturating_add(28))? as usize;
+        let extra_len = read_u16_le(zip, cur.saturating_add(30))? as usize;
+        let comment_len = read_u16_le(zip, cur.saturating_add(32))? as usize;
+        let local_off = read_u32_le(zip, cur.saturating_add(42))? as usize;
+        let name_start = cur + 46;
+        if name_start > cd_end || name_len > cd_end - name_start {
+            return None;
+        }
+        let name_bytes = &zip[name_start..name_start + name_len];
+        let matched = match core::str::from_utf8(name_bytes) {
+            Ok(ns) => {
+                let clean = strip_leading_dot_slash(ns);
+                if eq_ci_bytes(clean.as_bytes(), target.as_bytes()) {
+                    true
+                } else {
+                    let cb = clean.as_bytes();
+                    let mut slash_pos: Option<usize> = None;
+                    let mut si: usize = 0;
+                    while si < cb.len() {
+                        if cb[si] == b'/' {
+                            slash_pos = Some(si);
+                            break;
+                        }
+                        si += 1;
+                    }
+                    match slash_pos {
+                        Some(sp) if sp > 0 && sp + 1 < cb.len() => {
+                            eq_ci_bytes(&cb[sp + 1..cb.len()], target.as_bytes())
+                        }
+                        _ => false,
+                    }
+                }
+            }
+            Err(_) => false,
+        };
+        if matched {
+            if local_off > zip.len() || zip.len() - local_off < 30 {
+                return None;
+            }
+            let lsig = read_u32_le(zip, local_off)?;
+            if lsig != 0x0403_4b50 {
+                return None;
+            }
+            let lname_len = read_u16_le(zip, local_off + 26)? as usize;
+            let lextra_len = read_u16_le(zip, local_off + 28)? as usize;
+            let data_off = local_off
+                .saturating_add(30)
+                .saturating_add(lname_len)
+                .saturating_add(lextra_len);
+            if data_off > zip.len() || comp_size > zip.len() - data_off {
+                return None;
+            }
+            let raw_slice = &zip[data_off..data_off + comp_size];
+            if method == 0 {
+                let mut out: Vec<u8> = Vec::with_capacity(raw_slice.len());
+                out.extend_from_copies(raw_slice);
+                return Some(out);
+            } else if method == 8 {
+                return match raw_inflate_bounded(raw_slice, MAX_DECOMPRESSED) {
+                    Ok(v) => Some(v),
+                    Err(_) => None,
+                };
+            } else {
+                return None;
+            }
+        }
+        let step = 46usize
+            .saturating_add(name_len)
+            .saturating_add(extra_len)
+            .saturating_add(comment_len);
+        if step == 0 || step > cd_end - cur {
+            break;
+        }
+        cur += step;
+        seen += 1;
+    }
+    None
+}
+
+#[partial]
+fn json_get<'a>(obj: &'a [(String, JsonValue)], key: &str) -> Option<&'a JsonValue> {
+    let mut i: usize = 0;
+    while i < obj.len() {
+        if obj[i].0.as_str() == key {
+            return Some(&obj[i].1);
+        }
+        i += 1;
+    }
+    None
+}
+
+#[partial]
+fn json_as_object(v: &JsonValue) -> Option<&[(String, JsonValue)]> {
+    match v {
+        JsonValue::Object(entries) => Some(entries.as_slice()),
+        _ => None,
+    }
+}
+
+#[partial]
+fn json_as_array(v: &JsonValue) -> Option<&[JsonValue]> {
+    match v {
+        JsonValue::Array(items) => Some(items.as_slice()),
+        _ => None,
+    }
+}
+
+#[partial]
+fn json_as_str(v: &JsonValue) -> Option<&str> {
+    match v {
+        JsonValue::Str(s) => Some(s.as_str()),
+        _ => None,
+    }
+}
+
+#[partial]
+fn json_as_i64(v: &JsonValue) -> Option<i64> {
+    match v {
+        JsonValue::Int(n) => Some(*n),
+        JsonValue::Uint(n) => {
+            if *n <= i64::MAX as u64 {
+                Some(*n as i64)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+#[partial]
+fn parse_manifest_version(val: &JsonValue) -> Option<String> {
+    if let Some(s) = json_as_str(val) {
+        if !s.is_empty() {
+            return Some(String::from(s));
+        }
+        return None;
+    }
+    let arr = json_as_array(val)?;
+    if arr.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    let mut i: usize = 0;
+    while i < arr.len() {
+        let n = json_as_i64(&arr[i])?;
+        if n < 0 {
+            return None;
+        }
+        if i > 0 {
+            out.push_str(".");
+        }
+        push_i64_dec(&mut out, n);
+        i += 1;
+    }
+    Some(out)
+}
+
+#[derive(Drop)]
+enum ManifestParse {
+    Resource {
+        uuid: Uuid,
+        version: String,
+        subpacks: Vec<String>,
+        raytracing: bool,
+    },
+    NotResourcePack,
+    Invalid(String),
+}
+
+#[partial]
+fn parse_manifest_bytes(bytes: &[u8]) -> ManifestParse {
+    let slice = if bytes.len() >= 3 && bytes[0] == 0xef && bytes[1] == 0xbb && bytes[2] == 0xbf {
+        &bytes[3..bytes.len()]
+    } else {
+        bytes
+    };
+    let Ok(text) = core::str::from_utf8(slice) else {
+        return ManifestParse::Invalid(String::from("manifest.json is not valid UTF-8"));
+    };
+    let Ok(root) = parse_json(text) else {
+        return ManifestParse::Invalid(String::from("manifest.json is not valid JSON"));
+    };
+    let Some(root_obj) = json_as_object(&root) else {
+        return ManifestParse::Invalid(String::from("manifest.json root is not an object"));
+    };
+    let Some(header_v) = json_get(root_obj, "header") else {
+        return ManifestParse::Invalid(String::from("manifest.json missing header"));
+    };
+    let Some(header) = json_as_object(header_v) else {
+        return ManifestParse::Invalid(String::from("manifest.json header is not an object"));
+    };
+    let Some(uuid_raw) = json_get(header, "uuid").and_then(json_as_str) else {
+        return ManifestParse::Invalid(String::from("manifest.json missing header.uuid"));
+    };
+    let Some(uuid) = parse_uuid(uuid_raw) else {
+        return ManifestParse::Invalid(String::from("manifest.json invalid header.uuid"));
+    };
+    let Some(ver_v) = json_get(header, "version") else {
+        return ManifestParse::Invalid(String::from("manifest.json missing header.version"));
+    };
+    let Some(version) = parse_manifest_version(ver_v) else {
+        return ManifestParse::Invalid(String::from("manifest.json invalid header.version"));
+    };
+
+    let Some(mods_v) = json_get(root_obj, "modules") else {
+        return ManifestParse::Invalid(String::from("manifest.json missing modules"));
+    };
+    let Some(mods) = json_as_array(mods_v) else {
+        return ManifestParse::Invalid(String::from("manifest.json modules is not an array"));
+    };
+    let mut is_resources = false;
+    let mut mi: usize = 0;
+    while mi < mods.len() {
+        if let Some(mobj) = json_as_object(&mods[mi]) {
+            if let Some(ty) = json_get(mobj, "type").and_then(json_as_str) {
+                if eq_ci_bytes(ty.as_bytes(), b"resources") {
+                    is_resources = true;
+                    break;
+                }
+            }
+        }
+        mi += 1;
+    }
+    if !is_resources {
+        return ManifestParse::NotResourcePack;
+    }
+
+    let mut subpacks: Vec<String> = Vec::new();
+    if let Some(sp_v) = json_get(root_obj, "subpacks") {
+        if let Some(sp_arr) = json_as_array(sp_v) {
+            let mut si: usize = 0;
+            while si < sp_arr.len() {
+                if let Some(sobj) = json_as_object(&sp_arr[si]) {
+                    if let Some(folder) = json_get(sobj, "folder_name").and_then(json_as_str) {
+                        if !folder.is_empty() {
+                            subpacks.push(String::from(folder));
+                        }
+                    }
+                }
+                si += 1;
+            }
+        }
+    }
+
+    let mut raytracing = false;
+    if let Some(caps_v) = json_get(root_obj, "capabilities") {
+        if let Some(caps_arr) = json_as_array(caps_v) {
+            let mut ci: usize = 0;
+            while ci < caps_arr.len() {
+                if let Some(c) = json_as_str(&caps_arr[ci]) {
+                    if eq_ci_bytes(c.as_bytes(), b"raytraced") {
+                        raytracing = true;
+                        break;
+                    }
+                }
+                ci += 1;
+            }
+        }
+    }
+
+    ManifestParse::Resource {
+        uuid,
+        version,
+        subpacks,
+        raytracing,
+    }
+}
+
+#[partial]
+fn extract_contents_identity(zip: &[u8]) -> Option<String> {
+    let data = extract_zip_entry(zip, "contents.json")?;
+    if data.len() < 17 {
+        return None;
+    }
+    if data[4] != 0xfc || data[5] != 0xb9 || data[6] != 0xcf || data[7] != 0x9b {
+        return None;
+    }
+    let id_len = data[16] as usize;
+    if id_len == 0 || id_len > data.len() - 17 {
+        return None;
+    }
+    match core::str::from_utf8(&data[17..17 + id_len]) {
+        Ok(s) => Some(String::from(s)),
+        Err(_) => None,
+    }
+}
+
+#[partial]
+fn parse_semver_tuple(ver: &str) -> (u64, u64, u64) {
+    let b = ver.as_bytes();
+    let mut parts: [u64; 3] = [0, 0, 0];
+    let mut part_idx: usize = 0;
+    let mut i: usize = 0;
+    while i < b.len() && part_idx < 3 {
+        let ch = b[i];
+        if ch >= b'0' && ch <= b'9' {
+            parts[part_idx] = parts[part_idx].saturating_mul(10).saturating_add((ch - b'0') as u64);
+        } else if ch == b'.' {
+            part_idx += 1;
+        } else {
+            break;
+        }
+        i += 1;
+    }
+    (parts[0], parts[1], parts[2])
+}
+
+#[partial]
+fn semver_gt(a: &str, b: &str) -> bool {
+    let pa = parse_semver_tuple(a);
+    let pb = parse_semver_tuple(b);
+    if pa.0 != pb.0 {
+        return pa.0 > pb.0;
+    }
+    if pa.1 != pb.1 {
+        return pa.1 > pb.1;
+    }
+    if pa.2 != pb.2 {
+        return pa.2 > pb.2;
+    }
+    bytes_lt(b.as_bytes(), a.as_bytes())
+}
+
+#[partial]
+fn strip_pack_extension(name: &str) -> Option<&str> {
+    let b = name.as_bytes();
+    if b.len() > 4 {
+        let cut = b.len() - 4;
+        if eq_ci_bytes(&b[cut..b.len()], b".zip") && name.is_char_boundary(cut) {
+            let (stem, _) = name.split_at(cut);
+            return Some(stem);
+        }
+    }
+    if b.len() > 7 {
+        let cut = b.len() - 7;
+        if eq_ci_bytes(&b[cut..b.len()], b".mcpack") && name.is_char_boundary(cut) {
+            let (stem, _) = name.split_at(cut);
+            return Some(stem);
+        }
+    }
+    None
+}
+
+#[partial]
+fn trim_trailing_newlines(s: &str) -> &str {
+    let b = s.as_bytes();
+    let mut end = b.len();
+    while end > 0 && end <= b.len() {
+        let ch = b[end - 1];
+        if ch == b'\n' || ch == b'\r' {
+            end -= 1;
+        } else {
+            break;
+        }
+    }
+    if end <= s.len() && s.is_char_boundary(end) {
+        let (head, _) = s.split_at(end);
+        head
+    } else {
+        s
+    }
+}
+
+#[partial]
+fn is_url_unreserved(b: u8) -> bool {
+    (b >= b'A' && b <= b'Z')
+        || (b >= b'a' && b <= b'z')
+        || (b >= b'0' && b <= b'9')
+        || b == b'-'
+        || b == b'_'
+        || b == b'.'
+        || b == b'~'
+}
+
+#[partial]
+fn hex_nibble_upper(n: u8) -> &'static str {
+    match n & 0x0f {
+        0 => "0",
+        1 => "1",
+        2 => "2",
+        3 => "3",
+        4 => "4",
+        5 => "5",
+        6 => "6",
+        7 => "7",
+        8 => "8",
+        9 => "9",
+        10 => "A",
+        11 => "B",
+        12 => "C",
+        13 => "D",
+        14 => "E",
+        _ => "F",
+    }
+}
+
+#[partial]
+fn build_cdn_url(base: &str, file_name: &str) -> Option<String> {
+    if base.is_empty() {
+        return None;
+    }
+    let mut url = String::from(base);
+    let bb = base.as_bytes();
+    if !bb.is_empty() && bb[bb.len() - 1] != b'/' {
+        url.push_str("/");
+    }
+    let fb = file_name.as_bytes();
+    let mut fi: usize = 0;
+    while fi < fb.len() {
+        let ch = fb[fi];
+        if is_url_unreserved(ch) {
+            let one = [ch];
+            if let Ok(s) = core::str::from_utf8(&one) {
+                url.push_str(s);
+            }
+        } else {
+            url.push_str("%");
+            url.push_str(hex_nibble_upper(ch >> 4));
+            url.push_str(hex_nibble_upper(ch & 0x0f));
+        }
+        fi += 1;
+    }
+    Some(url)
+}
+
+#[partial]
+fn sort_strings_asc(items: &mut Vec<String>) {
+    let mut a: usize = 0;
+    while a < items.len() {
+        let mut best = a;
+        let mut b = a + 1;
+        while b < items.len() {
+            if best < items.len() && bytes_lt(items[b].as_bytes(), items[best].as_bytes()) {
+                best = b;
+            }
+            b += 1;
+        }
+        if best != a && best < items.len() {
+            let tmp = items[a].clone();
+            items[a] = items[best].clone();
+            items[best] = tmp;
+        }
+        a += 1;
+    }
+}
+
+impl PackStore {
+    #[partial]
+    pub fn empty() -> PackStore {
+        PackStore { packs: Vec::new() }
+    }
+
+    #[partial]
+    pub fn find_by_uuid_ver(&self, uuid: &[u8; 16], version: &str) -> Option<&LocalPack> {
+        let mut i: usize = 0;
+        while i < self.packs.len() {
+            if self.packs[i].uuid == *uuid && self.packs[i].version.as_str() == version {
+                return Some(&self.packs[i]);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    #[partial]
+    pub fn find_by_resource_name(&self, resource_name: &str) -> Option<&LocalPack> {
+        let b = resource_name.as_bytes();
+        let mut sep: Option<usize> = None;
+        let mut i: usize = 0;
+        while i < b.len() {
+            if b[i] == b'_' {
+                sep = Some(i);
+                break;
+            }
+            i += 1;
+        }
+        if let Some(pos) = sep {
+            if resource_name.is_char_boundary(pos) && resource_name.is_char_boundary(pos + 1) {
+                let (uid_s, rest) = resource_name.split_at(pos);
+                let (_, ver_s) = rest.split_at(1);
+                if let Some(u) = parse_uuid(uid_s) {
+                    if let Some(p) = self.find_by_uuid_ver(u.as_bytes(), ver_s) {
+                        return Some(p);
+                    }
+                }
+            }
+        }
+        if let Some(u) = parse_uuid(resource_name) {
+            let mut best: Option<&LocalPack> = None;
+            let mut j: usize = 0;
+            while j < self.packs.len() {
+                if self.packs[j].uuid == *u.as_bytes() {
+                    match best {
+                        None => best = Some(&self.packs[j]),
+                        Some(cur) => {
+                            if semver_gt(self.packs[j].version.as_str(), cur.version.as_str()) {
+                                best = Some(&self.packs[j]);
+                            }
+                        }
+                    }
+                }
+                j += 1;
+            }
+            return best;
+        }
+        None
+    }
+
+    #[partial]
+    pub fn resolve_spec(&self, spec: &str) -> Option<&LocalPack> {
+        let b = spec.as_bytes();
+        let mut at_pos: Option<usize> = None;
+        let mut i: usize = 0;
+        while i < b.len() {
+            if b[i] == b'@' {
+                at_pos = Some(i);
+                break;
+            }
+            i += 1;
+        }
+        if let Some(pos) = at_pos {
+            if spec.is_char_boundary(pos) && spec.is_char_boundary(pos + 1) {
+                let (uid_s, rest) = spec.split_at(pos);
+                let (_, ver_s) = rest.split_at(1);
+                if let Some(u) = parse_uuid(uid_s) {
+                    return self.find_by_uuid_ver(u.as_bytes(), ver_s);
+                }
+            }
+        }
+        if let Some(u) = parse_uuid(spec) {
+            let mut best: Option<&LocalPack> = None;
+            let mut j: usize = 0;
+            while j < self.packs.len() {
+                if self.packs[j].uuid == *u.as_bytes() {
+                    match best {
+                        None => best = Some(&self.packs[j]),
+                        Some(cur) => {
+                            if semver_gt(self.packs[j].version.as_str(), cur.version.as_str()) {
+                                best = Some(&self.packs[j]);
+                            }
+                        }
+                    }
+                }
+                j += 1;
+            }
+            if best.is_some() {
+                return best;
+            }
+        }
+        let mut k: usize = 0;
+        while k < self.packs.len() {
+            if eq_ci_bytes(self.packs[k].name.as_bytes(), spec.as_bytes()) {
+                return Some(&self.packs[k]);
+            }
+            k += 1;
+        }
+        None
+    }
+
+    #[partial]
+    pub fn to_catalog_entries(&self) -> Vec<PackEntryMsg> {
+        let mut out: Vec<PackEntryMsg> = Vec::with_capacity(self.packs.len());
+        let mut i: usize = 0;
+        while i < self.packs.len() {
+            out.push(self.packs[i].to_wire_entry());
+            i += 1;
+        }
+        out
+    }
+
+    #[partial]
+    pub fn resolve_config_lists(
+        &self,
+        cfg: &ResourcePacksConfig,
+    ) -> Result<(Vec<PackEntryMsg>, Vec<(String, Vec<PackEntryMsg>)>), String> {
+        let mut default_entries: Vec<PackEntryMsg> = Vec::with_capacity(cfg.default.len());
+        let mut i: usize = 0;
+        while i < cfg.default.len() {
+            let spec = cfg.default[i].as_str();
+            match self.resolve_spec(spec) {
+                Some(p) => default_entries.push(p.to_wire_entry()),
+                None => {
+                    let mut err = String::from("resource pack not found in packs/: ");
+                    err.push_str(spec);
+                    return Err(err);
+                }
+            }
+            i += 1;
+        }
+        let mut server_entries: Vec<(String, Vec<PackEntryMsg>)> =
+            Vec::with_capacity(cfg.servers.len());
+        let mut si: usize = 0;
+        while si < cfg.servers.len() {
+            let srv_name = cfg.servers[si].0.clone();
+            let specs = cfg.servers[si].1.as_slice();
+            let mut list: Vec<PackEntryMsg> = Vec::with_capacity(specs.len());
+            let mut j: usize = 0;
+            while j < specs.len() {
+                let spec = specs[j].as_str();
+                match self.resolve_spec(spec) {
+                    Some(p) => list.push(p.to_wire_entry()),
+                    None => {
+                        let mut err = String::from("resource pack for server '");
+                        err.push_str(srv_name.as_str());
+                        err.push_str("' not found in packs/: ");
+                        err.push_str(spec);
+                        return Err(err);
+                    }
+                }
+                j += 1;
+            }
+            server_entries.push((srv_name, list));
+            si += 1;
+        }
+        Ok((default_entries, server_entries))
+    }
+}
+
+#[partial]
+#[unconfined]
+pub fn scan_packs_dir(
+    dir: &str,
+    cfg: &ResourcePacksConfig,
+) -> Result<(PackStore, Vec<String>), String> {
+    let mut warnings: Vec<String> = Vec::new();
+    let mut packs: Vec<LocalPack> = Vec::new();
+
+    if let Ok(rd) = fs::read_dir(dir) {
+        let mut file_names: Vec<String> = Vec::new();
+        for entry_res in rd {
+            if let Ok(entry) = entry_res {
+                if let Ok(name) = entry.file_name().into_string() {
+                    if strip_pack_extension(name.as_str()).is_some() {
+                        file_names.push(name);
+                    }
+                }
+            }
+        }
+        sort_strings_asc(&mut file_names);
+        let mut fi: usize = 0;
+        while fi < file_names.len() {
+            let fname = file_names[fi].as_str();
+            let Some(stem) = strip_pack_extension(fname) else {
+                fi += 1;
+                continue;
+            };
+            let mut full_path = String::from(dir);
+            full_path.push_str("/");
+            full_path.push_str(fname);
+            let Ok(raw_bytes) = fs::read(full_path.as_str()) else {
+                let mut w = String::from("failed to read resource pack file: ");
+                w.push_str(full_path.as_str());
+                warnings.push(w);
+                fi += 1;
+                continue;
+            };
+            let Some(manifest_bytes) = extract_zip_entry(raw_bytes.as_slice(), "manifest.json") else {
+                let mut w = String::from("skipping archive without readable manifest.json: ");
+                w.push_str(fname);
+                warnings.push(w);
+                fi += 1;
+                continue;
+            };
+            let (uuid, version, subpacks, raytracing) = match parse_manifest_bytes(manifest_bytes.as_slice()) {
+                ManifestParse::Resource {
+                    uuid,
+                    version,
+                    subpacks,
+                    raytracing,
+                } => (uuid, version, subpacks, raytracing),
+                ManifestParse::NotResourcePack => {
+                    let mut w = String::from("skipping non-resource pack (e.g. behavior pack): ");
+                    w.push_str(fname);
+                    warnings.push(w);
+                    fi += 1;
+                    continue;
+                }
+                ManifestParse::Invalid(reason) => {
+                    let mut w = String::from("skipping invalid pack ");
+                    w.push_str(fname);
+                    w.push_str(": ");
+                    w.push_str(reason.as_str());
+                    warnings.push(w);
+                    fi += 1;
+                    continue;
+                }
+            };
+
+            let uuid_bytes = *uuid.as_bytes();
+            let uuid_str = uuid.to_dashed_string();
+            let hash = sha256(raw_bytes.as_slice());
+
+            let mut dup_same = false;
+            let mut di: usize = 0;
+            while di < packs.len() {
+                if packs[di].uuid == uuid_bytes && packs[di].version == version {
+                    if packs[di].sha256 != hash {
+                        let mut err = String::from("conflicting duplicate resource pack ");
+                        err.push_str(uuid_str.as_str());
+                        err.push_str("@");
+                        err.push_str(version.as_str());
+                        err.push_str(" (");
+                        err.push_str(packs[di].file_name.as_str());
+                        err.push_str(" vs ");
+                        err.push_str(fname);
+                        err.push_str(")");
+                        return Err(err);
+                    }
+                    dup_same = true;
+                    break;
+                }
+                di += 1;
+            }
+            if dup_same {
+                let mut w = String::from("skipping identical duplicate pack: ");
+                w.push_str(fname);
+                warnings.push(w);
+                fi += 1;
+                continue;
+            }
+
+            let mut key_path = full_path.clone();
+            key_path.push_str(".key");
+            let mut content_key = String::new();
+            let mut content_identity = String::new();
+            if fs::metadata(key_path.as_str()).is_ok() {
+                let Ok(key_raw) = fs::read_to_string(key_path.as_str()) else {
+                    let mut err = String::from("failed to read content key file ");
+                    err.push_str(key_path.as_str());
+                    return Err(err);
+                };
+                let trimmed = trim_trailing_newlines(key_raw.as_str());
+                let kb = trimmed.as_bytes();
+                if kb.len() != 32 || !is_ascii_bytes(kb) {
+                    let mut err = String::from("invalid content key in ");
+                    err.push_str(key_path.as_str());
+                    err.push_str(" (must be 32 ASCII bytes)");
+                    return Err(err);
+                }
+                content_key = String::from(trimmed);
+                content_identity = match extract_contents_identity(raw_bytes.as_slice()) {
+                    Some(cid) => cid,
+                    None => uuid_str.clone(),
+                };
+            }
+
+            let size = raw_bytes.len() as u64;
+            let cdn_url = build_cdn_url(cfg.cdn_base_url.as_str(), fname);
+            packs.push(LocalPack {
+                uuid: uuid_bytes,
+                uuid_str,
+                version,
+                name: String::from(stem),
+                file_name: String::from(fname),
+                size,
+                sha256: hash,
+                content_key,
+                content_identity,
+                subpacks,
+                raytracing,
+                cdn_url,
+                bytes: Arc::new(raw_bytes),
+            });
+            fi += 1;
+        }
+    }
+
+    let store = PackStore { packs };
+    if cfg.enabled {
+        let _ = store.resolve_config_lists(cfg)?;
+    }
+    Ok((store, warnings))
+}

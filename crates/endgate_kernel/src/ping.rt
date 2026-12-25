@@ -1,0 +1,176 @@
+use crate::config::PingPassthroughMode;
+use endgate_formats::{JsonValue, parse_json, to_json_string};
+use endgate_protocol::ProtocolVersion;
+
+pub const LEVEL_NAME: &str = "Endgate";
+pub const PING_REFRESH_MS: u64 = 1500;
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct PingVersion {
+    pub protocol: i32,
+    pub name: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct PingPlayers {
+    pub online: i32,
+    pub max: i32,
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct ServerPing {
+    pub description: String,
+    pub version: PingVersion,
+    pub level: String,
+    pub players: PingPlayers,
+    pub game_type: i32,
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct PingState {
+    pub cached: Vec<(String, ServerPing)>,
+    pub next_refresh_ms: u64,
+    pub in_flight: bool,
+}
+
+impl PingState {
+    pub fn new(now_ms: u64) -> PingState {
+        PingState {
+            cached: Vec::new(),
+            next_refresh_ms: now_ms,
+            in_flight: false,
+        }
+    }
+
+    pub const fn deadline(&self, enabled: bool) -> Option<u64>
+        ensures { result ≡ specs.ping_deadline self.now enabled }
+    {
+        if enabled && !self.in_flight {
+            Some(self.next_refresh_ms)
+        } else {
+            None
+        }
+    }
+}
+
+pub fn construct_local_ping(description: &str, max_players: i32, online: usize) -> ServerPing {
+    let ver = ProtocolVersion::MAXIMUM_VERSION;
+    let online_i32 = if online > 2147483647 {
+        2147483647i32
+    } else {
+        online as i32
+    };
+    ServerPing {
+        description: String::from(description),
+        version: PingVersion {
+            protocol: ver.get_protocol(),
+            name: String::from(ver.get_most_recent_supported_version()),
+        },
+        level: String::from(LEVEL_NAME),
+        players: PingPlayers {
+            online: online_i32,
+            max: max_players,
+        },
+        game_type: 0,
+    }
+}
+
+pub fn server_ping_to_json(ping: &ServerPing) -> String {
+    let mut fields = Vec::with_capacity(7);
+    fields.push((String::from("name"), JsonValue::Str(ping.description.clone())));
+    fields.push((
+        String::from("protocol"),
+        JsonValue::Int(ping.version.protocol as i64),
+    ));
+    fields.push((
+        String::from("version"),
+        JsonValue::Str(ping.version.name.clone()),
+    ));
+    fields.push((String::from("level"), JsonValue::Str(ping.level.clone())));
+    fields.push((
+        String::from("players"),
+        JsonValue::Int(ping.players.online as i64),
+    ));
+    fields.push((
+        String::from("maxPlayers"),
+        JsonValue::Int(ping.players.max as i64),
+    ));
+    fields.push((
+        String::from("gameType"),
+        JsonValue::Int(ping.game_type as i64),
+    ));
+    to_json_string(&JsonValue::Object(fields))
+}
+
+fn clamp_i32(v: i64) -> Option<i32> {
+    if v < -2147483648 || v > 2147483647 {
+        None
+    } else {
+        Some(v as i32)
+    }
+}
+
+pub fn parse_server_ping(json_text: &str) -> Option<ServerPing> {
+    let Ok(val) = parse_json(json_text) else {
+        return None;
+    };
+    let description = String::from(val.get("name")?.as_str()?);
+    let protocol = clamp_i32(val.get("protocol")?.as_i64()?)?;
+    let version_name = String::from(val.get("version")?.as_str()?);
+    let level = String::from(val.get("level")?.as_str()?);
+    let online = clamp_i32(val.get("players")?.as_i64()?)?;
+    let max = clamp_i32(val.get("maxPlayers")?.as_i64()?)?;
+    let game_type = clamp_i32(val.get("gameType")?.as_i64()?)?;
+    Some(ServerPing {
+        description,
+        version: PingVersion {
+            protocol,
+            name: version_name,
+        },
+        level,
+        players: PingPlayers { online, max },
+        game_type,
+    })
+}
+
+pub fn apply_ping_passthrough(
+    mode: PingPassthroughMode,
+    response: &ServerPing,
+    fallback: ServerPing,
+) -> ServerPing {
+    match mode {
+        PingPassthroughMode::Disabled => fallback,
+        PingPassthroughMode::Description => ServerPing {
+            description: response.description.clone(),
+            version: fallback.version,
+            level: response.level.clone(),
+            players: fallback.players,
+            game_type: fallback.game_type,
+        },
+        PingPassthroughMode::All => response.clone(),
+    }
+}
+
+pub fn select_initial_ping(
+    mode: PingPassthroughMode,
+    fallback: ServerPing,
+    servers_to_try: &[String],
+    cached_pings: &[(String, ServerPing)],
+) -> ServerPing {
+    if !mode.enabled() {
+        return fallback;
+    }
+    let mut i: usize = 0;
+    'sp_try: while i < servers_to_try.len() {
+        let name = servers_to_try[i].as_str();
+        let mut j: usize = 0;
+        'sp_cache: while j < cached_pings.len() {
+            if cached_pings[j].0.as_str() == name {
+                return apply_ping_passthrough(mode, &cached_pings[j].1, fallback);
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    fallback
+}

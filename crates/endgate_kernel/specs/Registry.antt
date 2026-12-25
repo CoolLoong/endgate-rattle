@@ -1,0 +1,58 @@
+from Prim.Native.Nat use ℕ
+from Rattle.core.specs.Text.Str use in_lowercase
+from Rattle.core.specs.Traits.Cmp use is_eq, list_eq, nat_cmp
+from Rattle.endgate_kernel.types use registry-RegEntry as RegEntry
+from Rattle.endgate_session.types use types-PlayerId as PlayerId
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+
+abbrev pub fold : List ℕ → List ℕ
+fold xs = in_lowercase xs
+
+abbrev pub eqb_bytes : List ℕ → List ℕ → Bool
+eqb_bytes a b = list_eq (λ x y. is_eq (nat_cmp x y)) a b
+
+abbrev pub uuid_eq : List ℕ → List ℕ → Bool
+uuid_eq a b = eqb_bytes a b
+
+abbrev pub player_id_eq : PlayerId → PlayerId → Bool
+player_id_eq a b = eqb a.index b.index && eqb a.generation b.generation
+
+abbrev pub Absent : {A : Type 0} → (A → A → Bool) → A → List A → Type 0
+Absent _ _ [] = Unit {0}
+Absent eq x (y ∷ ys) = (eq x y ≡ false) × Absent eq x ys
+
+abbrev pub NoDup : {A : Type 0} → (A → A → Bool) → List A → Type 0
+NoDup _ [] = Unit {0}
+NoDup eq (x ∷ xs) = Absent eq x xs × NoDup eq xs
+
+abbrev pub NoDupUuid : List RegEntry → Type 0
+NoDupUuid es = NoDup uuid_eq (map (λ e. e.uuid) es)
+
+abbrev pub NoDupFolded : List RegEntry → Type 0
+NoDupFolded es = NoDup eqb_bytes (map (λ e. e.folded) es)
+
+abbrev pub NoDupId : List RegEntry → Type 0
+NoDupId es = NoDup player_id_eq (map (λ e. e.id) es)
+
+abbrev pub Fresh : List RegEntry → List ℕ → List ℕ → Type 0
+Fresh es u n =
+    Absent uuid_eq u (map (λ e. e.uuid) es)
+    × Absent eqb_bytes n (map (λ e. e.folded) es)
+
+abbrev pub IdAbsent : List RegEntry → PlayerId → Type 0
+IdAbsent es p = Absent player_id_eq p (map (λ e. e.id) es)
+
+abbrev pub HasUuidOrName : List RegEntry → List ℕ → List ℕ → PlayerId → Type 0
+HasUuidOrName [] _ _ _ = ⊥
+HasUuidOrName (e ∷ es) u n p =
+    (((uuid_eq e.uuid u || eqb_bytes e.folded n) ≡ true) × (e.id ≡ p))
+    ⊎ HasUuidOrName es u n p
+
+abbrev pub without_id : List RegEntry → PlayerId → List RegEntry
+without_id [] _ = []
+without_id (e ∷ es) p =
+    cond (player_id_eq e.id p) (without_id es p) (e ∷ without_id es p)

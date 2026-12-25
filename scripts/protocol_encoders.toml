@@ -1,0 +1,332 @@
+[encoder_struct.PackInfoWire]
+fields = [
+    { name = "uuid", type = "Uuid" },
+    { name = "version", type = "BStr" },
+    { name = "size", type = "u64" },
+    { name = "content_key", type = "BStr" },
+    { name = "subpack_name", type = "BStr" },
+    { name = "content_identity", type = "BStr" },
+    { name = "raytracing", type = "bool" },
+    { name = "cdn_url", type = "BStr" },
+]
+
+[encoder_struct.PackInstanceWire]
+fields = [
+    { name = "pack_id", type = "BStr" },
+    { name = "version", type = "BStr" },
+    { name = "subpack_name", type = "BStr" },
+]
+
+[encoder.request_network_settings]
+packet = "RequestNetworkSettingsPacket"
+params = [{ name = "protocol", type = "i32" }]
+bind = { "client_network_version" = "param:protocol" }
+
+[encoder.login]
+packet = "LoginPacket"
+params = [{ name = "protocol", type = "i32" }, { name = "request", type = "bytes" }]
+bind = { "client_network_version" = "param:protocol", "connection_request" = "param:request" }
+
+[encoder.client_to_server_handshake]
+packet = "ClientToServerHandshakePacket"
+params = []
+bind = {}
+
+[encoder.network_settings]
+packet = "NetworkSettingsPacket"
+params = [{ name = "threshold", type = "u16" }, { name = "algorithm", type = "u16" }]
+bind = { "compression_threshold" = "param:threshold", "compression_algorithm" = "param:algorithm" }
+bind_if_present = { "sctp_recovery_profile" = "const:SctpRecoveryProfile.DEFAULT" }
+
+[encoder.server_to_client_handshake]
+packet = "ServerToClientHandshakePacket"
+params = [{ name = "token", type = "str" }]
+bind = { "token" = "param:token" }
+
+[encoder.play_status]
+packet = "PlayStatusPacket"
+params = [{ name = "status", type = "i32" }]
+bind = { "status" = "param:status" }
+
+[encoder.disconnect]
+packet = "DisconnectPacket"
+params = [{ name = "reason", type = "i32" }, { name = "message", type = "str" }]
+bind = { "reason" = "param:reason", "messages" = "case:DisconnectPacketMessages", "messages#DisconnectPacketMessages.message" = "param:message", "messages#DisconnectPacketMessages.filtered_message" = "param:message" }
+
+[encoder.text_raw]
+packet = "TextPacket"
+params = [{ name = "message", type = "str" }]
+bind = { "localize" = "const:false", "body" = "case:MessageOnly", "body#MessageOnly.type" = "const:TextPacketType.RAW", "body#MessageOnly.message" = "param:message", "xuid" = "const:\"\"", "platform_id" = "const:\"\"" }
+
+[encoder.rp_downloading_finished]
+packet = "ResourcePackClientResponsePacket"
+params = []
+bind = { "response" = "case:DownloadingFinished" }
+
+[encoder.rp_stack_finished]
+packet = "ResourcePackClientResponsePacket"
+params = []
+bind = { "response" = "case:ResourcePackStackFinished" }
+
+[encoder.loading_screen_start]
+packet = "ServerboundLoadingScreenPacket"
+params = []
+bind = { "serverbound_loading_screen_packet_type" = "const:ServerboundLoadingScreenPacketType.START_LOADING_SCREEN" }
+
+[encoder.loading_screen_end]
+packet = "ServerboundLoadingScreenPacket"
+params = []
+bind = { "serverbound_loading_screen_packet_type" = "const:ServerboundLoadingScreenPacketType.END_LOADING_SCREEN" }
+
+[encoder.set_local_player_as_initialized]
+packet = "SetLocalPlayerAsInitializedPacket"
+params = [{ name = "runtime", type = "u64" }]
+bind = { "player_id" = "param:runtime" }
+
+[encoder.actor_event_spawn_alive]
+packet = "ActorEventPacket"
+params = [{ name = "runtime", type = "u64" }]
+bind = { "runtime_id" = "param:runtime", "event_id" = "const:ActorEvent.SPAWN_ALIVE", "data" = "const:0" }
+
+[encoder.respawn_ready]
+packet = "RespawnPacket"
+params = [{ name = "pos", type = "vec3" }, { name = "runtime", type = "u64" }]
+bind = { "pos" = "param:pos", "state" = "const:PlayerRespawnState.READY_TO_SPAWN", "runtime_id" = "param:runtime" }
+
+[encoder.change_dimension]
+packet = "ChangeDimensionPacket"
+params = [{ name = "dimension", type = "i32" }, { name = "pos", type = "vec3" }]
+bind = { "dimension_id" = "param:dimension", "pos" = "param:pos", "respawn" = "const:false" }
+
+[encoder.server_store_info]
+packet = "ServerStoreInfoPacket"
+params = [{ name = "raw", type = "opt_bytes" }]
+bind = { "client_store_entry_point_configuration" = "rawopt:raw" }
+
+[encoder.client_cache_status]
+packet = "ClientCacheStatusPacket"
+params = [{ name = "enabled", type = "bool" }]
+bind = { "enabled" = "param:enabled" }
+
+[encoder.request_chunk_radius]
+packet = "RequestChunkRadiusPacket"
+params = [{ name = "radius", type = "i32" }, { name = "max", type = "u8" }]
+bind = { "chunk_radius" = "param:radius", "max_chunk_radius" = "param:max" }
+
+[encoder.camera_fade]
+packet = "CameraInstructionPacket"
+params = [{ name = "fade_in", type = "f32" }, { name = "hold", type = "f32" }, { name = "fade_out", type = "f32" }]
+bind = { "camera_instruction.fade" = "some", "camera_instruction.fade.time" = "some", "camera_instruction.fade.time.fade_in_time" = "param:fade_in", "camera_instruction.fade.time.hold_time" = "param:hold", "camera_instruction.fade.time.fade_out_time" = "param:fade_out", "camera_instruction.fade.color" = "some", "camera_instruction.fade.color.red" = "const:0.0", "camera_instruction.fade.color.green" = "const:0.0", "camera_instruction.fade.color.blue" = "const:0.0" }
+
+[encoder.camera_clear]
+packet = "CameraInstructionPacket"
+params = []
+bind = { "camera_instruction.clear" = "some:const:true", "camera_instruction.remove_target" = "some:const:true", "camera_instruction.detach_from_entity" = "some:const:true" }
+
+[encoder.actor_link_remove]
+packet = "SetActorLinkPacket"
+params = [{ name = "a", type = "i64" }, { name = "b", type = "i64" }]
+bind = { "link.a" = "param:a", "link.b" = "param:b", "link.type" = "const:ActorLinkType.NONE" }
+
+[encoder.remove_actor]
+packet = "RemoveActorPacket"
+params = [{ name = "unique", type = "i64" }]
+bind = { "entity_id" = "param:unique" }
+
+[encoder.boss_event_remove]
+packet = "BossEventPacket"
+params = [{ name = "boss", type = "i64" }]
+bind = { "boss_id" = "param:boss", "event_type" = "const:BossEventUpdateType.REMOVE" }
+
+[encoder.set_score_remove]
+packet = "SetScorePacket"
+params = [{ name = "entries", type = "list:(i64,BStr)" }]
+bind = { "score_info" = "listof:entries", "score_info[]" = "case:RemoveScore", "score_info[]#RemoveScore.scoreboard_id" = "elem:0", "score_info[]#RemoveScore.objective_name" = "some:elem:1" }
+
+[encoder.remove_objective]
+packet = "RemoveObjectivePacket"
+params = [{ name = "name", type = "str" }]
+bind = { "objective_name" = "param:name" }
+
+[encoder.mob_effect_remove]
+packet = "MobEffectPacket"
+params = [{ name = "runtime", type = "u64" }, { name = "effect_id", type = "i32" }]
+bind = { "runtime_id" = "param:runtime", "event_id" = "const:MobEffectPacket.Event.REMOVE", "effect_id" = "param:effect_id" }
+
+[encoder.update_client_input_locks]
+packet = "UpdateClientInputLocksPacket"
+params = [{ name = "locks", type = "u32" }]
+bind = { "input_lock_component_data" = "param:locks" }
+
+[encoder.container_close]
+packet = "ContainerClosePacket"
+params = [{ name = "id", type = "u8" }, { name = "ty", type = "u8" }]
+bind = { "container_id" = "param:id", "container_type" = "param:ty", "server_initiated_close" = "const:true" }
+
+[encoder.set_actor_data_i64]
+packet = "SetActorDataPacket"
+params = [{ name = "runtime", type = "u64" }, { name = "entries", type = "list:(u32,i64)" }]
+bind = { "id" = "param:runtime", "packed_items.data" = "listof:entries", "packed_items.data[].id" = "elem:0", "packed_items.data[].payload" = "case:DataItemInt64Payload", "packed_items.data[].payload#DataItemInt64Payload.value" = "elem:1" }
+
+[encoder.primitive_shapes_remove]
+packet = "PrimitiveShapesPacket"
+params = [{ name = "ids", type = "list:u64" }]
+bind = { "shapes" = "listof:ids", "shapes[].network_id" = "elem", "shapes[].extra_data_payload" = "case:None" }
+
+[encoder.close_form]
+packet = "ClientboundCloseFormPacket"
+params = []
+bind = {}
+
+[encoder.stop_all_sounds]
+packet = "StopSoundPacket"
+params = []
+bind = { "stop_all" = "const:true" }
+
+[encoder.set_hud_hide]
+packet = "SetHudPacket"
+params = [{ name = "elements", type = "list:i32" }]
+bind = { "hud_element" = "listof:elements", "hud_element[]" = "elem", "hud_visible" = "const:HudVisibility.HIDE" }
+
+[encoder.set_hud_reset]
+packet = "SetHudPacket"
+params = [{ name = "elements", type = "list:i32" }]
+bind = { "hud_element" = "listof:elements", "hud_element[]" = "elem", "hud_visible" = "const:HudVisibility.RESET" }
+
+[encoder.player_fog_clear]
+packet = "PlayerFogPacket"
+params = []
+bind = {}
+
+[encoder.title_clear]
+packet = "SetTitlePacket"
+params = []
+bind = { "type" = "const:SetTitlePacket.TitleType.CLEAR" }
+
+[encoder.title_reset]
+packet = "SetTitlePacket"
+params = []
+bind = { "type" = "const:SetTitlePacket.TitleType.RESET" }
+
+[encoder.player_list_remove]
+packet = "PlayerListPacket"
+params = [{ name = "uuids", type = "list:Uuid" }]
+bind = { "entries" = "listof:uuids", "entries[]" = "case:RemoveEntry", "entries[]#RemoveEntry.action" = "const:PlayerListPacketType.REMOVE", "entries[]#RemoveEntry.uuid" = "elem" }
+
+[encoder.level_chunk_empty]
+packet = "LevelChunkPacket"
+params = [{ name = "x", type = "i32" }, { name = "z", type = "i32" }, { name = "dimension", type = "i32" }, { name = "biomes", type = "bytes" }]
+bind = { "pos.x" = "param:x", "pos.z" = "param:z", "dimension_id" = "param:dimension", "serialized_chunk" = "param:biomes" }
+
+[encoder.set_default_game_type]
+packet = "SetDefaultGameTypePacket"
+params = [{ name = "game_type", type = "i32" }]
+bind = { "default_game_type" = "param:game_type" }
+
+[encoder.set_player_game_type]
+packet = "SetPlayerGameTypePacket"
+params = [{ name = "game_type", type = "i32" }]
+bind = { "player_game_type" = "param:game_type" }
+
+[encoder.set_difficulty]
+packet = "SetDifficultyPacket"
+params = [{ name = "difficulty", type = "i32" }]
+bind = { "difficulty" = "param:difficulty" }
+
+[encoder.game_rules_changed]
+packet = "GameRulesChangedPacket"
+params = [{ name = "raw", type = "bytes" }]
+bind = { "rule_data" = "raw:raw" }
+
+[encoder.set_commands_enabled]
+packet = "SetCommandsEnabledPacket"
+params = [{ name = "enabled", type = "bool" }]
+bind = { "commands_enabled" = "param:enabled" }
+
+[encoder.set_time]
+packet = "SetTimePacket"
+params = [{ name = "time", type = "i32" }]
+bind = { "time" = "param:time" }
+
+[encoder.set_spawn_world]
+packet = "SetSpawnPositionPacket"
+params = [{ name = "pos", type = "blockpos" }, { name = "dimension", type = "i32" }]
+bind = { "spawn_pos_type" = "const:SpawnPositionType.WORLD_SPAWN", "pos" = "param:pos", "dimension_type" = "param:dimension", "spawn_block_pos" = "param:pos" }
+
+[encoder.level_event]
+packet = "LevelEventPacket"
+params = [{ name = "event_id", type = "i32" }, { name = "data", type = "i32" }]
+bind = { "event_id" = "param:event_id", "data" = "param:data" }
+
+[encoder.transfer]
+packet = "TransferPacket"
+params = [{ name = "host", type = "str" }, { name = "port", type = "u16" }, { name = "reload_world", type = "bool" }]
+bind = { "destination" = "param:host", "destination_port" = "param:port", "reload_world" = "param:reload_world" }
+
+[encoder.rp_data_info]
+packet = "ResourcePackDataInfoPacket"
+params = [
+    { name = "resource_name", type = "str" },
+    { name = "chunk_size", type = "u32" },
+    { name = "nb_chunks", type = "i32" },
+    { name = "file_size", type = "u64" },
+    { name = "file_hash", type = "bytes" },
+    { name = "is_premium", type = "bool" },
+]
+bind = { "resource_name" = "param:resource_name", "chunk_size" = "param:chunk_size", "nb_chunks" = "param:nb_chunks", "file_size" = "param:file_size", "file_hash" = "param:file_hash", "is_premium" = "param:is_premium", "pack_type" = "const:PackType.RESOURCES" }
+
+[encoder.rp_chunk_data]
+packet = "ResourcePackChunkDataPacket"
+params = [
+    { name = "resource_name", type = "str" },
+    { name = "chunk_id", type = "i32" },
+    { name = "byte_offset", type = "u64" },
+    { name = "data", type = "bytes" },
+]
+bind = { "resource_name" = "param:resource_name", "chunk_id" = "param:chunk_id", "byte_offset" = "param:byte_offset", "data" = "param:data" }
+
+[encoder.set_title]
+packet = "SetTitlePacket"
+params = [
+    { name = "action", type = "i32" },
+    { name = "text", type = "str" },
+    { name = "fade_in", type = "i32" },
+    { name = "stay", type = "i32" },
+    { name = "fade_out", type = "i32" },
+]
+bind = { "type" = "param:action", "title_text" = "param:text", "fade_in_time" = "param:fade_in", "stay_time" = "param:stay", "fade_out_time" = "param:fade_out" }
+
+[encoder.text_chat]
+packet = "TextPacket"
+params = [{ name = "sender", type = "str" }, { name = "message", type = "str" }]
+bind = { "localize" = "const:false", "body" = "case:AuthorAndMessage", "body#AuthorAndMessage.type" = "const:TextPacketType.CHAT", "body#AuthorAndMessage.author" = "param:sender", "body#AuthorAndMessage.message" = "param:message", "xuid" = "const:\"\"", "platform_id" = "const:\"\"" }
+
+[encoder.resource_packs_info]
+packet = "ResourcePacksInfoPacket"
+params = [
+    { name = "required", type = "bool" },
+    { name = "force_disable_vibrant_visuals", type = "bool" },
+    { name = "packs", type = "list:PackInfoWire" },
+]
+bind = { "resource_pack_required" = "param:required", "force_disable_vibrant_visuals" = "param:force_disable_vibrant_visuals", "resource_packs" = "listof:packs", "resource_packs[].pack_id_version.id" = "elem.uuid", "resource_packs[].pack_id_version.version.version" = "elem.version", "resource_packs[].pack_size" = "elem.size", "resource_packs[].content_key" = "elem.content_key", "resource_packs[].subpack_name" = "elem.subpack_name", "resource_packs[].content_identity.identity" = "elem.content_identity", "resource_packs[].is_ray_tracing_capable" = "elem.raytracing", "resource_packs[].cdn_url" = "elem.cdn_url" }
+
+[encoder.rp_stack_prefix]
+packet = "ResourcePackStackPacket"
+mode = "prefix"
+header = "param"
+params = [
+    { name = "required", type = "bool" },
+    { name = "packs", type = "list:PackInstanceWire" },
+    { name = "tail", type = "slice" },
+]
+bind = { "texture_pack_required" = "param:required", "texture_pack_ids_and_versions" = "listof:packs", "texture_pack_ids_and_versions[].pack_id" = "elem.pack_id", "texture_pack_ids_and_versions[].version" = "elem.version", "texture_pack_ids_and_versions[].subpack_name" = "elem.subpack_name" }
+
+[encoder.command_request_prefix]
+packet = "CommandRequestPacket"
+mode = "prefix"
+header = "param"
+params = [
+    { name = "command", type = "str" },
+    { name = "tail", type = "slice" },
+]
+bind = { "command" = "param:command" }

@@ -1,0 +1,30 @@
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
+from Rattle.endgate_protocol_gen.types use version-ProtocolVersion as ProtocolVersion
+from RattleIntegers.Integer use pos, ℤ
+from native.Bool use eqb, leb
+from native.List use get_or, length
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List
+
+abbrev pub protocol_number : ProtocolVersion → ℤ
+protocol_number ProtocolVersion.V2168 = pos 2168
+protocol_number ProtocolVersion.V2169 = pos 2169
+protocol_number ProtocolVersion.V2193 = pos 2193
+protocol_number ProtocolVersion.V2225 = pos 2225
+protocol_number ProtocolVersion.V2259 = pos 2259
+
+abbrev pub ascii_lower_byte : ℕ → ℕ
+ascii_lower_byte b = cond (leb 65 b && leb b 90) (b + 32) b
+
+abbrev pub eq_ascii_ci_from : List ℕ → List ℕ → ℕ → ℕ → Bool
+eq_ascii_ci_from _ _ _ zero = true
+eq_ascii_ci_from a b idx (suc rem) =
+    cond (eqb (ascii_lower_byte (get_or a idx 0)) (get_or b idx 0))
+      (eq_ascii_ci_from a b (idx + 1) rem)
+      false
+
+abbrev pub eq_ascii_ci_spec : List ℕ → List ℕ → Bool
+eq_ascii_ci_spec a b =
+    cond (eqb (length a) (length b))
+      (eq_ascii_ci_from a b 0 (length a))
+      false

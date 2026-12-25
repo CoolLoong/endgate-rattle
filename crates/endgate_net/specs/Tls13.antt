@@ -1,0 +1,83 @@
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Numbers.Bits use big_endian
+from Rattle.endgate_crypto.specs.AesGcm use
+    aes128_expand_spec, gcm_keystream_spec, gcm_seal_spec, gcm_tag_spec, xor_bytes_list
+from native.Bits use bit_xor_cancel_left
+from native.Bool use eqb
+from native.List use get_or, length, take
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub tls_record_nonce_spec : List ℕ → ℕ → List ℕ
+tls_record_nonce_spec iv seq =
+    let sb = big_endian 8 seq in
+    [ get_or iv 0 0, get_or iv 1 0, get_or iv 2 0, get_or iv 3 0,
+      bit_xor (get_or iv 4 0) (get_or sb 0 0),
+      bit_xor (get_or iv 5 0) (get_or sb 1 0),
+      bit_xor (get_or iv 6 0) (get_or sb 2 0),
+      bit_xor (get_or iv 7 0) (get_or sb 3 0),
+      bit_xor (get_or iv 8 0) (get_or sb 4 0),
+      bit_xor (get_or iv 9 0) (get_or sb 5 0),
+      bit_xor (get_or iv 10 0) (get_or sb 6 0),
+      bit_xor (get_or iv 11 0) (get_or sb 7 0) ]
+
+abbrev pub tls_record_header_spec : ℕ → List ℕ
+tls_record_header_spec enc_len =
+    [ 23, 3, 3, bit_and (enc_len / 256) 255, bit_and enc_len 255 ]
+
+abbrev pub strip_zero_tail : List ℕ → ℕ → ℕ
+strip_zero_tail _ zero = 0
+strip_zero_tail xs (suc k) =
+    cond (eqb (get_or xs k 0) 0)
+      (strip_zero_tail xs k)
+      (suc k)
+
+abbrev pub tls_encrypt_spec : List ℕ → List ℕ → ℕ → ℕ → List ℕ → List ℕ
+tls_encrypt_spec key iv seq ct_type pt =
+    let inner = pt ++ [ ct_type ] in
+    let hdr = tls_record_header_spec (length inner + 16) in
+    let nonce = tls_record_nonce_spec iv seq in
+    let sealed = gcm_seal_spec key nonce hdr inner in
+    hdr ++ sealed.0 ++ sealed.1
+
+abbrev pub downgrade_diff8 : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+downgrade_diff8 b0 b1 b2 b3 b4 b5 b6 b7 =
+    bit_or (bit_or (bit_or (bit_xor b0 0x44) (bit_xor b1 0x4f))
+                   (bit_or (bit_xor b2 0x57) (bit_xor b3 0x4e)))
+           (bit_or (bit_or (bit_xor b4 0x47) (bit_xor b5 0x52))
+                   (bit_or (bit_xor b6 0x44) (bit_and b7 0xfe)))
+
+abbrev pub is_downgrade_tail8 : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+is_downgrade_tail8 b0 b1 b2 b3 b4 b5 b6 b7 =
+    eqb (downgrade_diff8 b0 b1 b2 b3 b4 b5 b6 b7) 0
+
+pub downgrade_tls12_sentinel_caught :
+    is_downgrade_tail8 0x44 0x4f 0x57 0x4e 0x47 0x52 0x44 0x01 ≡ true
+downgrade_tls12_sentinel_caught = refl
+
+pub downgrade_tls11_sentinel_caught :
+    is_downgrade_tail8 0x44 0x4f 0x57 0x4e 0x47 0x52 0x44 0x00 ≡ true
+downgrade_tls11_sentinel_caught = refl
+
+pub non_sentinel_tail_accepted :
+    is_downgrade_tail8 0x44 0x4f 0x57 0x4e 0x47 0x52 0x44 0x02 ≡ false
+non_sentinel_tail_accepted = refl
+
+pub tls13_nonce_lo_injective :
+    (iv_lo seq1 seq2 : ℕ)
+    → bit_xor iv_lo seq1 ≡ bit_xor iv_lo seq2
+    → seq1 ≡ seq2
+tls13_nonce_lo_injective iv_lo seq1 seq2 h =
+    sym (bit_xor_cancel_left iv_lo seq1)
+    ∙ ap (bit_xor iv_lo) h
+    ∙ bit_xor_cancel_left iv_lo seq2
+
+pub epoch_ordered_fresh_nonces :
+    (iv_lo seq1 seq2 : ℕ)
+    → seq1 < seq2
+    → bit_xor iv_lo seq1 ≢ bit_xor iv_lo seq2
+epoch_ordered_fresh_nonces iv_lo seq1 seq2 hlt hcoll =
+    let eq_seq = tls13_nonce_lo_injective iv_lo seq1 seq2 hcoll in
+    absurd (omega (hlt, eq_seq))

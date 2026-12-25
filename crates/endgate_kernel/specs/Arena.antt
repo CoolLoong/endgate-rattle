@@ -1,0 +1,60 @@
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
+from Rattle.endgate_kernel.types use arena-Entry as Entry
+from Rattle.endgate_session.types use types-PlayerId as PlayerId
+from native.Bool use eqb
+from native.List use get_elem?
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use none, some
+
+abbrev pub entry_is_live : {T : Type 0} → Entry T → ℕ
+entry_is_live (Entry.Live _ _) = 1
+entry_is_live _ = 0
+
+abbrev pub entry_is_taken : {T : Type 0} → Entry T → ℕ
+entry_is_taken (Entry.Taken _) = 1
+entry_is_taken _ = 0
+
+abbrev pub count_live : {T : Type 0} → List (Entry T) → ℕ
+count_live [] = 0
+count_live (x ∷ xs) = entry_is_live x + count_live xs
+
+abbrev pub count_taken : {T : Type 0} → List (Entry T) → ℕ
+count_taken [] = 0
+count_taken (x ∷ xs) = entry_is_taken x + count_taken xs
+
+abbrev pub is_live : {T : Type 0} → List (Entry T) → PlayerId → Bool
+is_live es pid =
+    elim (get_elem? es pid.index) [
+      | none ↦ false
+      | some e ↦
+          elim e [
+            | Entry.Live g _ ↦ eqb g pid.generation
+            | Entry.Free _ _ ↦ false
+            | Entry.Taken _ ↦ false
+          ]
+    ]
+
+abbrev pub is_taken : {T : Type 0} → List (Entry T) → PlayerId → Bool
+is_taken es pid =
+    elim (get_elem? es pid.index) [
+      | none ↦ false
+      | some e ↦
+          elim e [
+            | Entry.Taken g ↦ eqb g pid.generation
+            | Entry.Free _ _ ↦ false
+            | Entry.Live _ _ ↦ false
+          ]
+    ]
+
+abbrev pub is_free : {T : Type 0} → List (Entry T) → ℕ → Bool
+is_free es idx =
+    elim (get_elem? es idx) [
+      | none ↦ false
+      | some e ↦
+          elim e [
+            | Entry.Free _ _ ↦ true
+            | Entry.Live _ _ ↦ false
+            | Entry.Taken _ ↦ false
+          ]
+    ]

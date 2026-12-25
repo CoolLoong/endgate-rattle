@@ -1,0 +1,244 @@
+use endgate_formats::{MAX_GZIP_DECOMPRESSED, gzip_decompress};
+use endgate_wire::Writer;
+use std::env;
+use std::fs;
+
+pub const DIR_C2S: u8 = 0;
+pub const DIR_S2C: u8 = 1;
+
+#[derive(Clone, Drop)]
+pub struct FixtureFrame {
+    pub dir: u8,
+    pub session_idx: u8,
+    pub packet_id: u32,
+    pub raw_frame: Vec<u8>,
+}
+
+#[derive(Drop)]
+pub struct CaptureFixture {
+    pub protocol: u32,
+    pub frames: Vec<FixtureFrame>,
+}
+
+#[partial]
+#[unconfined]
+fn read_u32_le(data: &[u8], off: usize) -> Option<u32> {
+    if off <= data.len() && data.len() - off >= 4 {
+        let b0 = data[off] as u32;
+        let b1 = (data[off + 1] as u32) << 8;
+        let b2 = (data[off + 2] as u32) << 16;
+        let b3 = (data[off + 3] as u32) << 24;
+        Some(b0 | b1 | b2 | b3)
+    } else {
+        None
+    }
+}
+
+#[partial]
+#[unconfined]
+fn resolve_fixture_bytes() -> Option<Vec<u8>> {
+    if let Ok(p) = env::var("ENDGATE_FIXTURE_PATH") {
+        if !p.is_empty() {
+            if let Ok(b) = fs::read(p.as_str()) {
+                return Some(b);
+            }
+        }
+    }
+    if let Ok(sd) = env::var("TEST_SRCDIR") {
+        if !sd.is_empty() {
+            let mut p = String::from(sd.as_str());
+            p.push_str("/_main/test/kit/fixtures/capture_2259.pkf.gz");
+            if let Ok(b) = fs::read(p.as_str()) {
+                return Some(b);
+            }
+        }
+    }
+    if let Ok(b) = fs::read("test/kit/fixtures/capture_2259.pkf.gz") {
+        return Some(b);
+    }
+    if let Ok(b) = fs::read("../kit/fixtures/capture_2259.pkf.gz") {
+        return Some(b);
+    }
+    None
+}
+
+#[partial]
+#[unconfined]
+pub fn load_capture_fixture() -> Option<CaptureFixture> {
+    let gz = resolve_fixture_bytes()?;
+    let raw = gzip_decompress(gz.as_slice(), MAX_GZIP_DECOMPRESSED).ok()?;
+    if raw.len() < 12 {
+        return None;
+    }
+    if raw[0] != b'P' || raw[1] != b'K' || raw[2] != b'F' || raw[3] != b'1' {
+        return None;
+    }
+    let protocol = read_u32_le(raw.as_slice(), 4)?;
+    let count = read_u32_le(raw.as_slice(), 8)? as usize;
+
+    let mut frames = Vec::with_capacity(count);
+    let mut pos: usize = 12;
+    let mut i: usize = 0;
+    while i < count {
+        if pos > raw.len() || raw.len() - pos < 10 {
+            return None;
+        }
+        let dir = raw[pos];
+        let session_idx = raw[pos + 1];
+        let packet_id = read_u32_le(raw.as_slice(), pos + 2)?;
+        let flen = read_u32_le(raw.as_slice(), pos + 6)? as usize;
+        pos = pos.saturating_add(10);
+        if pos > raw.len() || raw.len() - pos < flen {
+            return None;
+        }
+        let mut frame = Vec::with_capacity(flen);
+        frame.extend_from_copies(&raw[pos..pos + flen]);
+        pos = pos.saturating_add(flen);
+        frames.push(FixtureFrame {
+            dir,
+            session_idx,
+            packet_id,
+            raw_frame: frame,
+        });
+        i += 1;
+    }
+    if pos != raw.len() {
+        return None;
+    }
+    Some(CaptureFixture { protocol, frames })
+}
+
+impl CaptureFixture {
+    #[partial]
+    #[unconfined]
+    pub fn first_frame(&self, dir: u8, pid: u32) -> Option<Vec<u8>> {
+        let mut i: usize = 0;
+        while i < self.frames.len() {
+            if self.frames[i].dir == dir && self.frames[i].packet_id == pid {
+                return Some(self.frames[i].raw_frame.clone());
+            }
+            i += 1;
+        }
+        None
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn count_unique(&self, dir: u8) -> usize {
+        let mut seen: Vec<u32> = Vec::new();
+        let mut i: usize = 0;
+        while i < self.frames.len() {
+            if self.frames[i].dir == dir {
+                let pid = self.frames[i].packet_id;
+                let mut found = false;
+                let mut j: usize = 0;
+                while j < seen.len() {
+                    if seen[j] == pid {
+                        found = true;
+                        break;
+                    }
+                    j += 1;
+                }
+                if !found {
+                    seen.push(pid);
+                }
+            }
+            i += 1;
+        }
+        seen.len()
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn count_unique_all(&self) -> usize {
+        let mut seen: Vec<u32> = Vec::new();
+        let mut i: usize = 0;
+        while i < self.frames.len() {
+            let pid = self.frames[i].packet_id;
+            let mut found = false;
+            let mut j: usize = 0;
+            while j < seen.len() {
+                if seen[j] == pid {
+                    found = true;
+                    break;
+                }
+                j += 1;
+            }
+            if !found {
+                seen.push(pid);
+            }
+            i += 1;
+        }
+        seen.len()
+    }
+}
+
+#[partial]
+#[unconfined]
+pub fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if needle.len() > haystack.len() {
+        return false;
+    }
+    let lim = haystack.len() - needle.len();
+    let mut i: usize = 0;
+    while i <= lim {
+        let mut j: usize = 0;
+        let mut eq = true;
+        while j < needle.len() {
+            if haystack[i + j] != needle[j] {
+                eq = false;
+                break;
+            }
+            j += 1;
+        }
+        if eq {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+#[total]
+pub fn encode_uvarint64(v: u64) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.uvarint64(v);
+    w.into_bytes().into_vec()
+}
+
+#[total]
+pub fn encode_zigzag64(v: i64) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.varint64(v);
+    w.into_bytes().into_vec()
+}
+
+#[total]
+pub fn encode_le64(v: i64) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.i64(v);
+    w.into_bytes().into_vec()
+}
+
+#[partial]
+#[unconfined]
+pub fn contains_encoded_id(body: &[u8], runtime_id: u64, unique_id: i64) -> bool {
+    let zz = encode_zigzag64(unique_id);
+    if contains_bytes(body, zz.as_slice()) {
+        return true;
+    }
+    let le = encode_le64(unique_id);
+    if contains_bytes(body, le.as_slice()) {
+        return true;
+    }
+    if runtime_id >= 128 {
+        let uv = encode_uvarint64(runtime_id);
+        if contains_bytes(body, uv.as_slice()) {
+            return true;
+        }
+    }
+    false
+}

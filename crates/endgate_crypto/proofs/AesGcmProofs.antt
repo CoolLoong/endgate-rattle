@@ -1,0 +1,2469 @@
+from RattleGenerated.Prelude use None, Some, ThisTarget, inl, inr
+mod AesGcmProofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use bit_and, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_exact_clones, with_lists, with_powers
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_take, drop_next, is_nil, take_next, written_next
+from Rattle.core.specs.Numbers.Bits use big_endian, little_endian, of_big_endian
+from Rattle.core.specs.Numbers.Int use signed
+from Rattle.core.specs.Numbers.Simd use select_lanes
+from RattleIntegers.Integer use ltb_ℤ, pos
+from Rattle.endgate_crypto.crate.contracts {0} use
+    aes_gcm-GHASH_R8-value,
+    aes_gcm-HMB_INV-value,
+    aes_gcm-HMB_INVA-value,
+    aes_gcm-HMB_IPT_HI-value,
+    aes_gcm-HMB_IPT_LO-value,
+    aes_gcm-HMB_SBOT-value,
+    aes_gcm-HMB_SBOU-value,
+    aes_gcm-VPAES_ROT2-value,
+    aes_gcm-VPAES_SHIFT_ROWS-value,
+    aes_gcm-VPAES_SR_ROT1-value
+from Rattle.endgate_crypto.crate.needs use
+    aes_gcm-aes128_encrypt_2blocks-returns-goal,
+    aes_gcm-aes128_encrypt_block-returns-goal,
+    aes_gcm-build_ghash_tables-returns-goal,
+    aes_gcm-ctr_xor_in_place-ctr2-preserved-goal,
+    aes_gcm-ctr_xor_in_place-ctr_tail-init-goal,
+    aes_gcm-ctr_xor_in_place-ctr_tail-preserved-goal,
+    aes_gcm-ctr_xor_in_place-returns-goal,
+    aes_gcm-ghash_compute_fast-returns-goal,
+    aes_gcm-ghash_mul4_slice-gm4-init-goal,
+    aes_gcm-ghash_mul4_slice-gm4-preserved-goal,
+    aes_gcm-ghash_mul4_slice-returns-goal,
+    aes_gcm-ghash_mul_fast-gm_fast-init-goal,
+    aes_gcm-ghash_mul_fast-gm_fast-preserved-goal,
+    aes_gcm-ghash_update_slice_fast-gh_cp-init-goal,
+    aes_gcm-ghash_update_slice_fast-gh_cp-preserved-goal,
+    aes_gcm-ghash_update_slice_fast-gh_full-preserved-goal,
+    aes_gcm-ghash_update_slice_fast-returns-goal,
+    aes_gcm-ghash_update_slice_fast4-gh4-preserved-goal,
+    aes_gcm-ghash_update_slice_fast4-returns-goal,
+    aes_gcm-hamburg_sub_lin-returns-goal,
+    aes_gcm-simd_shr4_u8-returns-goal,
+    aes_gcm-simd_xor16-returns-goal,
+    aes_gcm-simd_xtime-returns-goal,
+    aes_gcm-vpaes_final_round_c63-returns-goal,
+    aes_gcm-vpaes_round_c63-returns-goal,
+    aes_gcm-vpaes_sub_sr_c63-returns-goal,
+    aes_gcm-vpaes_sub_sr_mc_c63-returns-goal,
+    aes_gcm-xor_block16_in_place-returns-goal
+use Rattle.endgate_crypto.specs as specs
+from Rattle.endgate_crypto.specs.AesGcm use
+    aes128_block_spec, aes_mix_columns, aes_rounds_step, aes_rounds_zero, aes_sbox_at,
+    aes_sub_shift, aes_xtime, ctr_keystream_fuel_step, gcm_keystream_spec, ghash_blocks_fuel_step,
+    ghash_compute_spec, ghash_mul_spec, ghash_mul_steps, ghash_mul_steps_step,
+    ghash_mul_steps_zero, ghash_mul_x_spec
+from native.Bits use
+    bit_and-bit_xor_distrib_right,
+    bit_laws,
+    bit_xor-div-two-pow,
+    bit_xor-lt-two-pow,
+    bit_xor-mul-two-pow,
+    bit_xor-zero,
+    bit_xor_assoc,
+    bit_xor_comm,
+    bit_xor_left_comm,
+    bit_xor_self,
+    mul-two-pow-bit_xor,
+    zero-bit_xor
+from native.Bool use eqb, ltb
+from native.List use
+    drop, drop-drop, drop-length, drop-take, drop_of_length-le, elements, ext_get_or, get_elem?,
+    get_or, length, length-append, lengths, replicate, set, take, take-length, take_of_length-le
+from native.Nat use add-mul, div-div-eq-div-mul, mod-eq_of_lt, mul-add, pow-add, pow-suc
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], append-nil, append_assoc, map, zip_with, ◌++◌, ◌∷◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+eqb_true : (a b : ℕ) → eqb a b ≡ true → a ≡ b
+eqb_true _ _ h = grind only h
+
+pub by_bool : {A : Type 0} (b : Bool) → (b ≡ true → A) → (b ≡ false → A) → A
+by_bool true pt _ = pt refl
+by_bool false _ pf = pf refl
+
+all_below : ℕ → (ℕ → Bool) → Bool
+all_below zero _ = true
+all_below (suc n) p = cond (p n) (all_below n p) false
+
+all_below_sound : (n : ℕ) (p : ℕ → Bool) → all_below n p ≡ true → (k : ℕ) → k < n → p k ≡ true
+unfolding all_below
+all_below_sound zero _ _ _ hk = absurd (omega only hk)
+all_below_sound (suc n) p h k hk =
+    by_bool (ltb k n)
+      (λ hlt.
+          let hrest : all_below n p ≡ true =
+              by_bool (p n) (λ ht. grind only (ht, h)) (λ hf. absurd (grind only (hf, h))) in
+          all_below_sound n p hrest k (grind only hlt))
+      (λ hge.
+          let heq : k ≡ n = grind only (hk, hge) in
+          let hpn : p n ≡ true =
+              by_bool (p n) (λ ht. ht) (λ hf. absurd (grind only (hf, h))) in
+          ap p heq ∙ hpn)
+
+pub get_or_some : {A : Type 0} (d : A) (l : List A) (i : ℕ) (v : A) → get_elem? l i ≡ Some v → get_or l i d ≡ v
+get_or_some _ [] _ _ h = absurd (grind only h)
+get_or_some _ (_ ∷ _) zero _ h = grind only h
+get_or_some d (_ ∷ xs) (suc i) v h = get_or_some d xs i v h
+
+as_list16 : (P : List ℕ → Type 0)
+    → ((b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 b10 b11 b12 b13 b14 b15 : ℕ)
+        → b0 < 256 → b1 < 256 → b2 < 256 → b3 < 256
+        → b4 < 256 → b5 < 256 → b6 < 256 → b7 < 256
+        → b8 < 256 → b9 < 256 → b10 < 256 → b11 < 256
+        → b12 < 256 → b13 < 256 → b14 < 256 → b15 < 256
+        → P [ b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15 ])
+    → (xs : List ℕ) → length xs ≡ 16 → ((i : ℕ) → i < 16 → get_or xs i 0 < 2 ^ 8) → P xs
+as_list16 _ _ [] len _ = absurd (omega only len)
+as_list16 _ _ [ _ ] len _ = absurd (omega only len)
+as_list16 _ _ [ _, _ ] len _ = absurd (omega only len)
+as_list16 _ _ [ _, _, _ ] len _ = absurd (omega only len)
+as_list16 _ _ [ _, _, _, _ ] len _ = absurd (omega only len)
+as_list16 _ _ [ _, _, _, _, _ ] len _ = absurd (omega only len)
+as_list16 _ _ [ _, _, _, _, _, _ ] len _ = absurd (omega only len)
+as_list16 _ _ [ _, _, _, _, _, _, _ ] len _ = absurd (omega only len)
+as_list16 _ _ [ _, _, _, _, _, _, _, _ ] len _ = absurd (omega only len)
+as_list16 _ _ [ _, _, _, _, _, _, _, _, _ ] len _ = absurd (omega only len)
+as_list16 _ _ [ _, _, _, _, _, _, _, _, _, _ ] len _ = absurd (omega only len)
+as_list16 _ _ [ _, _, _, _, _, _, _, _, _, _, _ ] len _ = absurd (omega only len)
+as_list16 _ _ [ _, _, _, _, _, _, _, _, _, _, _, _ ] len _ = absurd (omega only len)
+as_list16 _ _ [ _, _, _, _, _, _, _, _, _, _, _, _, _ ] len _ = absurd (omega only len)
+as_list16 _ _ [ _, _, _, _, _, _, _, _, _, _, _, _, _, _ ] len _ = absurd (omega only len)
+as_list16 _ _ [ _, _, _, _, _, _, _, _, _, _, _, _, _, _, _ ] len _ = absurd (omega only len)
+as_list16 _ f [ b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15 ] _ hr =
+    f b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 b10 b11 b12 b13 b14 b15
+      (hr 0 omega) (hr 1 omega) (hr 2 omega) (hr 3 omega)
+      (hr 4 omega) (hr 5 omega) (hr 6 omega) (hr 7 omega)
+      (hr 8 omega) (hr 9 omega) (hr 10 omega) (hr 11 omega)
+      (hr 12 omega) (hr 13 omega) (hr 14 omega) (hr 15 omega)
+as_list16 _ _ (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _) len _ =
+    absurd (omega only len)
+
+zip_xor_eq : (a b : List ℕ) → length a ≡ length b → zip_with bit_xor a b ≡ specs.xor_bytes_list a b
+unfolding zip_with
+zip_xor_eq [] [] _ = refl
+zip_xor_eq [] (_ ∷ _) h = absurd (omega only h)
+zip_xor_eq (_ ∷ _) [] h = absurd (omega only h)
+zip_xor_eq (x ∷ xs) (y ∷ ys) h = ap (λ t. bit_xor x y ∷ t) (zip_xor_eq xs ys (omega only h))
+
+pub aes_gcm-simd_xor16-returns {𝓁} : aes_gcm-simd_xor16-returns-goal {𝓁}
+aes_gcm-simd_xor16-returns known =
+    known.bitxor.ensures.value
+    ∙ zip_xor_eq known.args.a known.args.b (known.ranges.a-length ∙ sym known.ranges.b-length)
+
+abbrev hamburg_sbox_lin_byte : ℕ → ℕ
+hamburg_sbox_lin_byte x =
+    let t = bit_xor (get_or aes_gcm-HMB_IPT_LO-value (bit_and x 15) 0)
+                    (get_or aes_gcm-HMB_IPT_HI-value (x / 16) 0) in
+    let k = bit_and t 15 in
+    let i = t / 16 in
+    let j = bit_xor i k in
+    let ak = get_or aes_gcm-HMB_INVA-value k 0 in
+    let iak = bit_xor (get_or aes_gcm-HMB_INV-value i 0) ak in
+    let jak = bit_xor (get_or aes_gcm-HMB_INV-value j 0) ak in
+    let u = bit_xor (get_or aes_gcm-HMB_INV-value iak 0) j in
+    let v = bit_xor (get_or aes_gcm-HMB_INV-value jak 0) i in
+    bit_xor (get_or aes_gcm-HMB_SBOU-value u 0) (get_or aes_gcm-HMB_SBOT-value v 0)
+
+hamburg_sbox_refl : all_below 256 (λ b. eqb (hamburg_sbox_lin_byte b) (bit_xor (aes_sbox_at b) 0x63)) ≡ true
+unfolding all_below
+hamburg_sbox_refl = refl
+
+hamburg_sbox_eq : (b : ℕ) → b < 256 → hamburg_sbox_lin_byte b ≡ bit_xor (aes_sbox_at b) 0x63
+hamburg_sbox_eq b hb = eqb_true _ _ (all_below_sound 256 _ hamburg_sbox_refl b hb)
+
+as_list4 : (P : List ℕ → Type 0)
+    → ((w0 w1 w2 w3 : ℕ) → P [ w0, w1, w2, w3 ])
+    → (xs : List ℕ) → length xs ≡ 4 → P xs
+as_list4 _ _ [] len = absurd (omega only len)
+as_list4 _ _ [ _ ] len = absurd (omega only len)
+as_list4 _ _ [ _, _ ] len = absurd (omega only len)
+as_list4 _ _ [ _, _, _ ] len = absurd (omega only len)
+as_list4 _ f [ w0, w1, w2, w3 ] _ = f w0 w1 w2 w3
+as_list4 _ _ (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _) len = absurd (omega only len)
+
+u32_shr4_chunk : (w b0 b1 b2 b3 c0 c1 c2 c3 : ℕ)
+    → [ b0, b1, b2, b3 ] ≡ little_endian 4 w
+    → [ c0, c1, c2, c3 ] ≡ little_endian 4 (w / 16)
+    → (bit_and c0 15 ≡ b0 / 16) × (bit_and c1 15 ≡ b1 / 16) × (bit_and c2 15 ≡ b2 / 16) × (bit_and c3 15 ≡ b3 / 16)
+u32_shr4_chunk w b0 b1 b2 b3 c0 c1 c2 c3 hb hc =
+    let hb0 : b0 ≡ w % 256 = ap (λ l. get_or l 0 0) hb in
+    let hb1 : b1 ≡ (w / 256) % 256 = ap (λ l. get_or l 1 0) hb in
+    let hb2 : b2 ≡ ((w / 256) / 256) % 256 = ap (λ l. get_or l 2 0) hb in
+    let hb3 : b3 ≡ (((w / 256) / 256) / 256) % 256 = ap (λ l. get_or l 3 0) hb in
+    let hc0 : c0 ≡ (w / 16) % 256 = ap (λ l. get_or l 0 0) hc in
+    let hc1 : c1 ≡ ((w / 16) / 256) % 256 = ap (λ l. get_or l 1 0) hc in
+    let hc2 : c2 ≡ (((w / 16) / 256) / 256) % 256 = ap (λ l. get_or l 2 0) hc in
+    let hc3 : c3 ≡ ((((w / 16) / 256) / 256) / 256) % 256 = ap (λ l. get_or l 3 0) hc in
+    (grind (auto, bit_laws, hb0, hc0),
+     grind (auto, bit_laws, hb1, hc1),
+     grind (auto, bit_laws, hb2, hc2),
+     grind (auto, bit_laws, hb3, hc3))
+
+shr4_vec : (v : List ℕ) → length v ≡ 16 → ((i : ℕ) → i < 16 → get_or v i 0 < 2 ^ 8)
+    → (bytes : List ℕ) → length bytes ≡ 16 → ((i : ℕ) → i < 16 → get_or bytes i 0 < 2 ^ 8)
+    → (w : List ℕ) → length w ≡ 4
+    → ((i : ℕ) → i < 4 → take 4 (drop (4 * i) v) ≡ little_endian 4 (get_or w i 0))
+    → ((i : ℕ) → i < 4 → take 4 (drop (4 * i) bytes) ≡ little_endian 4 (get_or (zip_with (λ x y. x / 2 ^ (y % 32)) w (replicate 4 4)) i 0))
+    → zip_with bit_and bytes (replicate 16 15) ≡ map (λ x. x / 16) v
+unfolding replicate zip_with
+shr4_vec =
+    as_list16 _ λ b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 b10 b11 b12 b13 b14 b15
+        _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _.
+      as_list16 _ λ c0 c1 c2 c3 c4 c5 c6 c7 c8 c9 c10 c11 c12 c13 c14 c15
+          _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _.
+        as_list4 _ λ w0 w1 w2 w3 hv hb.
+          let p0 = u32_shr4_chunk w0 b0 b1 b2 b3 c0 c1 c2 c3 (hv 0 omega) (hb 0 omega) in
+          let p1 = u32_shr4_chunk w1 b4 b5 b6 b7 c4 c5 c6 c7 (hv 1 omega) (hb 1 omega) in
+          let p2 = u32_shr4_chunk w2 b8 b9 b10 b11 c8 c9 c10 c11 (hv 2 omega) (hb 2 omega) in
+          let p3 = u32_shr4_chunk w3 b12 b13 b14 b15 c12 c13 c14 c15 (hv 3 omega) (hb 3 omega) in
+          rw (p0.0, p0.1, p0.2, p0.3, p1.0, p1.1, p1.2, p1.3, p2.0, p2.1, p2.2, p2.3, p3.0, p3.1, p3.2, p3.3) refl
+
+pub aes_gcm-simd_shr4_u8-returns {𝓁} : aes_gcm-simd_shr4_u8-returns-goal {𝓁}
+aes_gcm-simd_shr4_u8-returns known =
+    let hb : (i : ℕ) → i < 4 → take 4 (drop (4 * i) known.to_le_bytes.result) ≡ little_endian 4 (get_or (zip_with (λ x y. x / 2 ^ (y % 32)) known.from_le_bytes-w.result (replicate 4 4)) i 0) =
+        λ i hi. rw (known.shr-shifted.ensures.value, known.splat.ensures.value) at (known.to_le_bytes.ensures.value i hi) in
+    rw (known.bitand.ensures.value, known.splat-2.ensures.value)
+      (shr4_vec known.args.v known.ranges.v-length known.ranges.v-lanes
+        known.to_le_bytes.result known.to_le_bytes.range-length known.to_le_bytes.range-lanes
+        known.from_le_bytes-w.result known.from_le_bytes-w.range-length
+        known.from_le_bytes-w.ensures.value hb)
+
+hamburg_sub_lin_vec : (s : List ℕ) → length s ≡ 16 → ((i : ℕ) → i < 16 → get_or s i 0 < 2 ^ 8)
+    → let lo_mask = replicate 16 15 in
+      let t = zip_with bit_xor
+          (map (λ idx. get_or aes_gcm-HMB_IPT_LO-value idx 0) (zip_with bit_and s lo_mask))
+          (map (λ idx. get_or aes_gcm-HMB_IPT_HI-value idx 0) (map (λ x. x / 16) s)) in
+      let k = zip_with bit_and t lo_mask in
+      let i = map (λ x. x / 16) t in
+      let j = zip_with bit_xor i k in
+      let ak = map (λ idx. get_or aes_gcm-HMB_INVA-value idx 0) k in
+      let iak = zip_with bit_xor (map (λ idx. get_or aes_gcm-HMB_INV-value idx 0) i) ak in
+      let jak = zip_with bit_xor (map (λ idx. get_or aes_gcm-HMB_INV-value idx 0) j) ak in
+      let u = zip_with bit_xor (map (λ idx. get_or aes_gcm-HMB_INV-value idx 0) iak) j in
+      let v = zip_with bit_xor (map (λ idx. get_or aes_gcm-HMB_INV-value idx 0) jak) i in
+      zip_with bit_xor
+          (map (λ idx. get_or aes_gcm-HMB_SBOU-value idx 0) u)
+          (map (λ idx. get_or aes_gcm-HMB_SBOT-value idx 0) v)
+      ≡ map (λ b. bit_xor (aes_sbox_at b) 0x63) s
+unfolding replicate zip_with
+hamburg_sub_lin_vec =
+    as_list16 _
+      λ b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 b10 b11 b12 b13 b14 b15
+        h0 h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15.
+        rw (
+          hamburg_sbox_eq b0 h0, hamburg_sbox_eq b1 h1, hamburg_sbox_eq b2 h2, hamburg_sbox_eq b3 h3,
+          hamburg_sbox_eq b4 h4, hamburg_sbox_eq b5 h5, hamburg_sbox_eq b6 h6, hamburg_sbox_eq b7 h7,
+          hamburg_sbox_eq b8 h8, hamburg_sbox_eq b9 h9, hamburg_sbox_eq b10 h10, hamburg_sbox_eq b11 h11,
+          hamburg_sbox_eq b12 h12, hamburg_sbox_eq b13 h13, hamburg_sbox_eq b14 h14, hamburg_sbox_eq b15 h15)
+          refl
+
+pub aes_gcm-hamburg_sub_lin-returns {𝓁} : aes_gcm-hamburg_sub_lin-returns-goal {𝓁}
+aes_gcm-hamburg_sub_lin-returns known =
+    rw (
+      known.bitxor.ensures.value,
+      known.swizzle_dyn-7.ensures.value,
+      known.swizzle_dyn-8.ensures.value,
+      known.from_array-sbot.ensures.value,
+      known.from_array-sbou.ensures.value,
+      known.bitxor-v.ensures.value,
+      known.swizzle_dyn-6.ensures.value,
+      known.bitxor-u.ensures.value,
+      known.swizzle_dyn-5.ensures.value,
+      known.bitxor-jak.ensures.value,
+      known.swizzle_dyn-4.ensures.value,
+      known.bitxor-iak.ensures.value,
+      known.swizzle_dyn-3.ensures.value,
+      known.from_array-inv.ensures.value,
+      known.swizzle_dyn-ak.ensures.value,
+      known.from_array-inva.ensures.value,
+      known.bitxor-j.ensures.value,
+      known.simd_shr4_u8-i.ensures.value,
+      known.bitand-k.ensures.value,
+      known.bitxor-t.ensures.value,
+      known.swizzle_dyn-2.ensures.value,
+      known.swizzle_dyn.ensures.value,
+      known.from_array-ipt_hi.ensures.value,
+      known.from_array-ipt_lo.ensures.value,
+      known.simd_shr4_u8.ensures.value,
+      known.bitand.ensures.value,
+      known.splat-lo_mask.ensures.value)
+      (hamburg_sub_lin_vec known.args.s known.ranges.s-length known.ranges.s-lanes)
+
+abbrev simd_xtime_byte : ℕ → ℕ
+simd_xtime_byte d =
+    bit_xor ((d + d) % 2 ^ 8) (cond (ltb_ℤ (signed 8 d) (pos 0)) 0x1b 0)
+
+simd_xtime_refl : all_below 256 (λ b. eqb (simd_xtime_byte b) (aes_xtime b)) ≡ true
+unfolding all_below
+simd_xtime_refl = refl
+
+simd_xtime_eq : (b : ℕ) → b < 256 → simd_xtime_byte b ≡ aes_xtime b
+simd_xtime_eq b hb = eqb_true _ _ (all_below_sound 256 _ simd_xtime_refl b hb)
+
+simd_xtime_vec : (d : List ℕ) → length d ≡ 16 → ((i : ℕ) → i < 16 → get_or d i 0 < 2 ^ 8)
+    → let mask = zip_with ltb_ℤ (map (signed 8) d) (replicate 16 (pos 0)) in
+      let red = select_lanes mask (replicate 16 0x1b) (replicate 16 0) in
+      zip_with bit_xor (zip_with (λ x y. (x + y) % 2 ^ 8) d d) red ≡ map aes_xtime d
+unfolding replicate select_lanes zip_with
+simd_xtime_vec =
+    as_list16 _
+      λ b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 b10 b11 b12 b13 b14 b15
+        h0 h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15.
+        rw (
+          simd_xtime_eq b0 h0, simd_xtime_eq b1 h1, simd_xtime_eq b2 h2, simd_xtime_eq b3 h3,
+          simd_xtime_eq b4 h4, simd_xtime_eq b5 h5, simd_xtime_eq b6 h6, simd_xtime_eq b7 h7,
+          simd_xtime_eq b8 h8, simd_xtime_eq b9 h9, simd_xtime_eq b10 h10, simd_xtime_eq b11 h11,
+          simd_xtime_eq b12 h12, simd_xtime_eq b13 h13, simd_xtime_eq b14 h14, simd_xtime_eq b15 h15)
+          refl
+
+pub aes_gcm-simd_xtime-returns {𝓁} : aes_gcm-simd_xtime-returns-goal {𝓁}
+aes_gcm-simd_xtime-returns known =
+    rw (
+      known.bitxor.ensures.value,
+      known.add.ensures.value,
+      known.select-red.ensures.value,
+      known.splat-3.ensures.value,
+      known.splat-2.ensures.value,
+      known.simd_lt-neg.ensures.value,
+      known.splat.ensures.value,
+      known.cast_signed.ensures.lanes)
+      (simd_xtime_vec known.args.d known.ranges.d-length known.ranges.d-lanes)
+
+xor_c_cancel : (a b c : ℕ) → bit_xor (bit_xor a c) (bit_xor b c) ≡ bit_xor a b
+xor_c_cancel a b c =
+    bit_xor_assoc a c (bit_xor b c)
+    ∙ ap (bit_xor a) (bit_xor_left_comm c b c ∙ ap (bit_xor b) (bit_xor_self c) ∙ bit_xor-zero b)
+
+xor_bytes_const_cancel : (n c : ℕ) (a b : List ℕ) → length a ≡ n → length b ≡ n
+    → specs.xor_bytes_list (specs.xor_bytes_list a (replicate n c)) (specs.xor_bytes_list b (replicate n c))
+      ≡ specs.xor_bytes_list a b
+unfolding replicate
+xor_bytes_const_cancel zero _ [] [] _ _ = refl
+xor_bytes_const_cancel zero _ (_ ∷ _) _ h _ = absurd (omega only h)
+xor_bytes_const_cancel zero _ _ (_ ∷ _) _ h = absurd (omega only h)
+xor_bytes_const_cancel (suc _) _ [] _ h _ = absurd (omega only h)
+xor_bytes_const_cancel (suc _) _ _ [] _ h = absurd (omega only h)
+xor_bytes_const_cancel (suc n) c (x ∷ xs) (y ∷ ys) ha hb =
+    ap (λ t. t ∷ specs.xor_bytes_list (specs.xor_bytes_list xs (replicate n c)) (specs.xor_bytes_list ys (replicate n c)))
+      (xor_c_cancel x y c)
+    ∙ ap (λ t. bit_xor x y ∷ t) (xor_bytes_const_cancel n c xs ys (omega only ha) (omega only hb))
+
+xor4_cancel0 : (a0 a1 a2 a3 : ℕ)
+    → bit_xor a0 (bit_xor (bit_xor (bit_xor a0 a1) a2) a3) ≡ bit_xor (bit_xor a1 a2) a3
+xor4_cancel0 a0 a1 a2 a3 =
+    sym (bit_xor_assoc a0 (bit_xor (bit_xor a0 a1) a2) a3)
+    ∙ ap (λ t. bit_xor t a3)
+        (sym (bit_xor_assoc a0 (bit_xor a0 a1) a2)
+         ∙ ap (λ t. bit_xor t a2) (sym (bit_xor_assoc a0 a0 a1) ∙ ap (λ t. bit_xor t a1) (bit_xor_self a0) ∙ zero-bit_xor a1))
+
+xor4_cancel1 : (a0 a1 a2 a3 : ℕ)
+    → bit_xor a1 (bit_xor (bit_xor (bit_xor a0 a1) a2) a3) ≡ bit_xor (bit_xor a2 a3) a0
+xor4_cancel1 a0 a1 a2 a3 =
+    let h1 : bit_xor a1 (bit_xor a0 a1) ≡ a0 =
+        bit_xor_comm a1 (bit_xor a0 a1) ∙ bit_xor_assoc a0 a1 a1 ∙ ap (bit_xor a0) (bit_xor_self a1) ∙ bit_xor-zero a0 in
+    sym (bit_xor_assoc a1 (bit_xor (bit_xor a0 a1) a2) a3)
+    ∙ ap (λ t. bit_xor t a3) (sym (bit_xor_assoc a1 (bit_xor a0 a1) a2) ∙ ap (λ t. bit_xor t a2) h1)
+    ∙ bit_xor_assoc a0 a2 a3 ∙ bit_xor_comm a0 (bit_xor a2 a3)
+
+xor4_cancel2 : (a0 a1 a2 a3 : ℕ)
+    → bit_xor a2 (bit_xor (bit_xor (bit_xor a0 a1) a2) a3) ≡ bit_xor (bit_xor a3 a0) a1
+xor4_cancel2 a0 a1 a2 a3 =
+    let h1 : bit_xor a2 (bit_xor (bit_xor a0 a1) a2) ≡ bit_xor a0 a1 =
+        bit_xor_comm a2 (bit_xor (bit_xor a0 a1) a2)
+        ∙ bit_xor_assoc (bit_xor a0 a1) a2 a2
+        ∙ ap (bit_xor (bit_xor a0 a1)) (bit_xor_self a2)
+        ∙ bit_xor-zero (bit_xor a0 a1) in
+    sym (bit_xor_assoc a2 (bit_xor (bit_xor a0 a1) a2) a3)
+    ∙ ap (λ t. bit_xor t a3) h1
+    ∙ bit_xor_comm (bit_xor a0 a1) a3
+    ∙ sym (bit_xor_assoc a3 a0 a1)
+
+xor4_cancel3 : (a0 a1 a2 a3 : ℕ)
+    → bit_xor a3 (bit_xor (bit_xor (bit_xor a0 a1) a2) a3) ≡ bit_xor (bit_xor a0 a1) a2
+xor4_cancel3 a0 a1 a2 a3 =
+    bit_xor_comm a3 (bit_xor (bit_xor (bit_xor a0 a1) a2) a3)
+    ∙ bit_xor_assoc (bit_xor (bit_xor a0 a1) a2) a3 a3
+    ∙ ap (bit_xor (bit_xor (bit_xor a0 a1) a2)) (bit_xor_self a3)
+    ∙ bit_xor-zero (bit_xor (bit_xor a0 a1) a2)
+
+xor_pull_c : (x r1 r2 r3 c : ℕ)
+    → bit_xor (bit_xor x (bit_xor r1 c)) (bit_xor r2 r3)
+      ≡ bit_xor (bit_xor (bit_xor (bit_xor r1 r2) r3) x) c
+xor_pull_c x r1 r2 r3 c =
+    ap (λ t. bit_xor t (bit_xor r2 r3)) (sym (bit_xor_assoc x r1 c))
+    ∙ bit_xor_assoc (bit_xor x r1) c (bit_xor r2 r3)
+    ∙ ap (bit_xor (bit_xor x r1)) (bit_xor_comm c (bit_xor r2 r3))
+    ∙ sym (bit_xor_assoc (bit_xor x r1) (bit_xor r2 r3) c)
+    ∙ ap (λ t. bit_xor t c)
+        (bit_xor_assoc x r1 (bit_xor r2 r3)
+         ∙ bit_xor_comm x (bit_xor r1 (bit_xor r2 r3))
+         ∙ ap (λ t. bit_xor t x) (sym (bit_xor_assoc r1 r2 r3)))
+
+mix_c63_lane0 : (a0 a1 a2 a3 : ℕ)
+    → bit_xor (bit_xor (aes_xtime (bit_xor (bit_xor a0 0x63) (bit_xor a1 0x63))) (bit_xor a1 0x63))
+              (bit_xor (bit_xor a2 0x63) (bit_xor a3 0x63))
+      ≡ bit_xor (bit_xor (bit_xor a0 (bit_xor (bit_xor (bit_xor a0 a1) a2) a3)) (aes_xtime (bit_xor a0 a1))) 0x63
+mix_c63_lane0 a0 a1 a2 a3 =
+    ap (λ t. bit_xor (bit_xor (aes_xtime t) (bit_xor a1 0x63)) (bit_xor (bit_xor a2 0x63) (bit_xor a3 0x63)))
+      (xor_c_cancel a0 a1 0x63)
+    ∙ ap (bit_xor (bit_xor (aes_xtime (bit_xor a0 a1)) (bit_xor a1 0x63))) (xor_c_cancel a2 a3 0x63)
+    ∙ xor_pull_c (aes_xtime (bit_xor a0 a1)) a1 a2 a3 0x63
+    ∙ ap (λ t. bit_xor (bit_xor t (aes_xtime (bit_xor a0 a1))) 0x63) (sym (xor4_cancel0 a0 a1 a2 a3))
+
+mix_c63_lane1 : (a0 a1 a2 a3 : ℕ)
+    → bit_xor (bit_xor (aes_xtime (bit_xor (bit_xor a1 0x63) (bit_xor a2 0x63))) (bit_xor a2 0x63))
+              (bit_xor (bit_xor a3 0x63) (bit_xor a0 0x63))
+      ≡ bit_xor (bit_xor (bit_xor a1 (bit_xor (bit_xor (bit_xor a0 a1) a2) a3)) (aes_xtime (bit_xor a1 a2))) 0x63
+mix_c63_lane1 a0 a1 a2 a3 =
+    ap (λ t. bit_xor (bit_xor (aes_xtime t) (bit_xor a2 0x63)) (bit_xor (bit_xor a3 0x63) (bit_xor a0 0x63)))
+      (xor_c_cancel a1 a2 0x63)
+    ∙ ap (bit_xor (bit_xor (aes_xtime (bit_xor a1 a2)) (bit_xor a2 0x63))) (xor_c_cancel a3 a0 0x63)
+    ∙ xor_pull_c (aes_xtime (bit_xor a1 a2)) a2 a3 a0 0x63
+    ∙ ap (λ t. bit_xor (bit_xor t (aes_xtime (bit_xor a1 a2))) 0x63) (sym (xor4_cancel1 a0 a1 a2 a3))
+
+mix_c63_lane2 : (a0 a1 a2 a3 : ℕ)
+    → bit_xor (bit_xor (aes_xtime (bit_xor (bit_xor a2 0x63) (bit_xor a3 0x63))) (bit_xor a3 0x63))
+              (bit_xor (bit_xor a0 0x63) (bit_xor a1 0x63))
+      ≡ bit_xor (bit_xor (bit_xor a2 (bit_xor (bit_xor (bit_xor a0 a1) a2) a3)) (aes_xtime (bit_xor a2 a3))) 0x63
+mix_c63_lane2 a0 a1 a2 a3 =
+    ap (λ t. bit_xor (bit_xor (aes_xtime t) (bit_xor a3 0x63)) (bit_xor (bit_xor a0 0x63) (bit_xor a1 0x63)))
+      (xor_c_cancel a2 a3 0x63)
+    ∙ ap (bit_xor (bit_xor (aes_xtime (bit_xor a2 a3)) (bit_xor a3 0x63))) (xor_c_cancel a0 a1 0x63)
+    ∙ xor_pull_c (aes_xtime (bit_xor a2 a3)) a3 a0 a1 0x63
+    ∙ ap (λ t. bit_xor (bit_xor t (aes_xtime (bit_xor a2 a3))) 0x63) (sym (xor4_cancel2 a0 a1 a2 a3))
+
+mix_c63_lane3 : (a0 a1 a2 a3 : ℕ)
+    → bit_xor (bit_xor (aes_xtime (bit_xor (bit_xor a3 0x63) (bit_xor a0 0x63))) (bit_xor a0 0x63))
+              (bit_xor (bit_xor a1 0x63) (bit_xor a2 0x63))
+      ≡ bit_xor (bit_xor (bit_xor a3 (bit_xor (bit_xor (bit_xor a0 a1) a2) a3)) (aes_xtime (bit_xor a3 a0))) 0x63
+mix_c63_lane3 a0 a1 a2 a3 =
+    ap (λ t. bit_xor (bit_xor (aes_xtime t) (bit_xor a0 0x63)) (bit_xor (bit_xor a1 0x63) (bit_xor a2 0x63)))
+      (xor_c_cancel a3 a0 0x63)
+    ∙ ap (bit_xor (bit_xor (aes_xtime (bit_xor a3 a0)) (bit_xor a0 0x63))) (xor_c_cancel a1 a2 0x63)
+    ∙ xor_pull_c (aes_xtime (bit_xor a3 a0)) a0 a1 a2 0x63
+    ∙ ap (λ t. bit_xor (bit_xor t (aes_xtime (bit_xor a3 a0))) 0x63) (sym (xor4_cancel3 a0 a1 a2 a3))
+
+vpaes_sub_sr_mc_c63_vec : (s : List ℕ) → length s ≡ 16 → ((i : ℕ) → i < 16 → get_or s i 0 < 2 ^ 8)
+    → let sub = map (λ b. bit_xor (aes_sbox_at b) 0x63) s in
+      let u = map (λ i. get_or sub i 0) aes_gcm-VPAES_SHIFT_ROWS-value in
+      let r1 = map (λ i. get_or sub i 0) aes_gcm-VPAES_SR_ROT1-value in
+      let t = zip_with bit_xor u r1 in
+      let r2t = map (λ i. get_or t i 0) aes_gcm-VPAES_ROT2-value in
+      zip_with bit_xor (zip_with bit_xor (map aes_xtime t) r1) r2t
+      ≡ specs.xor_bytes_list (aes_mix_columns (aes_sub_shift s)) (replicate 16 0x63)
+unfolding replicate zip_with
+vpaes_sub_sr_mc_c63_vec =
+    as_list16 _
+      λ b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 b10 b11 b12 b13 b14 b15
+        _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _.
+        let s0 = aes_sbox_at b0 in let s1 = aes_sbox_at b1 in let s2 = aes_sbox_at b2 in let s3 = aes_sbox_at b3 in
+        let s4 = aes_sbox_at b4 in let s5 = aes_sbox_at b5 in let s6 = aes_sbox_at b6 in let s7 = aes_sbox_at b7 in
+        let s8 = aes_sbox_at b8 in let s9 = aes_sbox_at b9 in let s10 = aes_sbox_at b10 in let s11 = aes_sbox_at b11 in
+        let s12 = aes_sbox_at b12 in let s13 = aes_sbox_at b13 in let s14 = aes_sbox_at b14 in let s15 = aes_sbox_at b15 in
+        rw (
+          mix_c63_lane0 s0 s5 s10 s15, mix_c63_lane1 s0 s5 s10 s15,
+          mix_c63_lane2 s0 s5 s10 s15, mix_c63_lane3 s0 s5 s10 s15,
+          mix_c63_lane0 s4 s9 s14 s3, mix_c63_lane1 s4 s9 s14 s3,
+          mix_c63_lane2 s4 s9 s14 s3, mix_c63_lane3 s4 s9 s14 s3,
+          mix_c63_lane0 s8 s13 s2 s7, mix_c63_lane1 s8 s13 s2 s7,
+          mix_c63_lane2 s8 s13 s2 s7, mix_c63_lane3 s8 s13 s2 s7,
+          mix_c63_lane0 s12 s1 s6 s11, mix_c63_lane1 s12 s1 s6 s11,
+          mix_c63_lane2 s12 s1 s6 s11, mix_c63_lane3 s12 s1 s6 s11)
+          refl
+
+pub aes_gcm-vpaes_sub_sr_mc_c63-returns {𝓁} : aes_gcm-vpaes_sub_sr_mc_c63-returns-goal {𝓁}
+aes_gcm-vpaes_sub_sr_mc_c63-returns known =
+    rw (
+      known.bitxor-2.ensures.value,
+      known.bitxor.ensures.value,
+      known.simd_xtime.ensures.value,
+      known.swizzle_dyn-r2t.ensures.value,
+      known.from_array-3.ensures.value,
+      known.bitxor-t.ensures.value,
+      known.swizzle_dyn-r1.ensures.value,
+      known.from_array-2.ensures.value,
+      known.swizzle_dyn-u.ensures.value,
+      known.from_array.ensures.value,
+      known.hamburg_sub_lin-sub.ensures.value)
+      (vpaes_sub_sr_mc_c63_vec known.args.s known.ranges.s-length known.ranges.s-lanes)
+
+vpaes_sub_sr_c63_vec : (s : List ℕ) → length s ≡ 16 → ((i : ℕ) → i < 16 → get_or s i 0 < 2 ^ 8)
+    → let sub = map (λ b. bit_xor (aes_sbox_at b) 0x63) s in
+      map (λ i. get_or sub i 0) aes_gcm-VPAES_SHIFT_ROWS-value
+      ≡ specs.xor_bytes_list (aes_sub_shift s) (replicate 16 0x63)
+unfolding replicate
+vpaes_sub_sr_c63_vec =
+    as_list16 _
+      λ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+        _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _.
+        refl
+
+pub aes_gcm-vpaes_sub_sr_c63-returns {𝓁} : aes_gcm-vpaes_sub_sr_c63-returns-goal {𝓁}
+aes_gcm-vpaes_sub_sr_c63-returns known =
+    rw (
+      known.swizzle_dyn.ensures.value,
+      known.from_array.ensures.value,
+      known.hamburg_sub_lin.ensures.value)
+      (vpaes_sub_sr_c63_vec known.args.s known.ranges.s-length known.ranges.s-lanes)
+
+pub aes_gcm-vpaes_round_c63-returns {𝓁} : aes_gcm-vpaes_round_c63-returns-goal {𝓁}
+aes_gcm-vpaes_round_c63-returns known rk hrklen hrkc =
+    known.simd_xor16.ensures.value
+    ∙ ap (λ t. specs.xor_bytes_list t known.args.rk_c63) known.vpaes_sub_sr_mc_c63.ensures.value
+    ∙ ap (specs.xor_bytes_list (specs.xor_bytes_list (aes_mix_columns (aes_sub_shift known.args.s)) (replicate 16 0x63))) hrkc
+    ∙ xor_bytes_const_cancel 16 0x63 (aes_mix_columns (aes_sub_shift known.args.s)) rk refl hrklen
+
+pub aes_gcm-vpaes_final_round_c63-returns {𝓁} : aes_gcm-vpaes_final_round_c63-returns-goal {𝓁}
+aes_gcm-vpaes_final_round_c63-returns known rk hrklen hrkc =
+    known.simd_xor16.ensures.value
+    ∙ ap (λ t. specs.xor_bytes_list t known.args.rk_c63) known.vpaes_sub_sr_c63.ensures.value
+    ∙ ap (specs.xor_bytes_list (specs.xor_bytes_list (aes_sub_shift known.args.s) (replicate 16 0x63))) hrkc
+    ∙ xor_bytes_const_cancel 16 0x63 (aes_sub_shift known.args.s) rk refl hrklen
+
+aes_rounds_unroll : (rks : List (List ℕ)) (s0 : List ℕ)
+    → specs.aes_rounds rks s0 1 9
+      ≡ let r : List ℕ → ℕ → List ℕ = λ st k. specs.xor_bytes_list (aes_mix_columns (aes_sub_shift st)) (get_or rks k []) in
+        r (r (r (r (r (r (r (r (r s0 1) 2) 3) 4) 5) 6) 7) 8) 9
+aes_rounds_unroll rks s0 =
+    let r : List ℕ → ℕ → List ℕ = λ st k. specs.xor_bytes_list (aes_mix_columns (aes_sub_shift st)) (get_or rks k []) in
+    aes_rounds_step rks s0 1 8
+    ∙ aes_rounds_step rks (r s0 1) 2 7
+    ∙ aes_rounds_step rks (r (r s0 1) 2) 3 6
+    ∙ aes_rounds_step rks (r (r (r s0 1) 2) 3) 4 5
+    ∙ aes_rounds_step rks (r (r (r (r s0 1) 2) 3) 4) 5 4
+    ∙ aes_rounds_step rks (r (r (r (r (r s0 1) 2) 3) 4) 5) 6 3
+    ∙ aes_rounds_step rks (r (r (r (r (r (r s0 1) 2) 3) 4) 5) 6) 7 2
+    ∙ aes_rounds_step rks (r (r (r (r (r (r (r s0 1) 2) 3) 4) 5) 6) 7) 8 1
+    ∙ aes_rounds_step rks (r (r (r (r (r (r (r (r s0 1) 2) 3) 4) 5) 6) 7) 8) 9 0
+    ∙ aes_rounds_zero rks (r (r (r (r (r (r (r (r (r s0 1) 2) 3) 4) 5) 6) 7) 8) 9) 10
+
+pub aes_gcm-aes128_encrypt_block-returns {𝓁} : aes_gcm-aes128_encrypt_block-returns-goal {𝓁}
+unfolding aes128_block_spec
+aes_gcm-aes128_encrypt_block-returns known =
+    let rks = known.args.rk.now in
+    let k0 = sym (get_or_some [] rks 0 _ known.element-rk.is) in
+    let k1 = sym (get_or_some [] rks 1 _ known.element-rk-2.is) in
+    let k2 = sym (get_or_some [] rks 2 _ known.element-rk-3.is) in
+    let k3 = sym (get_or_some [] rks 3 _ known.element-rk-4.is) in
+    let k4 = sym (get_or_some [] rks 4 _ known.element-rk-5.is) in
+    let k5 = sym (get_or_some [] rks 5 _ known.element-rk-6.is) in
+    let k6 = sym (get_or_some [] rks 6 _ known.element-rk-7.is) in
+    let k7 = sym (get_or_some [] rks 7 _ known.element-rk-8.is) in
+    let k8 = sym (get_or_some [] rks 8 _ known.element-rk-9.is) in
+    let k9 = sym (get_or_some [] rks 9 _ known.element-rk-10.is) in
+    let k10 = sym (get_or_some [] rks 10 _ known.element-rk-11.is) in
+    let c63 = known.splat-c63.ensures.value in
+    let r1 = known.vpaes_round_c63-s1.ensures.value known.from_array-3.result known.from_array-3.range-length (rw c63 at known.simd_xor16.ensures.value) in
+    let r2 = known.vpaes_round_c63-s2.ensures.value known.from_array-4.result known.from_array-4.range-length (rw c63 at known.simd_xor16-2.ensures.value) in
+    let r3 = known.vpaes_round_c63-s3.ensures.value known.from_array-5.result known.from_array-5.range-length (rw c63 at known.simd_xor16-3.ensures.value) in
+    let r4 = known.vpaes_round_c63-s4.ensures.value known.from_array-6.result known.from_array-6.range-length (rw c63 at known.simd_xor16-4.ensures.value) in
+    let r5 = known.vpaes_round_c63-s5.ensures.value known.from_array-7.result known.from_array-7.range-length (rw c63 at known.simd_xor16-5.ensures.value) in
+    let r6 = known.vpaes_round_c63-s6.ensures.value known.from_array-8.result known.from_array-8.range-length (rw c63 at known.simd_xor16-6.ensures.value) in
+    let r7 = known.vpaes_round_c63-s7.ensures.value known.from_array-9.result known.from_array-9.range-length (rw c63 at known.simd_xor16-7.ensures.value) in
+    let r8 = known.vpaes_round_c63-s8.ensures.value known.from_array-10.result known.from_array-10.range-length (rw c63 at known.simd_xor16-8.ensures.value) in
+    let r9 = known.vpaes_round_c63-s9.ensures.value known.from_array-11.result known.from_array-11.range-length (rw c63 at known.simd_xor16-9.ensures.value) in
+    let r10 = known.vpaes_final_round_c63.ensures.value known.from_array-12.result known.from_array-12.range-length (rw c63 at known.simd_xor16-10.ensures.value) in
+    let hu = aes_rounds_unroll rks (specs.xor_bytes_list known.args.block.now (get_or rks 0 [])) in
+    rw (
+      known.to_array.ensures.value,
+      r10, r9, r8, r7, r6, r5, r4, r3, r2, r1,
+      known.simd_xor16-s0.ensures.value,
+      known.from_array-12.ensures.value,
+      known.from_array-11.ensures.value,
+      known.from_array-10.ensures.value,
+      known.from_array-9.ensures.value,
+      known.from_array-8.ensures.value,
+      known.from_array-7.ensures.value,
+      known.from_array-6.ensures.value,
+      known.from_array-5.ensures.value,
+      known.from_array-4.ensures.value,
+      known.from_array-3.ensures.value,
+      known.from_array-2.ensures.value,
+      known.from_array.ensures.value,
+      k0, k1, k2, k3, k4, k5, k6, k7, k8, k9, k10, hu)
+      refl
+
+pub aes_gcm-aes128_encrypt_2blocks-returns {𝓁} : aes_gcm-aes128_encrypt_2blocks-returns-goal {𝓁}
+unfolding aes128_block_spec
+aes_gcm-aes128_encrypt_2blocks-returns known =
+    let rks = known.args.rk.now in
+    let k0 = sym (get_or_some [] rks 0 _ known.element-rk.is) in
+    let k1 = sym (get_or_some [] rks 1 _ known.element-rk-2.is) in
+    let k2 = sym (get_or_some [] rks 2 _ known.element-rk-3.is) in
+    let k3 = sym (get_or_some [] rks 3 _ known.element-rk-4.is) in
+    let k4 = sym (get_or_some [] rks 4 _ known.element-rk-5.is) in
+    let k5 = sym (get_or_some [] rks 5 _ known.element-rk-6.is) in
+    let k6 = sym (get_or_some [] rks 6 _ known.element-rk-7.is) in
+    let k7 = sym (get_or_some [] rks 7 _ known.element-rk-8.is) in
+    let k8 = sym (get_or_some [] rks 8 _ known.element-rk-9.is) in
+    let k9 = sym (get_or_some [] rks 9 _ known.element-rk-10.is) in
+    let k10 = sym (get_or_some [] rks 10 _ known.element-rk-11.is) in
+    let c63 = known.splat-c63.ensures.value in
+    let kc1 = rw c63 at known.simd_xor16-k1.ensures.value in
+    let kc2 = rw c63 at known.simd_xor16-k2.ensures.value in
+    let kc3 = rw c63 at known.simd_xor16-k3.ensures.value in
+    let kc4 = rw c63 at known.simd_xor16-k4.ensures.value in
+    let kc5 = rw c63 at known.simd_xor16-k5.ensures.value in
+    let kc6 = rw c63 at known.simd_xor16-k6.ensures.value in
+    let kc7 = rw c63 at known.simd_xor16-k7.ensures.value in
+    let kc8 = rw c63 at known.simd_xor16-k8.ensures.value in
+    let kc9 = rw c63 at known.simd_xor16-k9.ensures.value in
+    let kc10 = rw c63 at known.simd_xor16-k10.ensures.value in
+    let a1 = known.vpaes_round_c63-a1.ensures.value known.from_array-3.result known.from_array-3.range-length kc1 in
+    let a2 = known.vpaes_round_c63-a2.ensures.value known.from_array-4.result known.from_array-4.range-length kc2 in
+    let a3 = known.vpaes_round_c63-a3.ensures.value known.from_array-5.result known.from_array-5.range-length kc3 in
+    let a4 = known.vpaes_round_c63-a4.ensures.value known.from_array-6.result known.from_array-6.range-length kc4 in
+    let a5 = known.vpaes_round_c63-a5.ensures.value known.from_array-7.result known.from_array-7.range-length kc5 in
+    let a6 = known.vpaes_round_c63-a6.ensures.value known.from_array-8.result known.from_array-8.range-length kc6 in
+    let a7 = known.vpaes_round_c63-a7.ensures.value known.from_array-9.result known.from_array-9.range-length kc7 in
+    let a8 = known.vpaes_round_c63-a8.ensures.value known.from_array-10.result known.from_array-10.range-length kc8 in
+    let a9 = known.vpaes_round_c63-a9.ensures.value known.from_array-11.result known.from_array-11.range-length kc9 in
+    let a10 = known.vpaes_final_round_c63.ensures.value known.from_array-12.result known.from_array-12.range-length kc10 in
+    let c1 = known.vpaes_round_c63-c1.ensures.value known.from_array-3.result known.from_array-3.range-length kc1 in
+    let c2 = known.vpaes_round_c63-c2.ensures.value known.from_array-4.result known.from_array-4.range-length kc2 in
+    let c3 = known.vpaes_round_c63-c3.ensures.value known.from_array-5.result known.from_array-5.range-length kc3 in
+    let c4 = known.vpaes_round_c63-c4.ensures.value known.from_array-6.result known.from_array-6.range-length kc4 in
+    let c5 = known.vpaes_round_c63-c5.ensures.value known.from_array-7.result known.from_array-7.range-length kc5 in
+    let c6 = known.vpaes_round_c63-c6.ensures.value known.from_array-8.result known.from_array-8.range-length kc6 in
+    let c7 = known.vpaes_round_c63-c7.ensures.value known.from_array-9.result known.from_array-9.range-length kc7 in
+    let c8 = known.vpaes_round_c63-c8.ensures.value known.from_array-10.result known.from_array-10.range-length kc8 in
+    let c9 = known.vpaes_round_c63-c9.ensures.value known.from_array-11.result known.from_array-11.range-length kc9 in
+    let c10 = known.vpaes_final_round_c63-2.ensures.value known.from_array-12.result known.from_array-12.range-length kc10 in
+    let hu0 = aes_rounds_unroll rks (specs.xor_bytes_list known.args.b0.now (get_or rks 0 [])) in
+    let hu1 = aes_rounds_unroll rks (specs.xor_bytes_list known.args.b1.now (get_or rks 0 [])) in
+    (rw (
+      known.to_array.ensures.value,
+      a10, a9, a8, a7, a6, a5, a4, a3, a2, a1,
+      known.simd_xor16-a0.ensures.value,
+      known.from_array-12.ensures.value,
+      known.from_array-11.ensures.value,
+      known.from_array-10.ensures.value,
+      known.from_array-9.ensures.value,
+      known.from_array-8.ensures.value,
+      known.from_array-7.ensures.value,
+      known.from_array-6.ensures.value,
+      known.from_array-5.ensures.value,
+      known.from_array-4.ensures.value,
+      known.from_array-3.ensures.value,
+      known.from_array-k0.ensures.value,
+      known.from_array.ensures.value,
+      k0, k1, k2, k3, k4, k5, k6, k7, k8, k9, k10, hu0)
+      refl,
+     rw (
+      known.to_array-2.ensures.value,
+      c10, c9, c8, c7, c6, c5, c4, c3, c2, c1,
+      known.simd_xor16-c0.ensures.value,
+      known.from_array-12.ensures.value,
+      known.from_array-11.ensures.value,
+      known.from_array-10.ensures.value,
+      known.from_array-9.ensures.value,
+      known.from_array-8.ensures.value,
+      known.from_array-7.ensures.value,
+      known.from_array-6.ensures.value,
+      known.from_array-5.ensures.value,
+      known.from_array-4.ensures.value,
+      known.from_array-3.ensures.value,
+      known.from_array-k0.ensures.value,
+      known.from_array-2.ensures.value,
+      k0, k1, k2, k3, k4, k5, k6, k7, k8, k9, k10, hu1)
+      refl)
+
+mod2_eq_bit_and1 : (n : ℕ) → bit_and n 1 ≡ n % 2
+mod2_eq_bit_and1 n = grind (auto, with_powers, bit_laws)
+
+mod16_eq_bit_and15 : (n : ℕ) → bit_and n 15 ≡ n % 16
+mod16_eq_bit_and15 n = grind (auto, with_powers, bit_laws)
+
+mod256_eq_bit_and255 : (n : ℕ) → bit_and n 255 ≡ n % 256
+mod256_eq_bit_and255 n = grind (auto, with_powers, bit_laws)
+
+ghash_mul_x_xor : (a b : ℕ) → ghash_mul_x_spec (bit_xor a b) ≡ bit_xor (ghash_mul_x_spec a) (ghash_mul_x_spec b)
+ghash_mul_x_xor a b =
+    let r : ℕ = 0xe1000000000000000000000000000000 in
+    let hdiv : bit_xor a b / 2 ≡ bit_xor (a / 2) (b / 2) = bit_xor-div-two-pow 1 a b in
+    let hbit : bit_and (bit_xor a b) 1 ≡ bit_xor (bit_and a 1) (bit_and b 1) =
+        bit_and-bit_xor_distrib_right a b 1 in
+    let ha01 : bit_and a 1 < 2 = grind (mod2_eq_bit_and1 a) in
+    let hb01 : bit_and b 1 < 2 = grind (mod2_eq_bit_and1 b) in
+    by_bool (eqb (bit_and a 1) 0)
+      (λ ha0.
+          let aa0 : bit_and a 1 ≡ 0 = eqb_true _ _ ha0 in
+          by_bool (eqb (bit_and b 1) 0)
+            (λ hb0.
+                let ab0 : bit_and b 1 ≡ 0 = eqb_true _ _ hb0 in
+                let hab0 : bit_and (bit_xor a b) 1 ≡ 0 =
+                    hbit ∙ ap (λ t. bit_xor t (bit_and b 1)) aa0 ∙ zero-bit_xor (bit_and b 1) ∙ ab0 in
+                grind only (ha0, hb0, hab0, hdiv))
+            (λ hb1.
+                let ab1 : bit_and b 1 ≡ 1 = grind only (hb01, hb1) in
+                let hab1 : bit_and (bit_xor a b) 1 ≡ 1 =
+                    hbit ∙ ap (λ t. bit_xor t (bit_and b 1)) aa0 ∙ zero-bit_xor (bit_and b 1) ∙ ab1 in
+                let h1 : bit_xor (bit_xor (a / 2) (b / 2)) r ≡ bit_xor (a / 2) (bit_xor (b / 2) r) =
+                    bit_xor_assoc (a / 2) (b / 2) r in
+                grind only (ha0, hb1, hab1, hdiv, h1)))
+      (λ ha1.
+          let aa1 : bit_and a 1 ≡ 1 = grind only (ha01, ha1) in
+          by_bool (eqb (bit_and b 1) 0)
+            (λ hb0.
+                let ab0 : bit_and b 1 ≡ 0 = eqb_true _ _ hb0 in
+                let hab1 : bit_and (bit_xor a b) 1 ≡ 1 =
+                    hbit ∙ ap (λ t. bit_xor (bit_and a 1) t) ab0 ∙ bit_xor-zero (bit_and a 1) ∙ aa1 in
+                let h1 : bit_xor (bit_xor (a / 2) (b / 2)) r ≡ bit_xor (bit_xor (a / 2) r) (b / 2) =
+                    bit_xor_assoc (a / 2) (b / 2) r ∙ ap (bit_xor (a / 2)) (bit_xor_comm (b / 2) r) ∙ sym (bit_xor_assoc (a / 2) r (b / 2)) in
+                grind only (ha1, hb0, hab1, hdiv, h1))
+            (λ hb1.
+                let ab1 : bit_and b 1 ≡ 1 = grind only (hb01, hb1) in
+                let hab0 : bit_and (bit_xor a b) 1 ≡ 0 =
+                    hbit ∙ ap (λ t. bit_xor t (bit_and b 1)) aa1 ∙ ap (bit_xor 1) ab1 in
+                let h1 : bit_xor (bit_xor (a / 2) r) (bit_xor (b / 2) r) ≡ bit_xor (a / 2) (b / 2) =
+                    bit_xor_assoc (a / 2) r (bit_xor (b / 2) r)
+                    ∙ ap (bit_xor (a / 2)) (bit_xor_left_comm r (b / 2) r)
+                    ∙ ap (λ t. bit_xor (a / 2) (bit_xor (b / 2) t)) (bit_xor_self r)
+                    ∙ ap (bit_xor (a / 2)) (bit_xor-zero (b / 2)) in
+                grind only (ha1, hb1, hab0, hdiv, h1)))
+
+ghash_mul_x_n : ℕ → ℕ → ℕ
+ghash_mul_x_n zero v = v
+ghash_mul_x_n (suc k) v = ghash_mul_x_spec (ghash_mul_x_n k v)
+
+ghash_mul_x_n_xor : (k a b : ℕ) → ghash_mul_x_n k (bit_xor a b) ≡ bit_xor (ghash_mul_x_n k a) (ghash_mul_x_n k b)
+unfolding ghash_mul_x_n
+ghash_mul_x_n_xor zero _ _ = refl
+ghash_mul_x_n_xor (suc k) a b =
+    ap ghash_mul_x_spec (ghash_mul_x_n_xor k a b) ∙ ghash_mul_x_xor (ghash_mul_x_n k a) (ghash_mul_x_n k b)
+
+ghash_mul_x_n_shift : (k hi : ℕ) → ghash_mul_x_n k (hi * 2 ^ k) ≡ hi
+unfolding ghash_mul_x_n
+ghash_mul_x_n_shift zero hi = grind (auto, with_powers)
+ghash_mul_x_n_shift (suc k) hi =
+    let hpow : hi * 2 ^ (suc k) ≡ (hi * 2) * 2 ^ k = grind (auto, with_powers) in
+    let ih = ghash_mul_x_n_shift k (hi * 2) in
+    let hstep : ghash_mul_x_spec (hi * 2) ≡ hi =
+        let heven : bit_and (hi * 2) 1 ≡ 0 = mod2_eq_bit_and1 (hi * 2) ∙ grind only in
+        let hdiv : (hi * 2) / 2 ≡ hi = grind only in
+        grind only (heven, hdiv) in
+    ap (ghash_mul_x_n (suc k)) hpow ∙ ap ghash_mul_x_spec ih ∙ hstep
+
+ghash_mul_x_n_split8 : (v : ℕ) → ghash_mul_x_n 8 v ≡ bit_xor (v / 256) (ghash_mul_x_n 8 (v % 256))
+ghash_mul_x_n_split8 v =
+    let hmod : v % 256 < 256 = grind only in
+    let hsplit : v ≡ bit_xor ((v / 256) * 256) (v % 256) =
+        grind only ∙ sym (mul-two-pow-bit_xor 8 (v / 256) (v % 256) hmod) in
+    ap (ghash_mul_x_n 8) hsplit
+    ∙ ghash_mul_x_n_xor 8 ((v / 256) * 256) (v % 256)
+    ∙ ap (λ t. bit_xor t (ghash_mul_x_n 8 (v % 256))) (ghash_mul_x_n_shift 8 (v / 256))
+
+ghash_r8_refl : all_below 256 (λ r. eqb (get_or aes_gcm-GHASH_R8-value r 0 * 2 ^ 112) (ghash_mul_x_n 8 r)) ≡ true
+unfolding all_below ghash_mul_x_n
+ghash_r8_refl = refl
+
+ghash_r8_eq : (r : ℕ) → r < 256 → get_or aes_gcm-GHASH_R8-value r 0 * 2 ^ 112 ≡ ghash_mul_x_n 8 r
+ghash_r8_eq r hr = eqb_true _ _ (all_below_sound 256 _ ghash_r8_refl r hr)
+
+ghash_mul_steps_zero_x : (z v i rem : ℕ) → ghash_mul_steps 0 z v i rem ≡ z
+ghash_mul_steps_zero_x z v i zero = ghash_mul_steps_zero 0 z v i
+ghash_mul_steps_zero_x z v i (suc rem) =
+    let hb : bit_and (0 / (2 ^ (127 - i))) 1 ≡ 0 = grind (auto, with_powers, bit_laws) in
+    let hcond : cond (eqb (bit_and (0 / (2 ^ (127 - i))) 1) 0) z (bit_xor z v) ≡ z = grind only hb in
+    ghash_mul_steps_step 0 z v i rem
+    ∙ ap (λ t. ghash_mul_steps 0 t (ghash_mul_x_spec v) (i + 1) rem) hcond
+    ∙ ghash_mul_steps_zero_x z (ghash_mul_x_spec v) (i + 1) rem
+
+ghash_mul_zero_x : (h : ℕ) → ghash_mul_spec 0 h ≡ 0
+unfolding ghash_mul_spec
+ghash_mul_zero_x h = ghash_mul_steps_zero_x 0 h 0 128
+
+ghash_mul_steps_xor_x : (x y z1 z2 v i rem : ℕ)
+    → ghash_mul_steps (bit_xor x y) (bit_xor z1 z2) v i rem
+      ≡ bit_xor (ghash_mul_steps x z1 v i rem) (ghash_mul_steps y z2 v i rem)
+ghash_mul_steps_xor_x x y z1 z2 v i zero =
+    ghash_mul_steps_zero (bit_xor x y) (bit_xor z1 z2) v i
+    ∙ sym (ap (λ t. bit_xor t (ghash_mul_steps y z2 v i 0)) (ghash_mul_steps_zero x z1 v i)
+           ∙ ap (bit_xor z1) (ghash_mul_steps_zero y z2 v i))
+ghash_mul_steps_xor_x x y z1 z2 v i (suc rem) =
+    let e = 127 - i in
+    let bx = bit_and (x / 2 ^ e) 1 in
+    let by_ = bit_and (y / 2 ^ e) 1 in
+    let bxy = bit_and (bit_xor x y / 2 ^ e) 1 in
+    let hbit : bxy ≡ bit_xor bx by_ =
+        ap (λ t. bit_and t 1) (bit_xor-div-two-pow e x y) ∙ bit_and-bit_xor_distrib_right (x / 2 ^ e) (y / 2 ^ e) 1 in
+    let hbx01 : bx < 2 = grind (mod2_eq_bit_and1 (x / 2 ^ e)) in
+    let hby01 : by_ < 2 = grind (mod2_eq_bit_and1 (y / 2 ^ e)) in
+    let v2 = ghash_mul_x_spec v in
+    let z1' = cond (eqb bx 0) z1 (bit_xor z1 v) in
+    let z2' = cond (eqb by_ 0) z2 (bit_xor z2 v) in
+    let zxy' = cond (eqb bxy 0) (bit_xor z1 z2) (bit_xor (bit_xor z1 z2) v) in
+    let hz : zxy' ≡ bit_xor z1' z2' =
+        by_bool (eqb bx 0)
+          (λ hx0.
+              let ax0 : bx ≡ 0 = eqb_true _ _ hx0 in
+              by_bool (eqb by_ 0)
+                (λ hy0.
+                    let ay0 : by_ ≡ 0 = eqb_true _ _ hy0 in
+                    let hxy0 : bxy ≡ 0 = hbit ∙ ap (λ t. bit_xor t by_) ax0 ∙ zero-bit_xor by_ ∙ ay0 in
+                    grind only (hx0, hy0, hxy0))
+                (λ hy1.
+                    let ay1 : by_ ≡ 1 = grind only (hby01, hy1) in
+                    let hxy1 : bxy ≡ 1 = hbit ∙ ap (λ t. bit_xor t by_) ax0 ∙ zero-bit_xor by_ ∙ ay1 in
+                    let ha = bit_xor_assoc z1 z2 v in
+                    grind only (hx0, hy1, hxy1, ha)))
+          (λ hx1.
+              let ax1 : bx ≡ 1 = grind only (hbx01, hx1) in
+              by_bool (eqb by_ 0)
+                (λ hy0.
+                    let ay0 : by_ ≡ 0 = eqb_true _ _ hy0 in
+                    let hxy1 : bxy ≡ 1 = hbit ∙ ap (λ t. bit_xor bx t) ay0 ∙ bit_xor-zero bx ∙ ax1 in
+                    let ha : bit_xor (bit_xor z1 z2) v ≡ bit_xor (bit_xor z1 v) z2 =
+                        bit_xor_assoc z1 z2 v ∙ ap (bit_xor z1) (bit_xor_comm z2 v) ∙ sym (bit_xor_assoc z1 v z2) in
+                    grind only (hx1, hy0, hxy1, ha))
+                (λ hy1.
+                    let ay1 : by_ ≡ 1 = grind only (hby01, hy1) in
+                    let hxy0 : bxy ≡ 0 = hbit ∙ ap (λ t. bit_xor t by_) ax1 ∙ ap (bit_xor 1) ay1 in
+                    let ha : bit_xor (bit_xor z1 v) (bit_xor z2 v) ≡ bit_xor z1 z2 =
+                        bit_xor_assoc z1 v (bit_xor z2 v)
+                        ∙ ap (bit_xor z1) (bit_xor_left_comm v z2 v)
+                        ∙ ap (λ t. bit_xor z1 (bit_xor z2 t)) (bit_xor_self v)
+                        ∙ ap (bit_xor z1) (bit_xor-zero z2) in
+                    grind only (hx1, hy1, hxy0, ha))) in
+    ghash_mul_steps_step (bit_xor x y) (bit_xor z1 z2) v i rem
+    ∙ ap (λ t. ghash_mul_steps (bit_xor x y) t v2 (i + 1) rem) hz
+    ∙ ghash_mul_steps_xor_x x y z1' z2' v2 (i + 1) rem
+    ∙ sym (ap (λ t. bit_xor t (ghash_mul_steps y z2 v i (suc rem))) (ghash_mul_steps_step x z1 v i rem)
+           ∙ ap (bit_xor (ghash_mul_steps x z1' v2 (i + 1) rem)) (ghash_mul_steps_step y z2 v i rem))
+
+ghash_mul_xor_x : (x y h : ℕ) → ghash_mul_spec (bit_xor x y) h ≡ bit_xor (ghash_mul_spec x h) (ghash_mul_spec y h)
+unfolding ghash_mul_spec
+ghash_mul_xor_x x y h = ghash_mul_steps_xor_x x y 0 0 h 0 128
+
+ghash_mul_steps_map_x : (x z v i rem : ℕ)
+    → ghash_mul_x_spec (ghash_mul_steps x z v i rem)
+      ≡ ghash_mul_steps x (ghash_mul_x_spec z) (ghash_mul_x_spec v) i rem
+ghash_mul_steps_map_x x z v i zero =
+    ap ghash_mul_x_spec (ghash_mul_steps_zero x z v i)
+    ∙ sym (ghash_mul_steps_zero x (ghash_mul_x_spec z) (ghash_mul_x_spec v) i)
+ghash_mul_steps_map_x x z v i (suc rem) =
+    let b = bit_and (x / 2 ^ (127 - i)) 1 in
+    let hcond : ghash_mul_x_spec (cond (eqb b 0) z (bit_xor z v))
+                ≡ cond (eqb b 0) (ghash_mul_x_spec z) (bit_xor (ghash_mul_x_spec z) (ghash_mul_x_spec v)) =
+        by_bool (eqb b 0) (λ ht. grind only ht) (λ hf. grind only (hf, ghash_mul_x_xor z v)) in
+    ap ghash_mul_x_spec (ghash_mul_steps_step x z v i rem)
+    ∙ ghash_mul_steps_map_x x (cond (eqb b 0) z (bit_xor z v)) (ghash_mul_x_spec v) (i + 1) rem
+    ∙ ap (λ t. ghash_mul_steps x t (ghash_mul_x_spec (ghash_mul_x_spec v)) (i + 1) rem) hcond
+    ∙ sym (ghash_mul_steps_step x (ghash_mul_x_spec z) (ghash_mul_x_spec v) i rem)
+
+ghash_mul_steps_shift1 : (q z v i rem : ℕ) → i + rem ≤ 127
+    → ghash_mul_steps (q * 2) z v i rem ≡ ghash_mul_steps q z v (i + 1) rem
+ghash_mul_steps_shift1 q z v i zero _ =
+    ghash_mul_steps_zero (q * 2) z v i ∙ sym (ghash_mul_steps_zero q z v (i + 1))
+ghash_mul_steps_shift1 q z v i (suc rem) hle =
+    let he : 127 - i ≡ suc (127 - (i + 1)) = omega only hle in
+    let hdiv : (q * 2) / 2 ^ (127 - i) ≡ q / 2 ^ (127 - (i + 1)) =
+        ap (λ t. (q * 2) / 2 ^ t) he ∙ grind (auto, with_powers) in
+    let hstep1 = ghash_mul_steps_step (q * 2) z v i rem in
+    let hstep2 = ghash_mul_steps_step q z v (i + 1) rem in
+    let ih = ghash_mul_steps_shift1 q
+        (cond (eqb (bit_and (q / 2 ^ (127 - (i + 1))) 1) 0) z (bit_xor z v))
+        (ghash_mul_x_spec v) (i + 1) rem (omega only hle) in
+    hstep1
+    ∙ ap (λ t. ghash_mul_steps (q * 2) (cond (eqb (bit_and t 1) 0) z (bit_xor z v)) (ghash_mul_x_spec v) (i + 1) rem) hdiv
+    ∙ ih ∙ sym hstep2
+
+ghash_mul_x_n_comm : (k u : ℕ) → ghash_mul_x_n k (ghash_mul_x_spec u) ≡ ghash_mul_x_spec (ghash_mul_x_n k u)
+unfolding ghash_mul_x_n
+ghash_mul_x_n_comm zero _ = refl
+ghash_mul_x_n_comm (suc k) u = ap ghash_mul_x_spec (ghash_mul_x_n_comm k u)
+
+ghash_mul_steps_split : (x z v i a b : ℕ)
+    → ghash_mul_steps x z v i (a + b)
+      ≡ ghash_mul_steps x (ghash_mul_steps x z v i a) (ghash_mul_x_n a v) (i + a) b
+unfolding ghash_mul_x_n
+ghash_mul_steps_split x z v i zero b =
+    let hb0 : 0 + b ≡ b = omega in
+    let hi0 : i ≡ i + 0 = omega in
+    ap (ghash_mul_steps x z v i) hb0
+    ∙ ap (λ t. ghash_mul_steps x z v t b) hi0
+    ∙ sym (ap (λ t. ghash_mul_steps x t v (i + 0) b) (ghash_mul_steps_zero x z v i))
+ghash_mul_steps_split x z v i (suc a) b =
+    let z1 = cond (eqb (bit_and (x / 2 ^ (127 - i)) 1) 0) z (bit_xor z v) in
+    let v1 = ghash_mul_x_spec v in
+    let hpow : ghash_mul_x_n a (ghash_mul_x_spec v) ≡ ghash_mul_x_spec (ghash_mul_x_n a v) =
+        ghash_mul_x_n_comm a v in
+    let hsuc : suc a + b ≡ suc (a + b) = omega in
+    let hi : (i + 1) + a ≡ i + suc a = omega in
+    ap (ghash_mul_steps x z v i) hsuc
+    ∙ ghash_mul_steps_step x z v i (a + b)
+    ∙ ghash_mul_steps_split x z1 v1 (i + 1) a b
+    ∙ ap (λ t. ghash_mul_steps x (ghash_mul_steps x z1 v1 (i + 1) a) t ((i + 1) + a) b) hpow
+    ∙ ap (λ t. ghash_mul_steps x (ghash_mul_steps x z1 v1 (i + 1) a) (ghash_mul_x_spec (ghash_mul_x_n a v)) t b) hi
+    ∙ sym (ap (λ t. ghash_mul_steps x t (ghash_mul_x_spec (ghash_mul_x_n a v)) (i + suc a) b) (ghash_mul_steps_step x z v i a))
+
+ghash_mul_shift1 : (q h : ℕ) → q < 2 ^ 127 → ghash_mul_x_spec (ghash_mul_spec (q * 2) h) ≡ ghash_mul_spec q h
+unfolding ghash_mul_spec
+ghash_mul_shift1 q h hq =
+    let h0 : q / 2 ^ 127 ≡ 0 = grind (auto, with_powers, hq) in
+    let hb0 : bit_and (q / 2 ^ 127) 1 ≡ 0 = ap (λ t. bit_and t 1) h0 in
+    let h_rhs : ghash_mul_steps q 0 h 0 128 ≡ ghash_mul_steps q 0 (ghash_mul_x_spec h) 1 127 =
+        ghash_mul_steps_step q 0 h 0 127
+        ∙ ap (λ t. ghash_mul_steps q t (ghash_mul_x_spec h) 1 127) (grind only hb0) in
+    let h_even : bit_and ((q * 2) / 2 ^ 0) 1 ≡ 0 =
+        ap (λ t. bit_and t 1) (grind (auto, with_powers)) ∙ mod2_eq_bit_and1 (q * 2) ∙ grind only in
+    let h_lhs_drop : ghash_mul_steps (q * 2) 0 h 0 128 ≡ ghash_mul_steps (q * 2) 0 h 0 127 =
+        ghash_mul_steps_split (q * 2) 0 h 0 127 1
+        ∙ ghash_mul_steps_step (q * 2) (ghash_mul_steps (q * 2) 0 h 0 127) (ghash_mul_x_n 127 h) 127 0
+        ∙ ghash_mul_steps_zero (q * 2) _ _ 128
+        ∙ grind only h_even in
+    let hx0 : ghash_mul_x_spec 0 ≡ 0 = refl in
+    ap ghash_mul_x_spec h_lhs_drop
+    ∙ ghash_mul_steps_map_x (q * 2) 0 h 0 127
+    ∙ ap (λ t. ghash_mul_steps (q * 2) t (ghash_mul_x_spec h) 0 127) hx0
+    ∙ ghash_mul_steps_shift1 q 0 (ghash_mul_x_spec h) 0 127 omega
+    ∙ sym h_rhs
+
+ghash_mul_shift_k : (k q h : ℕ) → q * 2 ^ k < 2 ^ 128
+    → ghash_mul_x_n k (ghash_mul_spec (q * 2 ^ k) h) ≡ ghash_mul_spec q h
+unfolding ghash_mul_x_n
+ghash_mul_shift_k zero q h _ = ap (λ t. ghash_mul_spec t h) (grind (auto, with_powers))
+ghash_mul_shift_k (suc k) q h hlt =
+    let hmul : q * 2 ^ suc k ≡ (q * 2) * 2 ^ k = grind (auto, with_powers) in
+    let hq2 : (q * 2) * 2 ^ k < 2 ^ 128 = rw hmul at hlt in
+    let ih = ghash_mul_shift_k k (q * 2) h hq2 in
+    let hq127 : q < 2 ^ 127 =
+        let hp : 2 ^ 1 ≤ 2 ^ suc k = grind (auto, with_powers) in
+        grind (auto, with_powers, hlt, hp) in
+    ap (λ t. ghash_mul_x_spec (ghash_mul_x_n k (ghash_mul_spec t h))) hmul
+    ∙ ap ghash_mul_x_spec ih
+    ∙ ghash_mul_shift1 q h hq127
+
+ghash_mul_top_bit_tail : (rem z v i : ℕ) → 1 ≤ i → i + rem ≤ 128 → ghash_mul_steps (2 ^ 127) z v i rem ≡ z
+ghash_mul_top_bit_tail zero z v i _ _ = ghash_mul_steps_zero (2 ^ 127) z v i
+ghash_mul_top_bit_tail (suc rem) z v i h1 hle =
+    let hdiv : (2 ^ 127) / 2 ^ (127 - i) ≡ 2 ^ i =
+        let he : 127 ≡ i + (127 - i) = omega only hle in
+        let hsp : 2 ^ 127 ≡ 2 ^ i * 2 ^ (127 - i) =
+            ap (λ e. 2 ^ e) he ∙ pow-add 2 i (127 - i) in
+        ap (λ t. t / 2 ^ (127 - i)) hsp ∙ grind (auto, with_powers) in
+    let heven : bit_and (2 ^ i) 1 ≡ 0 =
+        let he2 : i ≡ suc (i - 1) = omega only h1 in
+        let h2 : 2 ^ i ≡ 2 ^ (i - 1) * 2 =
+            ap (λ e. 2 ^ e) he2 ∙ pow-suc 2 (i - 1) in
+        mod2_eq_bit_and1 (2 ^ i) ∙ ap (λ t. t % 2) h2 ∙ grind only in
+    let hb0 : bit_and ((2 ^ 127) / 2 ^ (127 - i)) 1 ≡ 0 =
+        ap (λ t. bit_and t 1) hdiv ∙ heven in
+    ghash_mul_steps_step (2 ^ 127) z v i rem
+    ∙ ap (λ t. ghash_mul_steps (2 ^ 127) t (ghash_mul_x_spec v) (i + 1) rem) (grind only hb0)
+    ∙ ghash_mul_top_bit_tail rem z (ghash_mul_x_spec v) (i + 1) omega (omega only hle)
+
+ghash_mul_top_bit : (h : ℕ) → ghash_mul_spec (2 ^ 127) h ≡ h
+unfolding ghash_mul_spec
+ghash_mul_top_bit h =
+    let htop : bit_and ((2 ^ 127) / 2 ^ 127) 1 ≡ 1 = grind (auto, with_powers, bit_laws) in
+    ghash_mul_steps_step (2 ^ 127) 0 h 0 127
+    ∙ ap (λ t. ghash_mul_steps (2 ^ 127) t (ghash_mul_x_spec h) 1 127) (grind only htop ∙ zero-bit_xor h)
+    ∙ ghash_mul_top_bit_tail 127 h (ghash_mul_x_spec h) 1 omega omega
+
+ghash_mul_pow2 : (k h : ℕ) → k ≤ 127 → ghash_mul_spec (2 ^ (127 - k)) h ≡ ghash_mul_x_n k h
+unfolding ghash_mul_x_n
+ghash_mul_pow2 zero h _ = ghash_mul_top_bit h
+ghash_mul_pow2 (suc k) h hle =
+    let he_sp : 127 ≡ (127 - suc k) + suc k = omega only hle in
+    let hsp : 2 ^ 127 ≡ 2 ^ (127 - suc k) * 2 ^ suc k =
+        ap (λ e. 2 ^ e) he_sp ∙ pow-add 2 (127 - suc k) (suc k) in
+    let hp2 : 2 ≤ 2 ^ suc k =
+        let ps : 2 ^ suc k ≡ 2 ^ k * 2 = pow-suc 2 k in
+        let ppos : 0 < 2 ^ k = grind (auto, with_powers) in
+        omega only (ps, ppos) in
+    let hpq : 0 < 2 ^ (127 - suc k) = grind (auto, with_powers) in
+    let hq : 2 ^ (127 - suc k) < 2 ^ 127 = grind (auto, hsp, hp2, hpq) in
+    let he_2 : suc (127 - suc k) ≡ 127 - k = omega only hle in
+    let h2 : 2 ^ (127 - suc k) * 2 ≡ 2 ^ (127 - k) =
+        sym (pow-suc 2 (127 - suc k)) ∙ ap (λ e. 2 ^ e) he_2 in
+    sym (ghash_mul_shift1 (2 ^ (127 - suc k)) h hq)
+    ∙ ap (λ t. ghash_mul_x_spec (ghash_mul_spec t h)) h2
+    ∙ ap ghash_mul_x_spec (ghash_mul_pow2 k h (omega only hle))
+
+ghash_tbl_xor : (a b s h : ℕ) → bit_and a b ≡ 0
+    → bit_xor (ghash_mul_spec (a * 2 ^ s) h) (ghash_mul_spec (b * 2 ^ s) h)
+      ≡ ghash_mul_spec ((a + b) * 2 ^ s) h
+ghash_tbl_xor a b s h hdisj =
+    let hx : bit_xor a b ≡ a + b = grind (auto, bit_laws, hdisj) in
+    sym (ghash_mul_xor_x (a * 2 ^ s) (b * 2 ^ s) h)
+    ∙ ap (λ t. ghash_mul_spec t h) (sym (bit_xor-mul-two-pow s a b) ∙ ap (λ t. t * 2 ^ s) hx)
+
+tbl16_entry : (xs : List ℕ) (f : ℕ → ℕ)
+    → get_or xs 0 0 ≡ f 0 → get_or xs 1 0 ≡ f 1 → get_or xs 2 0 ≡ f 2 → get_or xs 3 0 ≡ f 3
+    → get_or xs 4 0 ≡ f 4 → get_or xs 5 0 ≡ f 5 → get_or xs 6 0 ≡ f 6 → get_or xs 7 0 ≡ f 7
+    → get_or xs 8 0 ≡ f 8 → get_or xs 9 0 ≡ f 9 → get_or xs 10 0 ≡ f 10 → get_or xs 11 0 ≡ f 11
+    → get_or xs 12 0 ≡ f 12 → get_or xs 13 0 ≡ f 13 → get_or xs 14 0 ≡ f 14 → get_or xs 15 0 ≡ f 15
+    → (i : ℕ) → i < 16 → get_or xs i 0 ≡ f i
+tbl16_entry _ _ e0 _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ zero _ = e0
+tbl16_entry _ _ _ e1 _ _ _ _ _ _ _ _ _ _ _ _ _ _ (suc zero) _ = e1
+tbl16_entry _ _ _ _ e2 _ _ _ _ _ _ _ _ _ _ _ _ _ (suc (suc zero)) _ = e2
+tbl16_entry _ _ _ _ _ e3 _ _ _ _ _ _ _ _ _ _ _ _ (suc (suc (suc zero))) _ = e3
+tbl16_entry _ _ _ _ _ _ e4 _ _ _ _ _ _ _ _ _ _ _ (suc (suc (suc (suc zero)))) _ = e4
+tbl16_entry _ _ _ _ _ _ _ e5 _ _ _ _ _ _ _ _ _ _ (suc (suc (suc (suc (suc zero))))) _ = e5
+tbl16_entry _ _ _ _ _ _ _ _ e6 _ _ _ _ _ _ _ _ _ (suc (suc (suc (suc (suc (suc zero)))))) _ = e6
+tbl16_entry _ _ _ _ _ _ _ _ _ e7 _ _ _ _ _ _ _ _ (suc (suc (suc (suc (suc (suc (suc zero))))))) _ = e7
+tbl16_entry _ _ _ _ _ _ _ _ _ _ e8 _ _ _ _ _ _ _ (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))) _ = e8
+tbl16_entry _ _ _ _ _ _ _ _ _ _ _ e9 _ _ _ _ _ _ (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))) _ = e9
+tbl16_entry _ _ _ _ _ _ _ _ _ _ _ _ e10 _ _ _ _ _ (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))) _ = e10
+tbl16_entry _ _ _ _ _ _ _ _ _ _ _ _ _ e11 _ _ _ _ (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))))) _ = e11
+tbl16_entry _ _ _ _ _ _ _ _ _ _ _ _ _ _ e12 _ _ _ (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))))) _ = e12
+tbl16_entry _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ e13 _ _ (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))))))) _ = e13
+tbl16_entry _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ e14 _ (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))))))) _ = e14
+tbl16_entry _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ e15 (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))))))))) _ = e15
+tbl16_entry _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc _)))))))))))))))) h = absurd (omega only h)
+
+pub aes_gcm-build_ghash_tables-returns {𝓁} : aes_gcm-build_ghash_tables-returns-goal {𝓁}
+unfolding ghash_mul_x_n
+aes_gcm-build_ghash_tables-returns known =
+    let h = known.args.h in
+    let fhi : ℕ → ℕ = λ i. ghash_mul_spec (i * 2 ^ 124) h in
+    let flo : ℕ → ℕ = λ i. ghash_mul_spec (i * 2 ^ 120) h in
+    let p_hi8 : h ≡ fhi 8 = sym (ap (λ t. ghash_mul_spec t h) (grind (auto, with_powers)) ∙ ghash_mul_pow2 0 h omega) in
+    let p_hi4 : known.ghash_mul_x-hi4.result ≡ fhi 4 =
+        known.ghash_mul_x-hi4.ensures.value
+        ∙ sym (ap (λ t. ghash_mul_spec t h) (grind (auto, with_powers)) ∙ ghash_mul_pow2 1 h omega) in
+    let p_hi2 : known.ghash_mul_x-hi2.result ≡ fhi 2 =
+        known.ghash_mul_x-hi2.ensures.value ∙ ap ghash_mul_x_spec known.ghash_mul_x-hi4.ensures.value
+        ∙ sym (ap (λ t. ghash_mul_spec t h) (grind (auto, with_powers)) ∙ ghash_mul_pow2 2 h omega) in
+    let p_hi1 : known.ghash_mul_x-hi1.result ≡ fhi 1 =
+        known.ghash_mul_x-hi1.ensures.value ∙ ap ghash_mul_x_spec (known.ghash_mul_x-hi2.ensures.value ∙ ap ghash_mul_x_spec known.ghash_mul_x-hi4.ensures.value)
+        ∙ sym (ap (λ t. ghash_mul_spec t h) (grind (auto, with_powers)) ∙ ghash_mul_pow2 3 h omega) in
+    let p_hi0 : 0 ≡ fhi 0 = sym (ghash_mul_zero_x h) in
+    let p_hi3 : known.hi3.result ≡ fhi 3 = rw (known.hi3.is, p_hi2, p_hi1) (ghash_tbl_xor 2 1 124 h refl) in
+    let p_hi5 : known.hi5.result ≡ fhi 5 = rw (known.hi5.is, p_hi4, p_hi1) (ghash_tbl_xor 4 1 124 h refl) in
+    let p_hi6 : known.hi6.result ≡ fhi 6 = rw (known.hi6.is, p_hi4, p_hi2) (ghash_tbl_xor 4 2 124 h refl) in
+    let p_hi7 : known.hi7.result ≡ fhi 7 = rw (known.hi7.is, p_hi4, p_hi3) (ghash_tbl_xor 4 3 124 h refl) in
+    let p_hi9 : known.hi9.result ≡ fhi 9 =
+        known.hi9.is ∙ ap (λ t. bit_xor t known.ghash_mul_x-hi1.result) p_hi8 ∙ ap (bit_xor (fhi 8)) p_hi1 ∙ ghash_tbl_xor 8 1 124 h refl in
+    let p_hi10 : known.hi10.result ≡ fhi 10 =
+        known.hi10.is ∙ ap (λ t. bit_xor t known.ghash_mul_x-hi2.result) p_hi8 ∙ ap (bit_xor (fhi 8)) p_hi2 ∙ ghash_tbl_xor 8 2 124 h refl in
+    let p_hi11 : known.hi11.result ≡ fhi 11 =
+        known.hi11.is ∙ ap (λ t. bit_xor t known.hi3.result) p_hi8 ∙ ap (bit_xor (fhi 8)) p_hi3 ∙ ghash_tbl_xor 8 3 124 h refl in
+    let p_hi12 : known.hi12.result ≡ fhi 12 =
+        known.hi12.is ∙ ap (λ t. bit_xor t known.ghash_mul_x-hi4.result) p_hi8 ∙ ap (bit_xor (fhi 8)) p_hi4 ∙ ghash_tbl_xor 8 4 124 h refl in
+    let p_hi13 : known.hi13.result ≡ fhi 13 =
+        known.hi13.is ∙ ap (λ t. bit_xor t known.hi5.result) p_hi8 ∙ ap (bit_xor (fhi 8)) p_hi5 ∙ ghash_tbl_xor 8 5 124 h refl in
+    let p_hi14 : known.hi14.result ≡ fhi 14 =
+        known.hi14.is ∙ ap (λ t. bit_xor t known.hi6.result) p_hi8 ∙ ap (bit_xor (fhi 8)) p_hi6 ∙ ghash_tbl_xor 8 6 124 h refl in
+    let p_hi15 : known.hi15.result ≡ fhi 15 =
+        known.hi15.is ∙ ap (λ t. bit_xor t known.hi7.result) p_hi8 ∙ ap (bit_xor (fhi 8)) p_hi7 ∙ ghash_tbl_xor 8 7 124 h refl in
+    let lo8_chain : known.ghash_mul_x-lo8.result ≡ ghash_mul_x_n 4 h =
+        known.ghash_mul_x-lo8.ensures.value
+        ∙ ap ghash_mul_x_spec (known.ghash_mul_x-hi1.ensures.value
+            ∙ ap ghash_mul_x_spec (known.ghash_mul_x-hi2.ensures.value
+                ∙ ap ghash_mul_x_spec known.ghash_mul_x-hi4.ensures.value)) in
+    let p_lo8 : known.ghash_mul_x-lo8.result ≡ flo 8 =
+        lo8_chain ∙ sym (ap (λ t. ghash_mul_spec t h) (grind (auto, with_powers)) ∙ ghash_mul_pow2 4 h omega) in
+    let p_lo4 : known.ghash_mul_x-lo4.result ≡ flo 4 =
+        known.ghash_mul_x-lo4.ensures.value ∙ ap ghash_mul_x_spec lo8_chain
+        ∙ sym (ap (λ t. ghash_mul_spec t h) (grind (auto, with_powers)) ∙ ghash_mul_pow2 5 h omega) in
+    let p_lo2 : known.ghash_mul_x-lo2.result ≡ flo 2 =
+        known.ghash_mul_x-lo2.ensures.value ∙ ap ghash_mul_x_spec (known.ghash_mul_x-lo4.ensures.value ∙ ap ghash_mul_x_spec lo8_chain)
+        ∙ sym (ap (λ t. ghash_mul_spec t h) (grind (auto, with_powers)) ∙ ghash_mul_pow2 6 h omega) in
+    let p_lo1 : known.ghash_mul_x-lo1.result ≡ flo 1 =
+        known.ghash_mul_x-lo1.ensures.value ∙ ap ghash_mul_x_spec (known.ghash_mul_x-lo2.ensures.value ∙ ap ghash_mul_x_spec (known.ghash_mul_x-lo4.ensures.value ∙ ap ghash_mul_x_spec lo8_chain))
+        ∙ sym (ap (λ t. ghash_mul_spec t h) (grind (auto, with_powers)) ∙ ghash_mul_pow2 7 h omega) in
+    let p_lo0 : 0 ≡ flo 0 = sym (ghash_mul_zero_x h) in
+    let p_lo3 : known.lo3.result ≡ flo 3 = rw (known.lo3.is, p_lo2, p_lo1) (ghash_tbl_xor 2 1 120 h refl) in
+    let p_lo5 : known.lo5.result ≡ flo 5 = rw (known.lo5.is, p_lo4, p_lo1) (ghash_tbl_xor 4 1 120 h refl) in
+    let p_lo6 : known.lo6.result ≡ flo 6 = rw (known.lo6.is, p_lo4, p_lo2) (ghash_tbl_xor 4 2 120 h refl) in
+    let p_lo7 : known.lo7.result ≡ flo 7 = rw (known.lo7.is, p_lo4, p_lo3) (ghash_tbl_xor 4 3 120 h refl) in
+    let p_lo9 : known.lo9.result ≡ flo 9 = rw (known.lo9.is, p_lo8, p_lo1) (ghash_tbl_xor 8 1 120 h refl) in
+    let p_lo10 : known.lo10.result ≡ flo 10 = rw (known.lo10.is, p_lo8, p_lo2) (ghash_tbl_xor 8 2 120 h refl) in
+    let p_lo11 : known.lo11.result ≡ flo 11 = rw (known.lo11.is, p_lo8, p_lo3) (ghash_tbl_xor 8 3 120 h refl) in
+    let p_lo12 : known.lo12.result ≡ flo 12 = rw (known.lo12.is, p_lo8, p_lo4) (ghash_tbl_xor 8 4 120 h refl) in
+    let p_lo13 : known.lo13.result ≡ flo 13 = rw (known.lo13.is, p_lo8, p_lo5) (ghash_tbl_xor 8 5 120 h refl) in
+    let p_lo14 : known.lo14.result ≡ flo 14 = rw (known.lo14.is, p_lo8, p_lo6) (ghash_tbl_xor 8 6 120 h refl) in
+    let p_lo15 : known.lo15.result ≡ flo 15 = rw (known.lo15.is, p_lo8, p_lo7) (ghash_tbl_xor 8 7 120 h refl) in
+    let h_hi_list : List ℕ = [
+        0, known.ghash_mul_x-hi1.result, known.ghash_mul_x-hi2.result, known.hi3.result,
+        known.ghash_mul_x-hi4.result, known.hi5.result, known.hi6.result, known.hi7.result,
+        h, known.hi9.result, known.hi10.result, known.hi11.result,
+        known.hi12.result, known.hi13.result, known.hi14.result, known.hi15.result
+    ] in
+    let h_lo_list : List ℕ = [
+        0, known.ghash_mul_x-lo1.result, known.ghash_mul_x-lo2.result, known.lo3.result,
+        known.ghash_mul_x-lo4.result, known.lo5.result, known.lo6.result, known.lo7.result,
+        known.ghash_mul_x-lo8.result, known.lo9.result, known.lo10.result, known.lo11.result,
+        known.lo12.result, known.lo13.result, known.lo14.result, known.lo15.result
+    ] in
+    (refl, refl,
+     tbl16_entry h_hi_list fhi p_hi0 p_hi1 p_hi2 p_hi3 p_hi4 p_hi5 p_hi6 p_hi7 p_hi8 p_hi9 p_hi10 p_hi11 p_hi12 p_hi13 p_hi14 p_hi15,
+     tbl16_entry h_lo_list flo p_lo0 p_lo1 p_lo2 p_lo3 p_lo4 p_lo5 p_lo6 p_lo7 p_lo8 p_lo9 p_lo10 p_lo11 p_lo12 p_lo13 p_lo14 p_lo15)
+
+pub aes_gcm-ghash_mul_fast-gm_fast-init {𝓁} : aes_gcm-ghash_mul_fast-gm_fast-init-goal {𝓁}
+aes_gcm-ghash_mul_fast-gm_fast-init known =
+    let h0 : (known.args.x % 2 ^ (8 * 0)) * 2 ^ (128 - 8 * 0) ≡ 0 = grind (auto, with_powers) in
+    (omega,
+     grind (auto, with_powers),
+     λ h _. sym (ap (λ t. ghash_mul_spec t h) h0 ∙ ghash_mul_zero_x h))
+
+pub aes_gcm-ghash_mul_fast-gm_fast-preserved {𝓁} : aes_gcm-ghash_mul_fast-gm_fast-preserved-goal {𝓁}
+aes_gcm-ghash_mul_fast-gm_fast-preserved known =
+    let x = known.args.x in
+    let k = known.gm_fast.k in
+    let z = known.gm_fast.z in
+    let cur = known.gm_fast.cur in
+    let b = known.b.result in
+    let rem = known.rem.result in
+    let hcur_eq : known.cur.result ≡ x / 2 ^ (8 * known.k.result) =
+        let he_c : 8 * k + 8 ≡ 8 * (k + 1) = omega in
+        let hpow : 2 ^ (8 * k) * 2 ^ 8 ≡ 2 ^ (8 * (k + 1)) =
+            sym (pow-add 2 (8 * k) 8) ∙ ap (λ e. 2 ^ e) he_c in
+        known.cur.is
+        ∙ ap (λ t. t / 2 ^ 8) known.gm_fast.invariant.1
+        ∙ div-div-eq-div-mul x (2 ^ (8 * k)) (2 ^ 8)
+        ∙ ap (λ t. x / t) hpow
+        ∙ ap (λ t. x / 2 ^ (8 * t)) (sym known.k.is) in
+    let hrem_eq : rem ≡ z % 256 = known.rem.is ∙ mod256_eq_bit_and255 z in
+    let hrem_lt : rem < 256 = rw hrem_eq omega in
+    let hr8_val : known.element-value.value ≡ get_or aes_gcm-GHASH_R8-value rem 0 =
+        sym (get_or_some 0 aes_gcm-GHASH_R8-value rem _ known.element-value.is) in
+    let hr8_lt : known.element-value.value * 2 ^ 112 < 2 ^ 128 =
+        grind (auto, with_powers, known.ranges-value.value) in
+    let hshift_z : bit_xor (z / 2 ^ 8) ((known.element-value.value * 2 ^ 112) % 2 ^ 128) ≡ ghash_mul_x_n 8 z =
+        ap (bit_xor (z / 256)) (mod-eq_of_lt hr8_lt ∙ ap (λ t. t * 2 ^ 112) hr8_val ∙ ghash_r8_eq rem hrem_lt ∙ ap (ghash_mul_x_n 8) hrem_eq)
+        ∙ sym (ghash_mul_x_n_split8 z) in
+    let hb_eq : b ≡ (x / 2 ^ (8 * k)) % 256 =
+        known.b.is ∙ mod256_eq_bit_and255 cur ∙ ap (λ t. t % 256) known.gm_fast.invariant.1 in
+    let hb_lt : b < 256 = rw hb_eq omega in
+    let hbhi_lt : b / 2 ^ 4 < 16 = grind (auto, with_powers, hb_lt) in
+    let hblo_eq : bit_and b 15 ≡ b % 16 = mod16_eq_bit_and15 b in
+    let hblo_lt : bit_and b 15 < 16 = rw hblo_eq omega in
+    let h_z_next : (h : ℕ) → specs.ghash_table_valid h known.args.h_hi.now known.args.h_lo.now
+        → known.z.result ≡ ghash_mul_spec ((x % 2 ^ (8 * known.k.result)) * 2 ^ (128 - 8 * known.k.result)) h =
+        λ h hvalid.
+          let hz_prev : z ≡ ghash_mul_spec ((x % 2 ^ (8 * k)) * 2 ^ (128 - 8 * k)) h =
+              known.gm_fast.invariant.2 h hvalid in
+          let q = (x % 2 ^ (8 * k)) * 2 ^ (128 - 8 * (k + 1)) in
+          let hq_mul : q * 2 ^ 8 ≡ (x % 2 ^ (8 * k)) * 2 ^ (128 - 8 * k) =
+              let he1 : (128 - 8 * (k + 1)) + 8 ≡ 128 - 8 * k = omega only known.gm_fast-test.is in
+              let hp : 2 ^ (128 - 8 * (k + 1)) * 2 ^ 8 ≡ 2 ^ (128 - 8 * k) =
+                  sym (pow-add 2 (128 - 8 * (k + 1)) 8) ∙ ap (λ e. 2 ^ e) he1 in
+              grind (auto, hp) in
+          let hq_lt : q * 2 ^ 8 < 2 ^ 128 =
+              let hmod : x % 2 ^ (8 * k) < 2 ^ (8 * k) = grind (auto, with_powers) in
+              let he2 : 8 * k + (128 - 8 * k) ≡ 128 = omega only known.gm_fast-test.is in
+              let hp : 2 ^ (8 * k) * 2 ^ (128 - 8 * k) ≡ 2 ^ 128 =
+                  sym (pow-add 2 (8 * k) (128 - 8 * k)) ∙ ap (λ e. 2 ^ e) he2 in
+              grind (auto, with_powers, hq_mul, hmod, hp) in
+          let hz_shift : ghash_mul_x_n 8 z ≡ ghash_mul_spec q h =
+              ap (ghash_mul_x_n 8) (hz_prev ∙ ap (λ t. ghash_mul_spec t h) (sym hq_mul))
+              ∙ ghash_mul_shift_k 8 q h hq_lt in
+          let hv_hi : known.element-h_hi.value ≡ ghash_mul_spec ((b / 16) * 2 ^ 124) h =
+              sym (get_or_some 0 known.args.h_hi.now (b / 2 ^ 4) _ known.element-h_hi.is)
+              ∙ hvalid.2 (b / 2 ^ 4) hbhi_lt in
+          let hv_lo : known.element-h_lo.value ≡ ghash_mul_spec ((b % 16) * 2 ^ 120) h =
+              sym (get_or_some 0 known.args.h_lo.now (bit_and b 15) _ known.element-h_lo.is)
+              ∙ hvalid.3 (bit_and b 15) hblo_lt
+              ∙ ap (λ t. ghash_mul_spec (t * 2 ^ 120) h) hblo_eq in
+          let hb_comb : bit_xor ((b / 16) * 2 ^ 124) ((b % 16) * 2 ^ 120) ≡ b * 2 ^ 120 =
+              let h1 : bit_xor ((b / 16) * 16) (b % 16) ≡ b =
+                  mul-two-pow-bit_xor 4 (b / 16) (b % 16) omega ∙ omega in
+              let h2 : (b / 16) * 2 ^ 124 ≡ ((b / 16) * 16) * 2 ^ 120 =
+                  grind (auto, with_powers) in
+              ap (λ t. bit_xor t ((b % 16) * 2 ^ 120)) h2
+              ∙ sym (bit_xor-mul-two-pow 120 ((b / 16) * 16) (b % 16))
+              ∙ ap (λ t. t * 2 ^ 120) h1 in
+          let hq_lt120 : q < 2 ^ 120 =
+              let hmod : x % 2 ^ (8 * k) < 2 ^ (8 * k) = grind (auto, with_powers) in
+              let he3 : 8 * k + (128 - 8 * (k + 1)) ≡ 120 = omega only known.gm_fast-test.is in
+              let hp : 2 ^ (8 * k) * 2 ^ (128 - 8 * (k + 1)) ≡ 2 ^ 120 =
+                  sym (pow-add 2 (8 * k) (128 - 8 * (k + 1))) ∙ ap (λ e. 2 ^ e) he3 in
+              grind (auto, with_powers, hmod, hp) in
+          let h_step_sum : bit_xor q (b * 2 ^ 120) ≡ (x % 2 ^ (8 * (k + 1))) * 2 ^ (128 - 8 * (k + 1)) =
+              let hmod_step : x % 2 ^ (8 * (k + 1)) ≡ x % 2 ^ (8 * k) + ((x / 2 ^ (8 * k)) % 256) * 2 ^ (8 * k) =
+                  let he4 : 8 * (k + 1) ≡ 8 * k + 8 = omega in
+                  let hp : 2 ^ (8 * (k + 1)) ≡ 2 ^ (8 * k) * 256 =
+                      ap (λ e. 2 ^ e) he4 ∙ pow-add 2 (8 * k) 8 in
+                  grind (auto, with_powers, hp) in
+              let hbx : b * 2 ^ 120 ≡ ((x / 2 ^ (8 * k)) % 256) * 2 ^ (8 * k) * 2 ^ (128 - 8 * (k + 1)) =
+                  let he5 : 8 * k + (128 - 8 * (k + 1)) ≡ 120 = omega only known.gm_fast-test.is in
+                  let hp : 2 ^ (8 * k) * 2 ^ (128 - 8 * (k + 1)) ≡ 2 ^ 120 =
+                      sym (pow-add 2 (8 * k) (128 - 8 * (k + 1))) ∙ ap (λ e. 2 ^ e) he5 in
+                  ap (λ t. t * 2 ^ 120) hb_eq ∙ grind (auto, hp) in
+              bit_xor_comm q (b * 2 ^ 120)
+              ∙ mul-two-pow-bit_xor 120 b q hq_lt120
+              ∙ grind (auto, add-mul, hmod_step, hbx) in
+          known.z.is
+          ∙ ap (λ t. bit_xor (bit_xor t known.element-h_hi.value) known.element-h_lo.value) (hshift_z ∙ hz_shift)
+          ∙ bit_xor_assoc (ghash_mul_spec q h) known.element-h_hi.value known.element-h_lo.value
+          ∙ ap (bit_xor (ghash_mul_spec q h))
+              (ap (λ t. bit_xor t known.element-h_lo.value) hv_hi
+               ∙ ap (bit_xor (ghash_mul_spec ((b / 16) * 2 ^ 124) h)) hv_lo
+               ∙ sym (ghash_mul_xor_x ((b / 16) * 2 ^ 124) ((b % 16) * 2 ^ 120) h)
+               ∙ ap (λ t. ghash_mul_spec t h) hb_comb)
+          ∙ sym (ghash_mul_xor_x q (b * 2 ^ 120) h)
+          ∙ ap (λ t. ghash_mul_spec t h) h_step_sum
+          ∙ ap (λ t. ghash_mul_spec ((x % 2 ^ (8 * t)) * 2 ^ (128 - 8 * t)) h) (sym known.k.is) in
+    (omega only (known.gm_fast-test.is, known.k.is), hcur_eq, h_z_next)
+
+zeros16_eq : replicate {A = ℕ} 16 0 ≡ [ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 ]
+unfolding replicate
+zeros16_eq = refl
+
+get_or_pad16 : (ys : List ℕ) (k : ℕ) → k < 16 → get_or (specs.pad16 ys) k 0 ≡ get_or ys k 0
+get_or_pad16 _ zero _ = refl
+get_or_pad16 _ (suc zero) _ = refl
+get_or_pad16 _ (suc (suc zero)) _ = refl
+get_or_pad16 _ (suc (suc (suc zero))) _ = refl
+get_or_pad16 _ (suc (suc (suc (suc zero)))) _ = refl
+get_or_pad16 _ (suc (suc (suc (suc (suc zero))))) _ = refl
+get_or_pad16 _ (suc (suc (suc (suc (suc (suc zero)))))) _ = refl
+get_or_pad16 _ (suc (suc (suc (suc (suc (suc (suc zero))))))) _ = refl
+get_or_pad16 _ (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))) _ = refl
+get_or_pad16 _ (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))) _ = refl
+get_or_pad16 _ (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))) _ = refl
+get_or_pad16 _ (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))))) _ = refl
+get_or_pad16 _ (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))))) _ = refl
+get_or_pad16 _ (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))))))) _ = refl
+get_or_pad16 _ (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))))))) _ = refl
+get_or_pad16 _ (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))))))))) _ = refl
+get_or_pad16 _ (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc _)))))))))))))))) h = absurd (omega only h)
+
+get_or_zeros16 : (k : ℕ) → get_or {A = ℕ} [ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 ] k 0 ≡ 0
+get_or_zeros16 k =
+    ap (λ l. get_or l k 0) (sym zeros16_eq) ∙ grind (auto, elements, lengths)
+
+take_set_next : (a b : List ℕ) (j v : ℕ)
+    → j < length a → j < length b
+    → take j a ≡ take j b → v ≡ get_or b j 0
+    → take (j + 1) (set a j v) ≡ take (j + 1) b
+take_set_next a b j v ha hb htake hv =
+    ext_get_or 0 _ _ (grind (auto, lengths, ha, hb)) λ k p.
+        by_bool (ltb k j)
+          (λ ht.
+              let htk = ap (λ xs. get_or xs k 0) htake in
+              grind (auto, elements, lengths, ha, hb, ht, htk))
+          (λ hf.
+              let keq : k ≡ j = grind (auto, lengths, ha, hb, p, hf) in
+              grind (auto, elements, lengths, ha, hb, keq, hv))
+
+drop_set_next : (a b : List ℕ) (j v : ℕ)
+    → j < length a → j < length b
+    → drop j a ≡ drop j b
+    → drop (j + 1) (set a j v) ≡ drop (j + 1) b
+drop_set_next a b j v ha hb hdrop =
+    let len_eq : length a ≡ length b =
+        let dl = ap length hdrop in
+        grind (auto, lengths, ha, hb, dl) in
+    ext_get_or 0 _ _ (grind (auto, lengths, ha, hb, len_eq)) λ k p.
+        let hdk = ap (λ xs. get_or xs (k + 1) 0) hdrop in
+        grind (auto, elements, lengths, ha, hb, len_eq, p, hdk)
+
+pad16_of_take_drop : (blk xs : List ℕ) (t : ℕ)
+    → length blk ≡ 16 → t ≤ 16 → t ≤ length xs
+    → (t < 16 → t ≡ length xs)
+    → take t blk ≡ take t xs
+    → drop t blk ≡ drop t [ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 ]
+    → blk ≡ specs.pad16 (take 16 xs)
+pad16_of_take_drop blk xs t hlen h16 hxs hfull htake hdrop =
+    ext_get_or 0 _ _ (grind (auto, lengths, hlen)) λ k p.
+        let k16 : k < 16 = omega only (p, hlen) in
+        let hp = get_or_pad16 (take 16 xs) k k16 in
+        by_bool (ltb k t)
+          (λ ht.
+              let htk = ap (λ ys. get_or ys k 0) htake in
+              grind (auto, elements, lengths, k16, h16, hxs, ht, htk, hp))
+          (λ hf.
+              let hdk = ap (λ ys. get_or ys (k - t) 0) hdrop in
+              let kge : t ≤ k = grind (auto, hf) in
+              let tlt : t < 16 = omega only (k16, kge) in
+              let teq : t ≡ length xs = hfull tlt in
+              let hz = get_or_zeros16 k in
+              grind (auto, elements, lengths, k16, h16, hxs, kge, teq, hdk, hp, hz))
+
+pub aes_gcm-ghash_update_slice_fast-gh_full-preserved {𝓁} :
+    aes_gcm-ghash_update_slice_fast-gh_full-preserved-goal {𝓁}
+aes_gcm-ghash_update_slice_fast-gh_full-preserved known =
+    let off = known.gh_full.off in
+    let len = known.len-len.result in
+    let ds = drop off known.args.data.now in
+    let blk = [
+        known.element-data.value, known.element-data-2.value, known.element-data-3.value, known.element-data-4.value,
+        known.element-data-5.value, known.element-data-6.value, known.element-data-7.value, known.element-data-8.value,
+        known.element-data-9.value, known.element-data-10.value, known.element-data-11.value, known.element-data-12.value,
+        known.element-data-13.value, known.element-data-14.value, known.element-data-15.value, known.element-data-16.value
+    ] in
+    let e0 : known.element-data.value ≡ get_or (take 16 ds) 0 0 = grind (auto, with_elements, elements, lengths, known.element-data.is, known.gh_full-test.is, known.len-len.ensures.value) in
+    let e1 : known.element-data-2.value ≡ get_or (take 16 ds) 1 0 = grind (auto, with_elements, elements, lengths, known.element-data-2.is, known.gh_full-test.is, known.len-len.ensures.value) in
+    let e2 : known.element-data-3.value ≡ get_or (take 16 ds) 2 0 = grind (auto, with_elements, elements, lengths, known.element-data-3.is, known.gh_full-test.is, known.len-len.ensures.value) in
+    let e3 : known.element-data-4.value ≡ get_or (take 16 ds) 3 0 = grind (auto, with_elements, elements, lengths, known.element-data-4.is, known.gh_full-test.is, known.len-len.ensures.value) in
+    let e4 : known.element-data-5.value ≡ get_or (take 16 ds) 4 0 = grind (auto, with_elements, elements, lengths, known.element-data-5.is, known.gh_full-test.is, known.len-len.ensures.value) in
+    let e5 : known.element-data-6.value ≡ get_or (take 16 ds) 5 0 = grind (auto, with_elements, elements, lengths, known.element-data-6.is, known.gh_full-test.is, known.len-len.ensures.value) in
+    let e6 : known.element-data-7.value ≡ get_or (take 16 ds) 6 0 = grind (auto, with_elements, elements, lengths, known.element-data-7.is, known.gh_full-test.is, known.len-len.ensures.value) in
+    let e7 : known.element-data-8.value ≡ get_or (take 16 ds) 7 0 = grind (auto, with_elements, elements, lengths, known.element-data-8.is, known.gh_full-test.is, known.len-len.ensures.value) in
+    let e8 : known.element-data-9.value ≡ get_or (take 16 ds) 8 0 = grind (auto, with_elements, elements, lengths, known.element-data-9.is, known.gh_full-test.is, known.len-len.ensures.value) in
+    let e9 : known.element-data-10.value ≡ get_or (take 16 ds) 9 0 = grind (auto, with_elements, elements, lengths, known.element-data-10.is, known.gh_full-test.is, known.len-len.ensures.value) in
+    let e10 : known.element-data-11.value ≡ get_or (take 16 ds) 10 0 = grind (auto, with_elements, elements, lengths, known.element-data-11.is, known.gh_full-test.is, known.len-len.ensures.value) in
+    let e11 : known.element-data-12.value ≡ get_or (take 16 ds) 11 0 = grind (auto, with_elements, elements, lengths, known.element-data-12.is, known.gh_full-test.is, known.len-len.ensures.value) in
+    let e12 : known.element-data-13.value ≡ get_or (take 16 ds) 12 0 = grind (auto, with_elements, elements, lengths, known.element-data-13.is, known.gh_full-test.is, known.len-len.ensures.value) in
+    let e13 : known.element-data-14.value ≡ get_or (take 16 ds) 13 0 = grind (auto, with_elements, elements, lengths, known.element-data-14.is, known.gh_full-test.is, known.len-len.ensures.value) in
+    let e14 : known.element-data-15.value ≡ get_or (take 16 ds) 14 0 = grind (auto, with_elements, elements, lengths, known.element-data-15.is, known.gh_full-test.is, known.len-len.ensures.value) in
+    let e15 : known.element-data-16.value ≡ get_or (take 16 ds) 15 0 = grind (auto, with_elements, elements, lengths, known.element-data-16.is, known.gh_full-test.is, known.len-len.ensures.value) in
+    let blk_eq : blk ≡ specs.pad16 (take 16 ds) =
+        rw (e0, e1, e2, e3, e4, e5, e6, e7, e8, e9, e10, e11, e12, e13, e14, e15) refl in
+    (omega only (known.gh_full.invariant.0, known.gh_full-test.is, known.off.is),
+     λ h hvalid.
+       let hmul : known.ghash_mul_fast-acc.result ≡ ghash_mul_spec (bit_xor known.gh_full.acc (of_big_endian (specs.pad16 (take 16 ds)))) h =
+           known.ghash_mul_fast-acc.ensures.value h hvalid
+           ∙ ap (λ t. ghash_mul_spec (bit_xor known.gh_full.acc t) h) (known.from_be_bytes-x.ensures.value.0 ∙ ap of_big_endian blk_eq) in
+       let step : len - off ≡ suc (len - off - 1) = omega only known.gh_full-test.is in
+       let h_step = ap (specs.ghash_blocks_fuel known.gh_full.acc h known.args.data.now off) step in
+       let h_irrel = ghash_blocks_fuel_step known.ghash_mul_fast-acc.result h known.args.data.now
+           (off + 16) (len - off - 1) (len - (off + 16))
+           (omega only (known.gh_full-test.is, known.len-len.ensures.value))
+           (omega only (known.gh_full-test.is, known.len-len.ensures.value)) in
+       let hinv = known.gh_full.invariant.1 h hvalid in
+       grind (auto, lengths, hmul, h_step, h_irrel, hinv, known.off.is, known.gh_full-test.is, known.len-len.ensures.value))
+
+pub aes_gcm-ghash_update_slice_fast-gh_cp-init {𝓁} :
+    aes_gcm-ghash_update_slice_fast-gh_cp-init-goal {𝓁}
+aes_gcm-ghash_update_slice_fast-gh_cp-init known =
+    grind (auto, lengths, zeros16_eq)
+
+pub aes_gcm-ghash_update_slice_fast-gh_cp-preserved {𝓁} :
+    aes_gcm-ghash_update_slice_fast-gh_cp-preserved-goal {𝓁}
+aes_gcm-ghash_update_slice_fast-gh_cp-preserved known =
+    let blk = known.gh_cp.blk in
+    let j = known.gh_cp.j in
+    let off = known.gh_full.off in
+    let ds = drop off known.args.data.now in
+    let hv : known.element-data.value ≡ get_or ds j 0 =
+        grind (auto, with_elements, elements, lengths, known.element-data.is) in
+    let h_take = take_set_next blk ds j known.element-data.value
+        (grind (auto, lengths, known.gh_cp.invariant.0, known.gh_cp-test.is, known.ranges-gh_cp.blk-length, known.gh_full-test.is, known.rem.is))
+        (grind (auto, lengths, known.gh_cp.invariant.0, known.gh_cp-test.is, known.rem.is, known.len-len.ensures.value))
+        known.gh_cp.invariant.1 hv in
+    let h_drop = drop_set_next blk [ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 ] j known.element-data.value
+        (grind (auto, lengths, known.gh_cp.invariant.0, known.gh_cp-test.is, known.ranges-gh_cp.blk-length, known.gh_full-test.is, known.rem.is))
+        (grind (auto, lengths, known.gh_cp.invariant.0, known.gh_cp-test.is, known.gh_full-test.is, known.rem.is))
+        known.gh_cp.invariant.2 in
+    grind only (h_take, h_drop, known.gh_cp.invariant.0, known.gh_cp-test.is, known.j.is)
+
+pub aes_gcm-ghash_update_slice_fast-returns {𝓁} :
+    aes_gcm-ghash_update_slice_fast-returns-goal {𝓁}
+aes_gcm-ghash_update_slice_fast-returns known h hvalid =
+    let off = known.gh_full.off in
+    let len = known.len-len.result in
+    let hinv = known.gh_full.invariant.1 h hvalid in
+    elim known.if-off-len.branch [
+      | inl way ↦
+          let rem = way.rem.result in
+          let ds = drop off known.args.data.now in
+          let jeq : way.gh_cp.j ≡ rem = omega only (way.gh_cp.invariant.0, way.gh_cp-test.is) in
+          let htake : take rem way.gh_cp.blk ≡ take rem ds = grind only (jeq, way.gh_cp.invariant.1) in
+          let hdrop : drop rem way.gh_cp.blk ≡ drop rem [ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 ] =
+              grind only (jeq, way.gh_cp.invariant.2) in
+          let blk_eq : way.gh_cp.blk ≡ specs.pad16 (take 16 ds) =
+              pad16_of_take_drop way.gh_cp.blk ds rem
+                way.ranges-gh_cp.blk-length
+                (omega only (known.gh_full-test.is, way.rem.is))
+                (grind (auto, lengths, way.rem.is, known.len-len.ensures.value, known.gh_full.invariant.0))
+                (λ _. grind (auto, lengths, way.rem.is, known.len-len.ensures.value, known.gh_full.invariant.0))
+                htake hdrop in
+          let hmul : way.ghash_mul_fast-acc-then-off-len.result ≡ ghash_mul_spec (bit_xor known.gh_full.acc (of_big_endian (specs.pad16 (take 16 ds)))) h =
+              way.ghash_mul_fast-acc-then-off-len.ensures.value h hvalid
+              ∙ ap (λ t. ghash_mul_spec (bit_xor known.gh_full.acc t) h) (way.from_be_bytes-x-then-off-len.ensures.value.0 ∙ ap of_big_endian blk_eq) in
+          let step : len - off ≡ suc (len - off - 1) = omega only way.if-off-len.is in
+          let h_step = ap (specs.ghash_blocks_fuel known.gh_full.acc h known.args.data.now off) step in
+          let h_done : specs.ghash_blocks_fuel way.ghash_mul_fast-acc-then-off-len.result h known.args.data.now (off + length (take 16 ds)) (len - off - 1)
+                       ≡ way.ghash_mul_fast-acc-then-off-len.result =
+              ghash_blocks_fuel_step way.ghash_mul_fast-acc-then-off-len.result h known.args.data.now
+                (off + length (take 16 ds)) (len - off - 1) 0
+                (grind (auto, lengths, known.gh_full-test.is, known.len-len.ensures.value, known.gh_full.invariant.0))
+                (grind (auto, lengths, known.gh_full-test.is, known.len-len.ensures.value, known.gh_full.invariant.0)) in
+          grind (auto, lengths, way.acc-is, hmul, h_step, h_done, hinv, way.if-off-len.is, known.len-len.ensures.value)
+      | inr way ↦
+          let h0 : len - off ≡ 0 = omega only (known.gh_full.invariant.0, way.if-off-len.is) in
+          grind (auto, way.acc-is, h0, hinv, known.len-len.ensures.value)
+    ]
+
+ghash_mul_x_lt : (v : ℕ) → v < 2 ^ 128 → ghash_mul_x_spec v < 2 ^ 128
+ghash_mul_x_lt v hv =
+    let hd : v / 2 < 2 ^ 128 = omega only hv in
+    let hr : 0xe1000000000000000000000000000000 < 2 ^ 128 = grind (auto, with_powers) in
+    let hx : bit_xor (v / 2) 0xe1000000000000000000000000000000 < 2 ^ 128 =
+        bit_xor-lt-two-pow 128 (v / 2) 0xe1000000000000000000000000000000 hd hr in
+    by_bool (eqb (bit_and v 1) 0) (λ ht. grind only (ht, hd)) (λ hf. grind only (hf, hx))
+
+ghash_mul_x_n_lt : (k v : ℕ) → v < 2 ^ 128 → ghash_mul_x_n k v < 2 ^ 128
+unfolding ghash_mul_x_n
+ghash_mul_x_n_lt zero _ hv = hv
+ghash_mul_x_n_lt (suc k) v hv = ghash_mul_x_lt (ghash_mul_x_n k v) (ghash_mul_x_n_lt k v hv)
+
+ghash_mul_steps_lt : (x z v i rem : ℕ) → z < 2 ^ 128 → v < 2 ^ 128 → ghash_mul_steps x z v i rem < 2 ^ 128
+ghash_mul_steps_lt x z v i zero hz _ = rw (ghash_mul_steps_zero x z v i) hz
+ghash_mul_steps_lt x z v i (suc rem) hz hv =
+    let b = bit_and (x / 2 ^ (127 - i)) 1 in
+    let z1 = cond (eqb b 0) z (bit_xor z v) in
+    let hz1 : z1 < 2 ^ 128 =
+        by_bool (eqb b 0)
+          (λ ht. grind only (ht, hz))
+          (λ hf. grind only (hf, bit_xor-lt-two-pow 128 z v hz hv)) in
+    rw (ghash_mul_steps_step x z v i rem)
+      (ghash_mul_steps_lt x z1 (ghash_mul_x_spec v) (i + 1) rem hz1 (ghash_mul_x_lt v hv))
+
+ghash_mul_lt : (x y : ℕ) → y < 2 ^ 128 → ghash_mul_spec x y < 2 ^ 128
+unfolding ghash_mul_spec
+ghash_mul_lt x y hy = ghash_mul_steps_lt x 0 y 0 128 (grind (auto, with_powers)) hy
+
+ghash_mul_x_n_zero : (k : ℕ) → ghash_mul_x_n k 0 ≡ 0
+unfolding ghash_mul_x_n
+ghash_mul_x_n_zero zero = refl
+ghash_mul_x_n_zero (suc k) = ap ghash_mul_x_spec (ghash_mul_x_n_zero k)
+
+ghash_mul_x_n_comm_n : (k m u : ℕ) → ghash_mul_x_n k (ghash_mul_x_n m u) ≡ ghash_mul_x_n m (ghash_mul_x_n k u)
+unfolding ghash_mul_x_n
+ghash_mul_x_n_comm_n zero _ _ = refl
+ghash_mul_x_n_comm_n (suc k) m u =
+    ap ghash_mul_x_spec (ghash_mul_x_n_comm_n k m u) ∙ sym (ghash_mul_x_n_comm m (ghash_mul_x_n k u))
+
+abbrev ghash_poly_r : ℕ → ℕ
+ghash_poly_r c =
+    bit_xor (bit_xor (bit_xor c (ghash_mul_x_n 1 c)) (ghash_mul_x_n 2 c)) (ghash_mul_x_n 7 c)
+
+ghash_poly_r_zero : ghash_poly_r 0 ≡ 0
+unfolding ghash_mul_x_n
+ghash_poly_r_zero = refl
+
+ghash_poly_r_xor : (a b : ℕ) → ghash_poly_r (bit_xor a b) ≡ bit_xor (ghash_poly_r a) (ghash_poly_r b)
+ghash_poly_r_xor a b =
+    let rearrange : (p0 p1 p2 p3 q0 q1 q2 q3 : ℕ)
+        → bit_xor (bit_xor (bit_xor (bit_xor p0 q0) (bit_xor p1 q1)) (bit_xor p2 q2)) (bit_xor p3 q3)
+          ≡ bit_xor (bit_xor (bit_xor (bit_xor p0 p1) p2) p3) (bit_xor (bit_xor (bit_xor q0 q1) q2) q3) =
+        λ p0 p1 p2 p3 q0 q1 q2 q3.
+          let sw : (x y u v : ℕ) → bit_xor (bit_xor x y) (bit_xor u v) ≡ bit_xor (bit_xor x u) (bit_xor y v) =
+              λ x y u v.
+                bit_xor_assoc x y (bit_xor u v)
+                ∙ ap (bit_xor x) (bit_xor_left_comm y u v)
+                ∙ sym (bit_xor_assoc x u (bit_xor y v)) in
+          ap (λ t. bit_xor (bit_xor t (bit_xor p2 q2)) (bit_xor p3 q3)) (sw p0 q0 p1 q1)
+          ∙ ap (λ t. bit_xor t (bit_xor p3 q3)) (sw (bit_xor p0 p1) (bit_xor q0 q1) p2 q2)
+          ∙ sw (bit_xor (bit_xor p0 p1) p2) (bit_xor (bit_xor q0 q1) q2) p3 q3 in
+    rw (ghash_mul_x_n_xor 1 a b, ghash_mul_x_n_xor 2 a b, ghash_mul_x_n_xor 7 a b)
+      (rearrange a (ghash_mul_x_n 1 a) (ghash_mul_x_n 2 a) (ghash_mul_x_n 7 a)
+                 b (ghash_mul_x_n 1 b) (ghash_mul_x_n 2 b) (ghash_mul_x_n 7 b))
+
+ghash_poly_r_comm : (k c : ℕ) → ghash_mul_x_n k (ghash_poly_r c) ≡ ghash_poly_r (ghash_mul_x_n k c)
+ghash_poly_r_comm k c =
+    ghash_mul_x_n_xor k (bit_xor (bit_xor c (ghash_mul_x_n 1 c)) (ghash_mul_x_n 2 c)) (ghash_mul_x_n 7 c)
+    ∙ ap (λ t. bit_xor t (ghash_mul_x_n k (ghash_mul_x_n 7 c)))
+        (ghash_mul_x_n_xor k (bit_xor c (ghash_mul_x_n 1 c)) (ghash_mul_x_n 2 c)
+         ∙ ap (λ t. bit_xor t (ghash_mul_x_n k (ghash_mul_x_n 2 c)))
+             (ghash_mul_x_n_xor k c (ghash_mul_x_n 1 c)))
+    ∙ rw (ghash_mul_x_n_comm_n k 1 c, ghash_mul_x_n_comm_n k 2 c, ghash_mul_x_n_comm_n k 7 c) refl
+
+ghash_mul_x_n_suc : (k v : ℕ) → ghash_mul_x_n (suc k) v ≡ ghash_mul_x_spec (ghash_mul_x_n k v)
+unfolding ghash_mul_x_n
+ghash_mul_x_n_suc _ _ = refl
+
+ghash_x128_top : ghash_mul_x_n 128 (2 ^ 127) ≡ ghash_poly_r (2 ^ 127)
+ghash_x128_top =
+    let p127 : 2 ^ 127 ≡ 1 * 2 ^ 127 = grind (auto, with_powers) in
+    let p126 : 2 ^ 127 ≡ 2 ^ 126 * 2 ^ 1 = grind (auto, with_powers) in
+    let p125 : 2 ^ 127 ≡ 2 ^ 125 * 2 ^ 2 = grind (auto, with_powers) in
+    let p120 : 2 ^ 127 ≡ 2 ^ 120 * 2 ^ 7 = grind (auto, with_powers) in
+    let h127 : ghash_mul_x_n 127 (2 ^ 127) ≡ 1 = ap (ghash_mul_x_n 127) p127 ∙ ghash_mul_x_n_shift 127 1 in
+    let hlhs : ghash_mul_x_n 128 (2 ^ 127) ≡ 0xe1000000000000000000000000000000 =
+        ghash_mul_x_n_suc 127 (2 ^ 127) ∙ ap ghash_mul_x_spec h127 in
+    let h1 : ghash_mul_x_n 1 (2 ^ 127) ≡ 2 ^ 126 = ap (ghash_mul_x_n 1) p126 ∙ ghash_mul_x_n_shift 1 (2 ^ 126) in
+    let h2 : ghash_mul_x_n 2 (2 ^ 127) ≡ 2 ^ 125 = ap (ghash_mul_x_n 2) p125 ∙ ghash_mul_x_n_shift 2 (2 ^ 125) in
+    let h7 : ghash_mul_x_n 7 (2 ^ 127) ≡ 2 ^ 120 = ap (ghash_mul_x_n 7) p120 ∙ ghash_mul_x_n_shift 7 (2 ^ 120) in
+    let hval : bit_xor (bit_xor (bit_xor (2 ^ 127) (2 ^ 126)) (2 ^ 125)) (2 ^ 120) ≡ 0xe1000000000000000000000000000000 = refl in
+    hlhs ∙ sym (rw (h1, h2, h7) hval)
+
+ghash_x128_pow2 : (j : ℕ) → j ≤ 127 → ghash_mul_x_n 128 (2 ^ j) ≡ ghash_poly_r (2 ^ j)
+ghash_x128_pow2 j hj =
+    let k = 127 - j in
+    let hsh : ghash_mul_x_n k (2 ^ 127) ≡ 2 ^ j =
+        let he : 127 ≡ j + k = omega only hj in
+        let hp : 2 ^ 127 ≡ 2 ^ j * 2 ^ k = ap (λ e. 2 ^ e) he ∙ pow-add 2 j k in
+        ap (ghash_mul_x_n k) hp ∙ ghash_mul_x_n_shift k (2 ^ j) in
+    sym (ap (ghash_mul_x_n 128) hsh)
+    ∙ ghash_mul_x_n_comm_n 128 k (2 ^ 127)
+    ∙ ap (ghash_mul_x_n k) ghash_x128_top
+    ∙ ghash_poly_r_comm k (2 ^ 127)
+    ∙ ap ghash_poly_r hsh
+
+ghash_x128_eq_poly_r_pow : (m c : ℕ) → m ≤ 128 → c < 2 ^ m → ghash_mul_x_n 128 c ≡ ghash_poly_r c
+ghash_x128_eq_poly_r_pow zero c _ hc =
+    let hz : c ≡ 0 = grind (auto, with_powers, hc) in
+    rw hz (ghash_mul_x_n_zero 128 ∙ sym ghash_poly_r_zero)
+ghash_x128_eq_poly_r_pow (suc m) c hm hc =
+    let q = c / 2 ^ m in
+    let r = c % 2 ^ m in
+    let hr : r < 2 ^ m = grind (auto, with_powers) in
+    let hq2 : q < 2 =
+        let hp : 2 ^ suc m ≡ 2 ^ m * 2 = pow-suc 2 m in
+        grind (auto, with_powers, hc, hp) in
+    let hsp : c ≡ bit_xor (q * 2 ^ m) r =
+        grind (auto, with_powers) ∙ sym (mul-two-pow-bit_xor m q r hr) in
+    let ih = ghash_x128_eq_poly_r_pow m r (omega only hm) hr in
+    let hq_eq : ghash_mul_x_n 128 (q * 2 ^ m) ≡ ghash_poly_r (q * 2 ^ m) =
+        by_bool (eqb q 0)
+          (λ h0.
+              let hq0 : q * 2 ^ m ≡ 0 = grind only h0 in
+              rw hq0 (ghash_mul_x_n_zero 128 ∙ sym ghash_poly_r_zero))
+          (λ h1.
+              let hq1 : q * 2 ^ m ≡ 2 ^ m = grind only (hq2, h1) in
+              rw hq1 (ghash_x128_pow2 m (omega only hm))) in
+    ap (ghash_mul_x_n 128) hsp
+    ∙ ghash_mul_x_n_xor 128 (q * 2 ^ m) r
+    ∙ ap (λ t. bit_xor t (ghash_mul_x_n 128 r)) hq_eq
+    ∙ ap (bit_xor (ghash_poly_r (q * 2 ^ m))) ih
+    ∙ sym (ghash_poly_r_xor (q * 2 ^ m) r)
+    ∙ sym (ap ghash_poly_r hsp)
+
+ghash_mul_R : (c : ℕ) → ghash_mul_spec 0xe1000000000000000000000000000000 c ≡ ghash_poly_r c
+unfolding ghash_mul_x_n
+ghash_mul_R c =
+    let hr : 0xe1000000000000000000000000000000 ≡ bit_xor (bit_xor (bit_xor (2 ^ 127) (2 ^ 126)) (2 ^ 125)) (2 ^ 120) = refl in
+    ap (λ t. ghash_mul_spec t c) hr
+    ∙ ghash_mul_xor_x (bit_xor (bit_xor (2 ^ 127) (2 ^ 126)) (2 ^ 125)) (2 ^ 120) c
+    ∙ ap (λ t. bit_xor t (ghash_mul_spec (2 ^ 120) c))
+        (ghash_mul_xor_x (bit_xor (2 ^ 127) (2 ^ 126)) (2 ^ 125) c
+         ∙ ap (λ t. bit_xor t (ghash_mul_spec (2 ^ 125) c))
+             (ghash_mul_xor_x (2 ^ 127) (2 ^ 126) c))
+    ∙ rw (ghash_mul_pow2 0 c omega, ghash_mul_pow2 1 c omega, ghash_mul_pow2 2 c omega, ghash_mul_pow2 7 c omega) refl
+
+ghash_mul_x_assoc : (b c : ℕ) → b < 2 ^ 128 → c < 2 ^ 128
+    → ghash_mul_spec (ghash_mul_x_spec b) c ≡ ghash_mul_x_spec (ghash_mul_spec b c)
+ghash_mul_x_assoc b c hb hc =
+    let q = b / 2 in
+    let hq : q < 2 ^ 127 = grind (auto, with_powers, hb) in
+    let hsh = ghash_mul_shift1 q c hq in
+    by_bool (eqb (bit_and b 1) 0)
+      (λ h0.
+          let hmod : b % 2 ≡ 0 = sym (mod2_eq_bit_and1 b) ∙ eqb_true _ _ h0 in
+          let hb_eq : b ≡ q * 2 = omega only hmod in
+          let hx_eq : ghash_mul_x_spec b ≡ q = grind only h0 in
+          ap (λ t. ghash_mul_spec t c) hx_eq
+          ∙ sym hsh
+          ∙ sym (ap (λ t. ghash_mul_x_spec (ghash_mul_spec t c)) hb_eq))
+      (λ h1.
+          let hb01 : bit_and b 1 < 2 = grind (mod2_eq_bit_and1 b) in
+          let hmod : b % 2 ≡ 1 = sym (mod2_eq_bit_and1 b) ∙ grind only (hb01, h1) in
+          let hb_eq : b ≡ bit_xor (q * 2) 1 = omega only hmod ∙ sym (mul-two-pow-bit_xor 1 q 1 omega) in
+          let hx_eq : ghash_mul_x_spec b ≡ bit_xor q 0xe1000000000000000000000000000000 = grind only h1 in
+          let h1_eq : ghash_mul_x_spec (ghash_mul_spec 1 c) ≡ ghash_mul_spec 0xe1000000000000000000000000000000 c =
+              ap ghash_mul_x_spec (ghash_mul_pow2 127 c omega)
+              ∙ sym (ghash_mul_x_n_suc 127 c)
+              ∙ ghash_x128_eq_poly_r_pow 128 c omega hc
+              ∙ sym (ghash_mul_R c) in
+          ap (λ t. ghash_mul_spec t c) hx_eq
+          ∙ ghash_mul_xor_x q 0xe1000000000000000000000000000000 c
+          ∙ ap (λ t. bit_xor t (ghash_mul_spec 0xe1000000000000000000000000000000 c)) (sym hsh)
+          ∙ ap (bit_xor (ghash_mul_x_spec (ghash_mul_spec (q * 2) c))) (sym h1_eq)
+          ∙ sym (ghash_mul_x_xor (ghash_mul_spec (q * 2) c) (ghash_mul_spec 1 c))
+          ∙ sym (ap ghash_mul_x_spec (ghash_mul_xor_x (q * 2) 1 c))
+          ∙ sym (ap (λ t. ghash_mul_x_spec (ghash_mul_spec t c)) hb_eq))
+
+ghash_mul_x_n_assoc : (k b c : ℕ) → b < 2 ^ 128 → c < 2 ^ 128
+    → ghash_mul_spec (ghash_mul_x_n k b) c ≡ ghash_mul_x_n k (ghash_mul_spec b c)
+unfolding ghash_mul_x_n
+ghash_mul_x_n_assoc zero _ _ _ _ = refl
+ghash_mul_x_n_assoc (suc k) b c hb hc =
+    ghash_mul_x_assoc (ghash_mul_x_n k b) c (ghash_mul_x_n_lt k b hb) hc
+    ∙ ap ghash_mul_x_spec (ghash_mul_x_n_assoc k b c hb hc)
+
+ghash_mul_assoc_pow : (m a b c : ℕ) → m ≤ 128 → a < 2 ^ m → b < 2 ^ 128 → c < 2 ^ 128
+    → ghash_mul_spec (ghash_mul_spec a b) c ≡ ghash_mul_spec a (ghash_mul_spec b c)
+ghash_mul_assoc_pow zero a b c _ ha _ _ =
+    let hz : a ≡ 0 = grind (auto, with_powers, ha) in
+    rw hz (ap (λ t. ghash_mul_spec t c) (ghash_mul_zero_x b) ∙ ghash_mul_zero_x c ∙ sym (ghash_mul_zero_x (ghash_mul_spec b c)))
+ghash_mul_assoc_pow (suc m) a b c hm ha hb hc =
+    let q = a / 2 ^ m in
+    let r = a % 2 ^ m in
+    let hr : r < 2 ^ m = grind (auto, with_powers) in
+    let hq2 : q < 2 =
+        let hp : 2 ^ suc m ≡ 2 ^ m * 2 = pow-suc 2 m in
+        grind (auto, with_powers, ha, hp) in
+    let hsp : a ≡ bit_xor (q * 2 ^ m) r =
+        grind (auto, with_powers) ∙ sym (mul-two-pow-bit_xor m q r hr) in
+    let ih = ghash_mul_assoc_pow m r b c (omega only hm) hr hb hc in
+    let hq_eq : ghash_mul_spec (ghash_mul_spec (q * 2 ^ m) b) c ≡ ghash_mul_spec (q * 2 ^ m) (ghash_mul_spec b c) =
+        by_bool (eqb q 0)
+          (λ h0.
+              let hq0 : q * 2 ^ m ≡ 0 = grind only h0 in
+              rw hq0 (ap (λ t. ghash_mul_spec t c) (ghash_mul_zero_x b) ∙ ghash_mul_zero_x c ∙ sym (ghash_mul_zero_x (ghash_mul_spec b c))))
+          (λ h1.
+              let hq1 : q * 2 ^ m ≡ 2 ^ m = grind only (hq2, h1) in
+              let hk : 127 - (127 - m) ≡ m = omega only hm in
+              let hp : 2 ^ (127 - (127 - m)) ≡ 2 ^ m = ap (λ e. 2 ^ e) hk in
+              rw hq1
+                (ap (λ t. ghash_mul_spec t c) (sym (ap (λ t. ghash_mul_spec t b) hp) ∙ ghash_mul_pow2 (127 - m) b (omega only hm))
+                 ∙ ghash_mul_x_n_assoc (127 - m) b c hb hc
+                 ∙ sym (ghash_mul_pow2 (127 - m) (ghash_mul_spec b c) (omega only hm))
+                 ∙ ap (λ t. ghash_mul_spec t (ghash_mul_spec b c)) hp)) in
+    ap (λ t. ghash_mul_spec (ghash_mul_spec t b) c) hsp
+    ∙ ap (λ t. ghash_mul_spec t c) (ghash_mul_xor_x (q * 2 ^ m) r b)
+    ∙ ghash_mul_xor_x (ghash_mul_spec (q * 2 ^ m) b) (ghash_mul_spec r b) c
+    ∙ ap (λ t. bit_xor t (ghash_mul_spec (ghash_mul_spec r b) c)) hq_eq
+    ∙ ap (bit_xor (ghash_mul_spec (q * 2 ^ m) (ghash_mul_spec b c))) ih
+    ∙ sym (ghash_mul_xor_x (q * 2 ^ m) r (ghash_mul_spec b c))
+    ∙ sym (ap (λ t. ghash_mul_spec t (ghash_mul_spec b c)) hsp)
+
+ghash_mul_assoc : (a b c : ℕ) → a < 2 ^ 128 → b < 2 ^ 128 → c < 2 ^ 128
+    → ghash_mul_spec (ghash_mul_spec a b) c ≡ ghash_mul_spec a (ghash_mul_spec b c)
+ghash_mul_assoc a b c = ghash_mul_assoc_pow 128 a b c omega
+
+ghash_mul4_collapse : (x0 x1 x2 x3 h : ℕ)
+    → x0 < 2 ^ 128 → x1 < 2 ^ 128 → x2 < 2 ^ 128 → x3 < 2 ^ 128 → h < 2 ^ 128
+    → let h2 = ghash_mul_spec h h in
+      let h3 = ghash_mul_spec h2 h in
+      let h4 = ghash_mul_spec h3 h in
+      let a1 = ghash_mul_spec x0 h in
+      let a2 = ghash_mul_spec (bit_xor a1 x1) h in
+      let a3 = ghash_mul_spec (bit_xor a2 x2) h in
+      bit_xor (bit_xor (bit_xor (ghash_mul_spec x0 h4) (ghash_mul_spec x1 h3)) (ghash_mul_spec x2 h2)) (ghash_mul_spec x3 h)
+      ≡ ghash_mul_spec (bit_xor a3 x3) h
+ghash_mul4_collapse x0 x1 x2 x3 h hx0 hx1 hx2 hx3 hh =
+    let h2 = ghash_mul_spec h h in
+    let h3 = ghash_mul_spec h2 h in
+    let h4 = ghash_mul_spec h3 h in
+    let hh2 : h2 < 2 ^ 128 = ghash_mul_lt h h hh in
+    let hh3 : h3 < 2 ^ 128 = ghash_mul_lt h2 h hh in
+    let a1 = ghash_mul_spec x0 h in
+    let a2 = ghash_mul_spec (bit_xor a1 x1) h in
+    let a3 = ghash_mul_spec (bit_xor a2 x2) h in
+    let ha2 : a2 ≡ bit_xor (ghash_mul_spec x0 h2) (ghash_mul_spec x1 h) =
+        ghash_mul_xor_x a1 x1 h
+        ∙ ap (λ t. bit_xor t (ghash_mul_spec x1 h)) (ghash_mul_assoc x0 h h hx0 hh hh) in
+    let ha3 : a3 ≡ bit_xor (bit_xor (ghash_mul_spec x0 h3) (ghash_mul_spec x1 h2)) (ghash_mul_spec x2 h) =
+        ap (λ t. ghash_mul_spec (bit_xor t x2) h) ha2
+        ∙ ghash_mul_xor_x (bit_xor (ghash_mul_spec x0 h2) (ghash_mul_spec x1 h)) x2 h
+        ∙ ap (λ t. bit_xor t (ghash_mul_spec x2 h))
+            (ghash_mul_xor_x (ghash_mul_spec x0 h2) (ghash_mul_spec x1 h) h
+             ∙ ap (λ t. bit_xor t (ghash_mul_spec (ghash_mul_spec x1 h) h)) (ghash_mul_assoc x0 h2 h hx0 hh2 hh)
+             ∙ ap (bit_xor (ghash_mul_spec x0 h3)) (ghash_mul_assoc x1 h h hx1 hh hh)) in
+    let ha4 : ghash_mul_spec (bit_xor a3 x3) h
+              ≡ bit_xor (bit_xor (bit_xor (ghash_mul_spec x0 h4) (ghash_mul_spec x1 h3)) (ghash_mul_spec x2 h2)) (ghash_mul_spec x3 h) =
+        ap (λ t. ghash_mul_spec (bit_xor t x3) h) ha3
+        ∙ ghash_mul_xor_x (bit_xor (bit_xor (ghash_mul_spec x0 h3) (ghash_mul_spec x1 h2)) (ghash_mul_spec x2 h)) x3 h
+        ∙ ap (λ t. bit_xor t (ghash_mul_spec x3 h))
+            (ghash_mul_xor_x (bit_xor (ghash_mul_spec x0 h3) (ghash_mul_spec x1 h2)) (ghash_mul_spec x2 h) h
+             ∙ ap (λ t. bit_xor t (ghash_mul_spec (ghash_mul_spec x2 h) h))
+                 (ghash_mul_xor_x (ghash_mul_spec x0 h3) (ghash_mul_spec x1 h2) h
+                  ∙ ap (λ t. bit_xor t (ghash_mul_spec (ghash_mul_spec x1 h2) h)) (ghash_mul_assoc x0 h3 h hx0 hh3 hh)
+                  ∙ ap (bit_xor (ghash_mul_spec x0 h4)) (ghash_mul_assoc x1 h2 h hx1 hh2 hh))
+             ∙ ap (bit_xor (bit_xor (ghash_mul_spec x0 h4) (ghash_mul_spec x1 h3))) (ghash_mul_assoc x2 h h hx2 hh hh)) in
+    sym ha4
+
+big_endian_get_or : (count n k : ℕ) → k < count
+    → get_or (big_endian count n) (count - 1 - k) 0 ≡ (n / 2 ^ (8 * k)) % 256
+big_endian_get_or zero _ _ hk = absurd (omega only hk)
+big_endian_get_or (suc count) n k hk =
+    by_bool (eqb k count)
+      (λ heq.
+          let kc : k ≡ count = eqb_true _ _ heq in
+          let hz : suc count - 1 - k ≡ 0 = omega only kc in
+          ap (λ i. get_or (big_endian (suc count) n) i 0) hz ∙ ap (λ t. (n / 2 ^ (8 * t)) % 256) (sym kc))
+      (λ hne.
+          let klt : k < count = grind only (hk, hne) in
+          let hs : suc count - 1 - k ≡ suc (count - 1 - k) = omega only klt in
+          ap (λ i. get_or (big_endian (suc count) n) i 0) hs ∙ big_endian_get_or count n k klt)
+
+pub pow256_eq : (n : ℕ) → 256 ^ n ≡ 2 ^ (8 * n)
+pow256_eq zero = refl
+pow256_eq (suc n) =
+    let he : 8 * suc n ≡ 8 * n + 8 = omega in
+    pow-suc 256 n
+    ∙ ap (λ t. t * 256) (pow256_eq n)
+    ∙ sym (pow-add 2 (8 * n) 8)
+    ∙ ap (λ e. 2 ^ e) (sym he)
+
+of_big_endian_lt : (bs : List ℕ) → ((i : ℕ) → i < length bs → get_or bs i 0 < 256)
+    → of_big_endian bs < 256 ^ length bs
+of_big_endian_lt [] _ = omega
+of_big_endian_lt (b ∷ rest) hb =
+    let hb0 : b < 256 = hb 0 omega in
+    let hrest : of_big_endian rest < 256 ^ length rest =
+        of_big_endian_lt rest λ i hi. hb (suc i) (omega only hi) in
+    let hp : 256 ^ suc (length rest) ≡ 256 ^ length rest * 256 = pow-suc 256 (length rest) in
+    grind (auto, hb0, hrest, hp)
+
+div_add_mul : (a b m : ℕ) → 0 < m → (a * m + b) / m ≡ a + b / m
+div_add_mul a b m hm = grind (auto, hm)
+
+mod_mul_split256 : (x d : ℕ) → 0 < d → x % (d * 256) ≡ x % d + ((x / d) % 256) * d
+mod_mul_split256 x d hd =
+    let h1 : x ≡ (x / d) * d + x % d = grind (auto, hd) in
+    let h2 : x / d ≡ ((x / d) / 256) * 256 + (x / d) % 256 = omega in
+    let h3 : x ≡ ((x / d) / 256) * (d * 256) + (x % d + ((x / d) % 256) * d) =
+        h1 ∙ ap (λ q. q * d + x % d) h2 ∙ grind (auto, add-mul) in
+    let h4 : x / (d * 256) ≡ (x / d) / 256 = sym (div-div-eq-div-mul x d 256) in
+    let h5 : x ≡ (x / (d * 256)) * (d * 256) + x % (d * 256) = grind (auto, hd) in
+    let h6 : x ≡ ((x / d) / 256) * (d * 256) + x % (d * 256) =
+        h5 ∙ ap (λ q. q * (d * 256) + x % (d * 256)) h4 in
+    omega only (h3, h6)
+
+of_big_endian_byte : (bs : List ℕ) → ((i : ℕ) → i < length bs → get_or bs i 0 < 256)
+    → (k : ℕ) → k < length bs
+    → (of_big_endian bs / 2 ^ (8 * k)) % 256 ≡ get_or bs (length bs - 1 - k) 0
+of_big_endian_byte [] _ _ hk = absurd (omega only hk)
+of_big_endian_byte (b ∷ rest) hb k hk =
+    let n = length rest in
+    let hb0 : b < 256 = hb 0 omega in
+    let hrest_lt : of_big_endian rest < 2 ^ (8 * n) =
+        rw (pow256_eq n) at (of_big_endian_lt rest λ i hi. hb (suc i) (omega only hi)) in
+    let hp256 : 256 ^ n ≡ 2 ^ (8 * n) = pow256_eq n in
+    by_bool (eqb k n)
+      (λ heq.
+          let kn : k ≡ n = eqb_true _ _ heq in
+          let hz : suc n - 1 - k ≡ 0 = omega only kn in
+          let hval : (b * 2 ^ (8 * n) + of_big_endian rest) / 2 ^ (8 * n) ≡ b =
+              grind (auto, with_powers, hrest_lt) in
+          ap (λ t. ((b * t + of_big_endian rest) / 2 ^ (8 * k)) % 256) hp256
+          ∙ ap (λ t. ((b * 2 ^ (8 * n) + of_big_endian rest) / 2 ^ (8 * t)) % 256) kn
+          ∙ ap (λ t. t % 256) hval
+          ∙ mod-eq_of_lt hb0
+          ∙ sym (ap (λ i. get_or (b ∷ rest) i 0) hz))
+      (λ hne.
+          let klt : k < n = grind only (hk, hne) in
+          let he : 8 * n ≡ (8 * (n - k - 1) + 8) + 8 * k = omega only klt in
+          let hfac : 2 ^ (8 * n) ≡ (2 ^ (8 * (n - k - 1)) * 256) * 2 ^ (8 * k) =
+              ap (λ e. 2 ^ e) he
+              ∙ pow-add 2 (8 * (n - k - 1) + 8) (8 * k)
+              ∙ ap (λ t. t * 2 ^ (8 * k)) (pow-add 2 (8 * (n - k - 1)) 8) in
+          let hmul : b * 2 ^ (8 * n) ≡ (b * 2 ^ (8 * (n - k - 1)) * 256) * 2 ^ (8 * k) =
+              ap (λ t. b * t) hfac ∙ grind only in
+          let hpos : 0 < 2 ^ (8 * k) = grind (auto, with_powers) in
+          let hdiv : (b * 2 ^ (8 * n) + of_big_endian rest) / 2 ^ (8 * k)
+                     ≡ b * 2 ^ (8 * (n - k - 1)) * 256 + of_big_endian rest / 2 ^ (8 * k) =
+              ap (λ t. (t + of_big_endian rest) / 2 ^ (8 * k)) hmul
+              ∙ div_add_mul (b * 2 ^ (8 * (n - k - 1)) * 256) (of_big_endian rest) (2 ^ (8 * k)) hpos in
+          let hmod : (b * 2 ^ (8 * (n - k - 1)) * 256 + of_big_endian rest / 2 ^ (8 * k)) % 256
+                     ≡ (of_big_endian rest / 2 ^ (8 * k)) % 256 = grind only in
+          let hs : suc n - 1 - k ≡ suc (n - 1 - k) = omega only klt in
+          ap (λ t. ((b * t + of_big_endian rest) / 2 ^ (8 * k)) % 256) hp256
+          ∙ ap (λ t. t % 256) hdiv
+          ∙ hmod
+          ∙ of_big_endian_byte rest (λ i hi. hb (suc i) (omega only hi)) k klt
+          ∙ sym (ap (λ i. get_or (b ∷ rest) i 0) hs))
+
+ghash_byte_step : (x h b k hi lo : ℕ) (h_hi h_lo : List ℕ)
+    → k < 16 → b ≡ (x / 2 ^ (8 * k)) % 256
+    → specs.ghash_table_valid h h_hi h_lo
+    → hi ≡ get_or h_hi (b / 16) 0 → lo ≡ get_or h_lo (bit_and b 15) 0
+    → bit_xor (bit_xor (ghash_mul_x_n 8 (ghash_mul_spec ((x % 2 ^ (8 * k)) * 2 ^ (128 - 8 * k)) h)) hi) lo
+      ≡ ghash_mul_spec ((x % 2 ^ (8 * (k + 1))) * 2 ^ (128 - 8 * (k + 1))) h
+ghash_byte_step x h b k hi lo h_hi h_lo hk hb hvalid hhi hlo =
+    let hb_lt : b < 256 = rw hb omega in
+    let hbhi_lt : b / 16 < 16 = omega only hb_lt in
+    let hblo_eq : bit_and b 15 ≡ b % 16 = mod16_eq_bit_and15 b in
+    let hblo_lt : bit_and b 15 < 16 = rw hblo_eq omega in
+    let q = (x % 2 ^ (8 * k)) * 2 ^ (128 - 8 * (k + 1)) in
+    let hq_mul : q * 2 ^ 8 ≡ (x % 2 ^ (8 * k)) * 2 ^ (128 - 8 * k) =
+        let he1 : (128 - 8 * (k + 1)) + 8 ≡ 128 - 8 * k = omega only hk in
+        let hp : 2 ^ (128 - 8 * (k + 1)) * 2 ^ 8 ≡ 2 ^ (128 - 8 * k) =
+            sym (pow-add 2 (128 - 8 * (k + 1)) 8) ∙ ap (λ e. 2 ^ e) he1 in
+        grind (auto, hp) in
+    let hq_lt : q * 2 ^ 8 < 2 ^ 128 =
+        let hmod : x % 2 ^ (8 * k) < 2 ^ (8 * k) = grind (auto, with_powers) in
+        let he2 : 8 * k + (128 - 8 * k) ≡ 128 = omega only hk in
+        let hp : 2 ^ (8 * k) * 2 ^ (128 - 8 * k) ≡ 2 ^ 128 =
+            sym (pow-add 2 (8 * k) (128 - 8 * k)) ∙ ap (λ e. 2 ^ e) he2 in
+        grind (auto, with_powers, hq_mul, hmod, hp) in
+    let hz_shift : ghash_mul_x_n 8 (ghash_mul_spec ((x % 2 ^ (8 * k)) * 2 ^ (128 - 8 * k)) h) ≡ ghash_mul_spec q h =
+        ap (λ t. ghash_mul_x_n 8 (ghash_mul_spec t h)) (sym hq_mul) ∙ ghash_mul_shift_k 8 q h hq_lt in
+    let hv_hi : hi ≡ ghash_mul_spec ((b / 16) * 2 ^ 124) h = hhi ∙ hvalid.2 (b / 16) hbhi_lt in
+    let hv_lo : lo ≡ ghash_mul_spec ((b % 16) * 2 ^ 120) h =
+        hlo ∙ hvalid.3 (bit_and b 15) hblo_lt ∙ ap (λ t. ghash_mul_spec (t * 2 ^ 120) h) hblo_eq in
+    let hb_comb : bit_xor ((b / 16) * 2 ^ 124) ((b % 16) * 2 ^ 120) ≡ b * 2 ^ 120 =
+        let h1 : bit_xor ((b / 16) * 16) (b % 16) ≡ b =
+            mul-two-pow-bit_xor 4 (b / 16) (b % 16) omega ∙ omega in
+        let h2 : (b / 16) * 2 ^ 124 ≡ ((b / 16) * 16) * 2 ^ 120 = grind (auto, with_powers) in
+        ap (λ t. bit_xor t ((b % 16) * 2 ^ 120)) h2
+        ∙ sym (bit_xor-mul-two-pow 120 ((b / 16) * 16) (b % 16))
+        ∙ ap (λ t. t * 2 ^ 120) h1 in
+    let hq_lt120 : q < 2 ^ 120 =
+        let hmod : x % 2 ^ (8 * k) < 2 ^ (8 * k) = grind (auto, with_powers) in
+        let he3 : 8 * k + (128 - 8 * (k + 1)) ≡ 120 = omega only hk in
+        let hp : 2 ^ (8 * k) * 2 ^ (128 - 8 * (k + 1)) ≡ 2 ^ 120 =
+            sym (pow-add 2 (8 * k) (128 - 8 * (k + 1))) ∙ ap (λ e. 2 ^ e) he3 in
+        grind (auto, with_powers, hmod, hp) in
+    let h_step_sum : bit_xor q (b * 2 ^ 120) ≡ (x % 2 ^ (8 * (k + 1))) * 2 ^ (128 - 8 * (k + 1)) =
+        let hmod_step : x % 2 ^ (8 * (k + 1)) ≡ x % 2 ^ (8 * k) + ((x / 2 ^ (8 * k)) % 256) * 2 ^ (8 * k) =
+            let he4 : 8 * (k + 1) ≡ 8 * k + 8 = omega in
+            let hp : 2 ^ (8 * (k + 1)) ≡ 2 ^ (8 * k) * 256 =
+                ap (λ e. 2 ^ e) he4 ∙ pow-add 2 (8 * k) 8 in
+            let hpos : 0 < 2 ^ (8 * k) = grind (auto, with_powers) in
+            ap (λ t. x % t) hp ∙ mod_mul_split256 x (2 ^ (8 * k)) hpos in
+        let hbx : b * 2 ^ 120 ≡ ((x / 2 ^ (8 * k)) % 256) * 2 ^ (8 * k) * 2 ^ (128 - 8 * (k + 1)) =
+            let he5 : 8 * k + (128 - 8 * (k + 1)) ≡ 120 = omega only hk in
+            let hp : 2 ^ (8 * k) * 2 ^ (128 - 8 * (k + 1)) ≡ 2 ^ 120 =
+                sym (pow-add 2 (8 * k) (128 - 8 * (k + 1))) ∙ ap (λ e. 2 ^ e) he5 in
+            ap (λ t. t * 2 ^ 120) hb ∙ grind (auto, hp) in
+        bit_xor_comm q (b * 2 ^ 120)
+        ∙ mul-two-pow-bit_xor 120 b q hq_lt120
+        ∙ grind (auto, add-mul, hmod_step, hbx) in
+    ap (λ t. bit_xor (bit_xor t hi) lo) hz_shift
+    ∙ bit_xor_assoc (ghash_mul_spec q h) hi lo
+    ∙ ap (bit_xor (ghash_mul_spec q h))
+        (ap (λ t. bit_xor t lo) hv_hi
+         ∙ ap (bit_xor (ghash_mul_spec ((b / 16) * 2 ^ 124) h)) hv_lo
+         ∙ sym (ghash_mul_xor_x ((b / 16) * 2 ^ 124) ((b % 16) * 2 ^ 120) h)
+         ∙ ap (λ t. ghash_mul_spec t h) hb_comb)
+    ∙ sym (ghash_mul_xor_x q (b * 2 ^ 120) h)
+    ∙ ap (λ t. ghash_mul_spec t h) h_step_sum
+
+xor4_regroup : (p0 p1 p2 p3 q0 q1 q2 q3 r0 r1 r2 r3 : ℕ)
+    → bit_xor (bit_xor (bit_xor (bit_xor (bit_xor (bit_xor (bit_xor (bit_xor (bit_xor (bit_xor (bit_xor p0 p1) p2) p3) q0) r0) q1) r1) q2) r2) q3) r3
+      ≡ bit_xor (bit_xor (bit_xor (bit_xor (bit_xor p0 q0) r0) (bit_xor (bit_xor p1 q1) r1)) (bit_xor (bit_xor p2 q2) r2)) (bit_xor (bit_xor p3 q3) r3)
+xor4_regroup p0 p1 p2 p3 q0 q1 q2 q3 r0 r1 r2 r3 =
+    let s1 : (a b c : ℕ) → bit_xor (bit_xor a b) c ≡ bit_xor (bit_xor a c) b =
+        λ a b c. bit_xor_assoc a b c ∙ ap (bit_xor a) (bit_xor_comm b c) ∙ sym (bit_xor_assoc a c b) in
+    let h_pair : (u0 u1 u2 u3 v w : ℕ)
+        → bit_xor (bit_xor (bit_xor (bit_xor (bit_xor u0 u1) u2) u3) v) w
+          ≡ bit_xor (bit_xor (bit_xor (bit_xor (bit_xor u0 v) w) u1) u2) u3 =
+        λ u0 u1 u2 u3 v w.
+          let pull : (a b c d x : ℕ) → bit_xor (bit_xor (bit_xor (bit_xor a b) c) d) x ≡ bit_xor (bit_xor (bit_xor (bit_xor a x) b) c) d =
+              λ a b c d x.
+                s1 (bit_xor (bit_xor a b) c) d x
+                ∙ ap (λ t. bit_xor t d) (s1 (bit_xor a b) c x ∙ ap (λ t. bit_xor t c) (s1 a b x)) in
+          ap (λ t. bit_xor t w) (pull u0 u1 u2 u3 v) ∙ pull (bit_xor u0 v) u1 u2 u3 w in
+    let h_mid1 : (u0 u1 u2 u3 v w : ℕ)
+        → bit_xor (bit_xor (bit_xor (bit_xor (bit_xor u0 u1) u2) u3) v) w
+          ≡ bit_xor (bit_xor (bit_xor u0 (bit_xor (bit_xor u1 v) w)) u2) u3 =
+        λ u0 u1 u2 u3 v w.
+          let pull : (a b c d x : ℕ) → bit_xor (bit_xor (bit_xor (bit_xor a b) c) d) x ≡ bit_xor (bit_xor (bit_xor a (bit_xor b x)) c) d =
+              λ a b c d x.
+                s1 (bit_xor (bit_xor a b) c) d x
+                ∙ ap (λ t. bit_xor t d) (s1 (bit_xor a b) c x ∙ ap (λ t. bit_xor t c) (bit_xor_assoc a b x)) in
+          ap (λ t. bit_xor t w) (pull u0 u1 u2 u3 v) ∙ pull u0 (bit_xor u1 v) u2 u3 w in
+    let h_mid2 : (u0 u1 u2 u3 v w : ℕ)
+        → bit_xor (bit_xor (bit_xor (bit_xor (bit_xor u0 u1) u2) u3) v) w
+          ≡ bit_xor (bit_xor (bit_xor u0 u1) (bit_xor (bit_xor u2 v) w)) u3 =
+        λ u0 u1 u2 u3 v w.
+          let pull : (a b c x : ℕ) → bit_xor (bit_xor (bit_xor a b) c) x ≡ bit_xor (bit_xor a (bit_xor b x)) c =
+              λ a b c x. s1 (bit_xor a b) c x ∙ ap (λ t. bit_xor t c) (bit_xor_assoc a b x) in
+          ap (λ t. bit_xor t w) (pull (bit_xor u0 u1) u2 u3 v) ∙ pull (bit_xor u0 u1) (bit_xor u2 v) u3 w in
+    let h_last : (a b v w : ℕ) → bit_xor (bit_xor (bit_xor a b) v) w ≡ bit_xor a (bit_xor (bit_xor b v) w) =
+        λ a b v w. ap (λ t. bit_xor t w) (bit_xor_assoc a b v) ∙ bit_xor_assoc a (bit_xor b v) w in
+    ap (λ t. bit_xor (bit_xor (bit_xor (bit_xor (bit_xor (bit_xor t q1) r1) q2) r2) q3) r3) (h_pair p0 p1 p2 p3 q0 r0)
+    ∙ ap (λ t. bit_xor (bit_xor (bit_xor (bit_xor t q2) r2) q3) r3) (h_mid1 (bit_xor (bit_xor p0 q0) r0) p1 p2 p3 q1 r1)
+    ∙ ap (λ t. bit_xor (bit_xor t q3) r3) (h_mid2 (bit_xor (bit_xor p0 q0) r0) (bit_xor (bit_xor p1 q1) r1) p2 p3 q2 r2)
+    ∙ h_last (bit_xor (bit_xor (bit_xor (bit_xor p0 q0) r0) (bit_xor (bit_xor p1 q1) r1)) (bit_xor (bit_xor p2 q2) r2)) p3 q3 r3
+
+pub aes_gcm-ghash_mul4_slice-gm4-init {𝓁} : aes_gcm-ghash_mul4_slice-gm4-init-goal {𝓁}
+aes_gcm-ghash_mul4_slice-gm4-init known =
+    let blk = known.args.blk.now in
+    let x0 = bit_xor known.args.acc (of_big_endian (take 16 blk)) in
+    let x1 = of_big_endian (take 16 (drop 16 blk)) in
+    let x2 = of_big_endian (take 16 (drop 32 blk)) in
+    let x3 = of_big_endian (take 16 (drop 48 blk)) in
+    let z0 : (x : ℕ) → (x % 2 ^ (8 * 0)) * 2 ^ (128 - 8 * 0) ≡ 0 = λ _. grind (auto, with_powers) in
+    (omega,
+     λ h _.
+       let h2 = ghash_mul_spec h h in
+       let h3 = ghash_mul_spec h2 h in
+       let h4 = ghash_mul_spec h3 h in
+       sym (rw (z0 x0, z0 x1, z0 x2, z0 x3,
+                ghash_mul_zero_x h4, ghash_mul_zero_x h3, ghash_mul_zero_x h2, ghash_mul_zero_x h) refl))
+
+pub aes_gcm-ghash_mul4_slice-gm4-preserved {𝓁} : aes_gcm-ghash_mul4_slice-gm4-preserved-goal {𝓁}
+aes_gcm-ghash_mul4_slice-gm4-preserved known =
+    let blk = known.args.blk.now in
+    let acc = known.args.acc in
+    let k = known.gm4.k in
+    let z = known.gm4.z in
+    let idx = known.idx.result in
+    let hidx : idx ≡ 15 - k = known.idx.is in
+    let hblk_len : length blk ≡ 64 = known.requires in
+    let hk16 : k < 16 = known.gm4-test.is in
+    let hblk_b : (i : ℕ) → i < 64 → get_or blk i 0 < 256 =
+        λ i hi. grind (auto, with_elements, elements, lengths, hblk_len, hi, known.ranges.blk-items) in
+    let t0 = take 16 blk in
+    let t1 = take 16 (drop 16 blk) in
+    let t2 = take 16 (drop 32 blk) in
+    let t3 = take 16 (drop 48 blk) in
+    let x0_raw = of_big_endian t0 in
+    let x0 = bit_xor acc x0_raw in
+    let x1 = of_big_endian t1 in
+    let x2 = of_big_endian t2 in
+    let x3 = of_big_endian t3 in
+    let ht0_len : length t0 ≡ 16 = grind (auto, lengths, hblk_len) in
+    let ht1_len : length t1 ≡ 16 = grind (auto, lengths, hblk_len) in
+    let ht2_len : length t2 ≡ 16 = grind (auto, lengths, hblk_len) in
+    let ht3_len : length t3 ≡ 16 = grind (auto, lengths, hblk_len) in
+    let hb0_a : known.element-a.value ≡ (acc / 2 ^ (8 * k)) % 256 =
+        sym (get_or_some 0 known.to_be_bytes-a.result idx _ known.element-a.is)
+        ∙ ap (λ l. get_or l idx 0) known.to_be_bytes-a.ensures.value
+        ∙ ap (λ i. get_or (big_endian 16 acc) i 0) hidx
+        ∙ big_endian_get_or 16 acc k hk16 in
+    let hb0_d : known.element-blk.value ≡ (x0_raw / 2 ^ (8 * k)) % 256 =
+        sym (get_or_some 0 blk idx _ known.element-blk.is)
+        ∙ grind (auto, elements, lengths, hblk_len, hidx, hk16)
+        ∙ sym (of_big_endian_byte t0 (λ i hi. grind (auto, elements, lengths, hblk_len, hi, hblk_b i (omega only (hi, ht0_len)))) k (omega only (hk16, ht0_len))) in
+    let hb0 : known.b0.result ≡ (x0 / 2 ^ (8 * k)) % 256 =
+        known.b0.is
+        ∙ ap (λ a. bit_xor a known.element-blk.value) hb0_a
+        ∙ ap (bit_xor ((acc / 2 ^ (8 * k)) % 256)) hb0_d
+        ∙ sym (ap (λ a. bit_xor a (bit_and (x0_raw / 2 ^ (8 * k)) 255)) (mod256_eq_bit_and255 (acc / 2 ^ (8 * k)))
+               ∙ ap (bit_xor ((acc / 2 ^ (8 * k)) % 256)) (mod256_eq_bit_and255 (x0_raw / 2 ^ (8 * k))))
+        ∙ sym (bit_and-bit_xor_distrib_right (acc / 2 ^ (8 * k)) (x0_raw / 2 ^ (8 * k)) 255)
+        ∙ sym (ap (λ t. bit_and t 255) (bit_xor-div-two-pow (8 * k) acc x0_raw))
+        ∙ mod256_eq_bit_and255 (x0 / 2 ^ (8 * k)) in
+    let hb1 : known.b1.result ≡ (x1 / 2 ^ (8 * k)) % 256 =
+        known.b1.is
+        ∙ sym (get_or_some 0 blk (16 + idx) _ known.element-blk-2.is)
+        ∙ grind (auto, elements, lengths, hblk_len, hidx, hk16)
+        ∙ sym (of_big_endian_byte t1 (λ i hi. grind (auto, elements, lengths, hblk_len, hi, hblk_b (16 + i) (omega only (hi, ht1_len)))) k (omega only (hk16, ht1_len))) in
+    let hb2 : known.b2.result ≡ (x2 / 2 ^ (8 * k)) % 256 =
+        known.b2.is
+        ∙ sym (get_or_some 0 blk (32 + idx) _ known.element-blk-3.is)
+        ∙ grind (auto, elements, lengths, hblk_len, hidx, hk16)
+        ∙ sym (of_big_endian_byte t2 (λ i hi. grind (auto, elements, lengths, hblk_len, hi, hblk_b (32 + i) (omega only (hi, ht2_len)))) k (omega only (hk16, ht2_len))) in
+    let hb3 : known.b3.result ≡ (x3 / 2 ^ (8 * k)) % 256 =
+        known.b3.is
+        ∙ sym (get_or_some 0 blk (48 + idx) _ known.element-blk-4.is)
+        ∙ grind (auto, elements, lengths, hblk_len, hidx, hk16)
+        ∙ sym (of_big_endian_byte t3 (λ i hi. grind (auto, elements, lengths, hblk_len, hi, hblk_b (48 + i) (omega only (hi, ht3_len)))) k (omega only (hk16, ht3_len))) in
+    let rem = known.rem.result in
+    let hrem_eq : rem ≡ z % 256 = known.rem.is ∙ mod256_eq_bit_and255 z in
+    let hrem_lt : rem < 256 = rw hrem_eq omega in
+    let hr8_val : known.element-value.value ≡ get_or aes_gcm-GHASH_R8-value rem 0 =
+        sym (get_or_some 0 aes_gcm-GHASH_R8-value rem _ known.element-value.is) in
+    let hr8_lt : known.element-value.value * 2 ^ 112 < 2 ^ 128 =
+        grind (auto, with_powers, known.ranges-value.value) in
+    let hshift_z : bit_xor (z / 2 ^ 8) ((known.element-value.value * 2 ^ 112) % 2 ^ 128) ≡ ghash_mul_x_n 8 z =
+        ap (bit_xor (z / 256)) (mod-eq_of_lt hr8_lt ∙ ap (λ t. t * 2 ^ 112) hr8_val ∙ ghash_r8_eq rem hrem_lt ∙ ap (ghash_mul_x_n 8) hrem_eq)
+        ∙ sym (ghash_mul_x_n_split8 z) in
+    (omega only (hk16, known.k.is),
+     λ h hvalid.
+       let h2 = ghash_mul_spec h h in
+       let h3 = ghash_mul_spec h2 h in
+       let h4 = ghash_mul_spec h3 h in
+       let p0 = ghash_mul_spec ((x0 % 2 ^ (8 * k)) * 2 ^ (128 - 8 * k)) h4 in
+       let p1 = ghash_mul_spec ((x1 % 2 ^ (8 * k)) * 2 ^ (128 - 8 * k)) h3 in
+       let p2 = ghash_mul_spec ((x2 % 2 ^ (8 * k)) * 2 ^ (128 - 8 * k)) h2 in
+       let p3 = ghash_mul_spec ((x3 % 2 ^ (8 * k)) * 2 ^ (128 - 8 * k)) h in
+       let hz_dist : ghash_mul_x_n 8 z
+                     ≡ bit_xor (bit_xor (bit_xor (ghash_mul_x_n 8 p0) (ghash_mul_x_n 8 p1)) (ghash_mul_x_n 8 p2)) (ghash_mul_x_n 8 p3) =
+           ap (ghash_mul_x_n 8) (known.gm4.invariant.1 h hvalid)
+           ∙ ghash_mul_x_n_xor 8 (bit_xor (bit_xor p0 p1) p2) p3
+           ∙ ap (λ t. bit_xor t (ghash_mul_x_n 8 p3))
+               (ghash_mul_x_n_xor 8 (bit_xor p0 p1) p2
+                ∙ ap (λ t. bit_xor t (ghash_mul_x_n 8 p2)) (ghash_mul_x_n_xor 8 p0 p1)) in
+       let st0 = ghash_byte_step x0 h4 known.b0.result k known.element-key-h4_hi.value known.element-key-h4_lo.value
+           known.args.key.now.h4_hi known.args.key.now.h4_lo hk16 hb0 hvalid.4
+           (sym (get_or_some 0 known.args.key.now.h4_hi (known.b0.result / 2 ^ 4) _ known.element-key-h4_hi.is))
+           (sym (get_or_some 0 known.args.key.now.h4_lo (bit_and known.b0.result 15) _ known.element-key-h4_lo.is)) in
+       let st1 = ghash_byte_step x1 h3 known.b1.result k known.element-key-h3_hi.value known.element-key-h3_lo.value
+           known.args.key.now.h3_hi known.args.key.now.h3_lo hk16 hb1 hvalid.3
+           (sym (get_or_some 0 known.args.key.now.h3_hi (known.b1.result / 2 ^ 4) _ known.element-key-h3_hi.is))
+           (sym (get_or_some 0 known.args.key.now.h3_lo (bit_and known.b1.result 15) _ known.element-key-h3_lo.is)) in
+       let st2 = ghash_byte_step x2 h2 known.b2.result k known.element-key-h2_hi.value known.element-key-h2_lo.value
+           known.args.key.now.h2_hi known.args.key.now.h2_lo hk16 hb2 hvalid.2
+           (sym (get_or_some 0 known.args.key.now.h2_hi (known.b2.result / 2 ^ 4) _ known.element-key-h2_hi.is))
+           (sym (get_or_some 0 known.args.key.now.h2_lo (bit_and known.b2.result 15) _ known.element-key-h2_lo.is)) in
+       let st3 = ghash_byte_step x3 h known.b3.result k known.element-key-h_hi.value known.element-key-h_lo.value
+           known.args.key.now.h_hi known.args.key.now.h_lo hk16 hb3 hvalid.1
+           (sym (get_or_some 0 known.args.key.now.h_hi (known.b3.result / 2 ^ 4) _ known.element-key-h_hi.is))
+           (sym (get_or_some 0 known.args.key.now.h_lo (bit_and known.b3.result 15) _ known.element-key-h_lo.is)) in
+       known.z.is
+       ∙ ap (λ t. bit_xor (bit_xor (bit_xor (bit_xor (bit_xor (bit_xor (bit_xor (bit_xor t
+             known.element-key-h4_hi.value) known.element-key-h4_lo.value)
+             known.element-key-h3_hi.value) known.element-key-h3_lo.value)
+             known.element-key-h2_hi.value) known.element-key-h2_lo.value)
+             known.element-key-h_hi.value) known.element-key-h_lo.value)
+           (hshift_z ∙ hz_dist)
+       ∙ xor4_regroup
+           (ghash_mul_x_n 8 p0) (ghash_mul_x_n 8 p1) (ghash_mul_x_n 8 p2) (ghash_mul_x_n 8 p3)
+           known.element-key-h4_hi.value known.element-key-h3_hi.value known.element-key-h2_hi.value known.element-key-h_hi.value
+           known.element-key-h4_lo.value known.element-key-h3_lo.value known.element-key-h2_lo.value known.element-key-h_lo.value
+       ∙ rw (st0, st1, st2, st3, sym known.k.is) refl)
+
+pub aes_gcm-ghash_mul4_slice-returns {𝓁} : aes_gcm-ghash_mul4_slice-returns-goal {𝓁}
+aes_gcm-ghash_mul4_slice-returns known h hvalid =
+    let blk = known.args.blk.now in
+    let hblk_len : length blk ≡ 64 = known.requires in
+    let hblk_b : (i : ℕ) → i < 64 → get_or blk i 0 < 256 =
+        λ i hi. grind (auto, with_elements, elements, lengths, hblk_len, hi, known.ranges.blk-items) in
+    let t0 = take 16 blk in
+    let t1 = take 16 (drop 16 blk) in
+    let t2 = take 16 (drop 32 blk) in
+    let t3 = take 16 (drop 48 blk) in
+    let ht0_lt : of_big_endian t0 < 2 ^ 128 =
+        let hl : length t0 ≡ 16 = grind (auto, lengths, hblk_len) in
+        let hp : 256 ^ length t0 ≡ 2 ^ 128 = rw hl (pow256_eq 16) in
+        rw hp at (of_big_endian_lt t0 λ i hi. grind (auto, elements, lengths, hblk_len, hi, hblk_b i (omega only (hi, hl)))) in
+    let hx0 : bit_xor known.args.acc (of_big_endian t0) < 2 ^ 128 =
+        bit_xor-lt-two-pow 128 known.args.acc (of_big_endian t0) known.ranges.acc ht0_lt in
+    let hx1 : of_big_endian t1 < 2 ^ 128 =
+        let hl : length t1 ≡ 16 = grind (auto, lengths, hblk_len) in
+        let hp : 256 ^ length t1 ≡ 2 ^ 128 = rw hl (pow256_eq 16) in
+        rw hp at (of_big_endian_lt t1 λ i hi. grind (auto, elements, lengths, hblk_len, hi, hblk_b (16 + i) (omega only (hi, hl)))) in
+    let hx2 : of_big_endian t2 < 2 ^ 128 =
+        let hl : length t2 ≡ 16 = grind (auto, lengths, hblk_len) in
+        let hp : 256 ^ length t2 ≡ 2 ^ 128 = rw hl (pow256_eq 16) in
+        rw hp at (of_big_endian_lt t2 λ i hi. grind (auto, elements, lengths, hblk_len, hi, hblk_b (32 + i) (omega only (hi, hl)))) in
+    let hx3 : of_big_endian t3 < 2 ^ 128 =
+        let hl : length t3 ≡ 16 = grind (auto, lengths, hblk_len) in
+        let hp : 256 ^ length t3 ≡ 2 ^ 128 = rw hl (pow256_eq 16) in
+        rw hp at (of_big_endian_lt t3 λ i hi. grind (auto, elements, lengths, hblk_len, hi, hblk_b (48 + i) (omega only (hi, hl)))) in
+    let hkeq : known.gm4.k ≡ 16 = omega only (known.gm4.invariant.0, known.gm4-test.is) in
+    let x0 = bit_xor known.args.acc (of_big_endian t0) in
+    let x1 = of_big_endian t1 in
+    let x2 = of_big_endian t2 in
+    let x3 = of_big_endian t3 in
+    let hf : (x : ℕ) → x < 2 ^ 128 → (x % 2 ^ (8 * 16)) * 2 ^ (128 - 8 * 16) ≡ x =
+        λ x hx. ap (λ t. t * 1) (mod-eq_of_lt hx) ∙ omega in
+    let hz = rw (hkeq, hf x0 hx0, hf x1 hx1, hf x2 hx2, hf x3 hx3) at (known.gm4.invariant.1 h hvalid) in
+    hz ∙ ghash_mul4_collapse x0 x1 x2 x3 h hx0 hx1 hx2 hx3 hvalid.0
+
+pad16_of_len16 : (xs : List ℕ) → length xs ≡ 16 → specs.pad16 xs ≡ xs
+pad16_of_len16 xs hlen =
+    ext_get_or 0 _ _ (grind (auto, lengths, hlen)) λ k hk.
+        get_or_pad16 xs k (omega only (hk, hlen))
+
+ghash_blocks_fuel_drop : (acc h : ℕ) (bs : List ℕ) (off f : ℕ)
+    → specs.ghash_blocks_fuel acc h (drop off bs) 0 f ≡ specs.ghash_blocks_fuel acc h bs off f
+ghash_blocks_fuel_drop _ _ _ _ zero = refl
+ghash_blocks_fuel_drop acc h bs off (suc f) =
+    by_bool (ltb off (length bs))
+      (λ ht.
+          let hlt0 : ltb 0 (length (drop off bs)) ≡ true = grind (auto, lengths, ht) in
+          let hch : take 16 (drop 0 (drop off bs)) ≡ take 16 (drop off bs) =
+              ap (take 16) (drop-drop 0 off bs ∙ ap (λ n. drop n bs) omega) in
+          let x = of_big_endian (specs.pad16 (take 16 (drop off bs))) in
+          let next = ghash_mul_spec (bit_xor acc x) h in
+          let clen = length (take 16 (drop off bs)) in
+          let hrec : specs.ghash_blocks_fuel next h (drop off bs) clen f
+                     ≡ specs.ghash_blocks_fuel next h bs (off + clen) f =
+              sym (ghash_blocks_fuel_drop next h (drop off bs) clen f)
+              ∙ ap (λ l. specs.ghash_blocks_fuel next h l 0 f) (drop-drop clen off bs ∙ ap (λ n. drop n bs) omega)
+              ∙ ghash_blocks_fuel_drop next h bs (off + clen) f in
+          grind only (ht, hlt0, hch, hrec))
+      (λ hf.
+          let hge0 : ltb 0 (length (drop off bs)) ≡ false = grind (auto, lengths, hf) in
+          grind only (hf, hge0))
+
+pub aes_gcm-ghash_update_slice_fast4-gh4-preserved {𝓁} :
+    aes_gcm-ghash_update_slice_fast4-gh4-preserved-goal {𝓁}
+aes_gcm-ghash_update_slice_fast4-gh4-preserved known =
+    let off = known.gh4.off in
+    let len = known.len-len.result in
+    let bs = known.args.data.now in
+    let hlen : len ≡ length bs = known.len-len.ensures.value in
+    let h64 : off + 64 ≤ length bs = omega only (known.gh4-test.is, hlen) in
+    let blk = known.index.result.now in
+    let hblk_eq : blk ≡ take 64 (drop off bs) =
+        known.index.ensures.value
+        ∙ ext_get_or 0 _ _ (grind (auto, lengths, h64)) λ k hk.
+            grind (auto, elements, lengths, h64, hk) in
+    let h0 : take 16 blk ≡ take 16 (drop off bs) =
+        rw hblk_eq (ext_get_or 0 _ _ (grind (auto, lengths, h64)) λ k hk. grind (auto, elements, lengths, h64, hk)) in
+    let h1 : take 16 (drop 16 blk) ≡ take 16 (drop (off + 16) bs) =
+        rw hblk_eq (ext_get_or 0 _ _ (grind (auto, lengths, h64)) λ k hk. grind (auto, elements, lengths, h64, hk)) in
+    let h2 : take 16 (drop 32 blk) ≡ take 16 (drop (off + 32) bs) =
+        rw hblk_eq (ext_get_or 0 _ _ (grind (auto, lengths, h64)) λ k hk. grind (auto, elements, lengths, h64, hk)) in
+    let h3 : take 16 (drop 48 blk) ≡ take 16 (drop (off + 48) bs) =
+        rw hblk_eq (ext_get_or 0 _ _ (grind (auto, lengths, h64)) λ k hk. grind (auto, elements, lengths, h64, hk)) in
+    let hp0 = pad16_of_len16 (take 16 (drop off bs)) (grind (auto, lengths, h64)) in
+    let hp1 = pad16_of_len16 (take 16 (drop (off + 16) bs)) (grind (auto, lengths, h64)) in
+    let hp2 = pad16_of_len16 (take 16 (drop (off + 32) bs)) (grind (auto, lengths, h64)) in
+    let hp3 = pad16_of_len16 (take 16 (drop (off + 48) bs)) (grind (auto, lengths, h64)) in
+    (omega only (known.gh4.invariant.0, known.gh4-test.is, known.off.is),
+     λ h hvalid.
+       let hmul = rw (h0, h1, h2, h3, sym hp0, sym hp1, sym hp2, sym hp3) at (known.ghash_mul4_slice-acc.ensures.value h hvalid) in
+       let s4 : len - off ≡ suc (suc (suc (suc (len - off - 4)))) = omega only known.gh4-test.is in
+       let h_step = ap (specs.ghash_blocks_fuel known.gh4.acc h bs off) s4 in
+       let h_irrel = ghash_blocks_fuel_step known.ghash_mul4_slice-acc.result h bs
+           (off + 64) (len - off - 4) (len - (off + 64))
+           (omega only (known.gh4-test.is, hlen))
+           (omega only (known.gh4-test.is, hlen)) in
+       let hinv = known.gh4.invariant.1 h hvalid in
+       grind (auto, lengths, hmul, h_step, h_irrel, hinv, known.off.is, known.gh4-test.is, hlen))
+
+pub aes_gcm-ghash_update_slice_fast4-returns {𝓁} :
+    aes_gcm-ghash_update_slice_fast4-returns-goal {𝓁}
+aes_gcm-ghash_update_slice_fast4-returns known h hvalid =
+    let off = known.gh4.off in
+    let len = known.len-len.result in
+    let bs = known.args.data.now in
+    let hlen : len ≡ length bs = known.len-len.ensures.value in
+    let htail : known.index-2.result.now ≡ drop off bs =
+        known.index-2.ensures.value
+        ∙ ext_get_or 0 _ _ (grind (auto, lengths, hlen, known.gh4.invariant.0)) λ k hk.
+            grind (auto, elements, lengths, hlen, known.gh4.invariant.0, hk) in
+    let hres = known.ghash_update_slice_fast.ensures.value h hvalid.1 in
+    let hdrop = ghash_blocks_fuel_drop known.gh4.acc h bs off (len - off) in
+    let hinv = known.gh4.invariant.1 h hvalid in
+    grind (auto, lengths, hres, htail, hdrop, hinv, hlen, known.gh4.invariant.0)
+
+pub aes_gcm-ghash_compute_fast-returns {𝓁} : aes_gcm-ghash_compute_fast-returns-goal {𝓁}
+unfolding ghash_compute_spec
+aes_gcm-ghash_compute_fast-returns known h hvalid =
+    grind (auto, with_powers,
+        known.ghash_update_slice_fast-acc.ensures.value h hvalid.1,
+        known.ghash_update_slice_fast4-acc.ensures.value h hvalid,
+        known.ghash_mul_fast-final_acc.ensures.value h hvalid.1,
+        known.to_be_bytes.ensures.value)
+
+xor_bytes_append : (a1 a2 b1 b2 : List ℕ) → length a1 ≡ length b1
+    → specs.xor_bytes_list (a1 ++ a2) (b1 ++ b2) ≡ specs.xor_bytes_list a1 b1 ++ specs.xor_bytes_list a2 b2
+xor_bytes_append [] _ [] _ _ = refl
+xor_bytes_append [] _ (_ ∷ _) _ h = absurd (omega only h)
+xor_bytes_append (_ ∷ _) _ [] _ h = absurd (omega only h)
+xor_bytes_append (x ∷ xs) a2 (y ∷ ys) b2 h =
+    ap (λ t. bit_xor x y ∷ t) (xor_bytes_append xs a2 ys b2 (omega only h))
+
+pub aes_gcm-xor_block16_in_place-returns {𝓁} : aes_gcm-xor_block16_in_place-returns-goal {𝓁}
+aes_gcm-xor_block16_in_place-returns known =
+    let old = known.args.buf.old in
+    let off = known.args.off in
+    let v = known.simd_xor16-v.result in
+    let hpart_old : known.index.result.now ≡ take 16 (drop off old) =
+        known.index.ensures.value
+        ∙ ext_get_or 0 _ _ (grind (auto, lengths, known.requires)) λ k hk.
+            grind (auto, elements, lengths, known.requires, hk) in
+    let hv : v ≡ specs.xor_bytes_list (take 16 (drop off old)) known.args.ks.now =
+        known.simd_xor16-v.ensures.value
+        ∙ ap (λ t. specs.xor_bytes_list t known.from_array.result) (known.from_slice.ensures.value ∙ ap (take 16) hpart_old ∙ grind (auto, lengths, known.requires))
+        ∙ ap (specs.xor_bytes_list (take 16 (drop off old))) known.from_array.ensures.value in
+    let hnew : known.args.buf.new ≡ (take off old ++ v) ++ drop (off + 16) old =
+        let h_tk : take off (take (off + 16) old) ≡ take off old =
+            ext_get_or 0 _ _ (grind (auto, lengths, known.requires)) λ k hk.
+                grind (auto, elements, lengths, known.requires, hk) in
+        let h_pn : known.index-2.result.new ≡ v =
+            known.end-value
+            ∙ known.copy_to_slice.ensures.value
+            ∙ ap (λ t. v ++ t) (grind (auto, lengths, known.index-2.ensures.value.0, known.requires, is_nil))
+            ∙ append-nil v in
+        known.end-buf ∙ known.index-2.ensures.value.1 ∙ rw (h_tk, h_pn) refl in
+    let hlen : length known.args.buf.new ≡ length old =
+        ap length hnew ∙ grind (auto, lengths, known.requires, known.simd_xor16-v.range-length) in
+    let h_pre : take off known.args.buf.new ≡ take off old =
+        ext_get_or 0 _ _ (grind (auto, lengths, hlen, known.requires)) λ k hk.
+            rw hnew (grind (auto, elements, lengths, known.requires, known.simd_xor16-v.range-length, hk)) in
+    let h_mid : take 16 (drop off known.args.buf.new) ≡ specs.xor_bytes_list (take 16 (drop off old)) known.args.ks.now =
+        ext_get_or 0 _ _ (grind (auto, lengths, hlen, known.requires, hv, known.simd_xor16-v.range-length)) λ k hk.
+            rw (hnew, sym hv) (grind (auto, elements, lengths, known.requires, known.simd_xor16-v.range-length, hk)) in
+    let h_post : drop (off + 16) known.args.buf.new ≡ drop (off + 16) old =
+        ext_get_or 0 _ _ (grind (auto, lengths, hlen, known.requires)) λ k hk.
+            rw hnew (grind (auto, elements, lengths, known.requires, known.simd_xor16-v.range-length, hk)) in
+    (hlen, h_pre, h_mid, h_post)
+
+take_split16 : (xs : List ℕ) (off : ℕ) → off + 16 ≤ length xs
+    → take (off + 16) xs ≡ take off xs ++ take 16 (drop off xs)
+take_split16 xs off hle =
+    ext_get_or 0 _ _ (grind (auto, lengths, hle)) λ k hk.
+        by_bool (ltb k off)
+          (λ ht. grind (auto, elements, lengths, hle, ht))
+          (λ hf. grind (auto, elements, lengths, hle, hk, hf))
+
+drop_split16 : (xs : List ℕ) (off : ℕ) → off + 16 ≤ length xs
+    → drop off xs ≡ take 16 (drop off xs) ++ drop (off + 16) xs
+drop_split16 xs off hle =
+    ext_get_or 0 _ _ (grind (auto, lengths, hle)) λ k hk.
+        by_bool (ltb k 16)
+          (λ ht. grind (auto, elements, lengths, hle, ht))
+          (λ hf. grind (auto, elements, lengths, hle, hk, hf))
+
+ctr_step16_inv :
+    (rk : List (List ℕ)) (nonce orig buf buf1 ks : List ℕ) (off len ctr ctr1 : ℕ)
+    → off + 16 ≤ len → length orig ≡ len → length buf ≡ len → length buf1 ≡ len → length ks ≡ 16
+    → ctr1 ≡ (ctr + 1) % 2 ^ 32
+    → ks ≡ aes128_block_spec rk (specs.ctr_block_spec nonce ctr)
+    → drop off buf ≡ drop off orig
+    → take off buf1 ≡ take off buf
+    → take 16 (drop off buf1) ≡ specs.xor_bytes_list (take 16 (drop off buf)) ks
+    → drop (off + 16) buf1 ≡ drop (off + 16) buf
+    → take off buf ++ specs.xor_bytes_list (drop off orig) (specs.ctr_keystream_fuel rk nonce ctr (len - off) (len - off))
+      ≡ specs.xor_bytes_list orig (specs.ctr_keystream_fuel rk nonce 2 len len)
+    → (drop (off + 16) buf1 ≡ drop (off + 16) orig)
+      × (take (off + 16) buf1 ++ specs.xor_bytes_list (drop (off + 16) orig) (specs.ctr_keystream_fuel rk nonce ctr1 (len - (off + 16)) (len - (off + 16)))
+         ≡ specs.xor_bytes_list orig (specs.ctr_keystream_fuel rk nonce 2 len len))
+ctr_step16_inv rk nonce orig buf buf1 ks off len ctr ctr1 hle horig hbuf hbuf1 hks hctr hks_eq hdrop hpre hmid hpost hinv =
+    let hd16 : drop (off + 16) buf1 ≡ drop (off + 16) orig =
+        hpost ∙ sym (drop-drop 16 off buf) ∙ ap (drop 16) hdrop ∙ drop-drop 16 off orig in
+    let h_tk_orig : take 16 (drop off buf) ≡ take 16 (drop off orig) = ap (take 16) hdrop in
+    let h_tk16 : take (off + 16) buf1 ≡ take off buf ++ specs.xor_bytes_list (take 16 (drop off orig)) ks =
+        take_split16 buf1 off (omega only (hle, hbuf1))
+        ∙ ap (λ t. t ++ take 16 (drop off buf1)) hpre
+        ∙ ap (λ t. take off buf ++ t) (hmid ∙ ap (λ t. specs.xor_bytes_list t ks) h_tk_orig) in
+    let h_fuel_step : specs.ctr_keystream_fuel rk nonce ctr (len - off) (len - off)
+                      ≡ ks ++ specs.ctr_keystream_fuel rk nonce ctr1 (len - (off + 16)) (len - (off + 16)) =
+        let rem = len - off in
+        let st : rem ≡ suc (rem - 1) = omega only hle in
+        let h_irrel = ctr_keystream_fuel_step rk nonce ((ctr + 1) % 2 ^ 32) (rem - 16) (rem - 1) (rem - 16)
+            (omega only hle) omega in
+        let h_tkks : take 16 ks ≡ ks = take_of_length-le ks {i = 16} (omega only hks) in
+        ap (specs.ctr_keystream_fuel rk nonce ctr rem) st
+        ∙ grind (auto, lengths, hle, hks_eq, h_tkks, h_irrel, hctr) in
+    let h_xor_split : specs.xor_bytes_list (drop off orig) (specs.ctr_keystream_fuel rk nonce ctr (len - off) (len - off))
+                      ≡ specs.xor_bytes_list (take 16 (drop off orig)) ks
+                        ++ specs.xor_bytes_list (drop (off + 16) orig) (specs.ctr_keystream_fuel rk nonce ctr1 (len - (off + 16)) (len - (off + 16))) =
+        ap (λ t. specs.xor_bytes_list t (specs.ctr_keystream_fuel rk nonce ctr (len - off) (len - off))) (drop_split16 orig off (omega only (hle, horig)))
+        ∙ ap (specs.xor_bytes_list (take 16 (drop off orig) ++ drop (off + 16) orig)) h_fuel_step
+        ∙ xor_bytes_append (take 16 (drop off orig)) (drop (off + 16) orig) ks _ (grind (auto, lengths, hle, horig, hks)) in
+    let h_inv1 =
+        ap (λ t. t ++ specs.xor_bytes_list (drop (off + 16) orig) (specs.ctr_keystream_fuel rk nonce ctr1 (len - (off + 16)) (len - (off + 16)))) h_tk16
+        ∙ append_assoc (take off buf) (specs.xor_bytes_list (take 16 (drop off orig)) ks) _
+        ∙ ap (λ t. take off buf ++ t) (sym h_xor_split)
+        ∙ hinv in
+    (hd16, h_inv1)
+
+pub aes_gcm-ctr_xor_in_place-ctr2-preserved {𝓁} : aes_gcm-ctr_xor_in_place-ctr2-preserved-goal {𝓁}
+aes_gcm-ctr_xor_in_place-ctr2-preserved known =
+    let rk = known.args.rk.now in
+    let nonce = known.args.nonce.now in
+    let orig = known.args.buf.old in
+    let len = known.len-len.result in
+    let off = known.ctr2.off in
+    let ctr = known.ctr2.counter in
+    let c1 = known.wrapping_add.result in
+    let c2 = known.wrapping_add-counter.result in
+    let hc1 : c1 ≡ (ctr + 1) % 2 ^ 32 = grind (auto, with_powers, known.wrapping_add.ensures.low_bits, known.wrapping_add.range) in
+    let hc2 : c2 ≡ (c1 + 1) % 2 ^ 32 =
+        let h2 : c2 ≡ (ctr + 2) % 2 ^ 32 = grind (auto, with_powers, known.wrapping_add-counter.ensures.low_bits, known.wrapping_add-counter.range) in
+        h2 ∙ grind (auto, with_powers, hc1) in
+    let ks0 = known.aes128_encrypt_2blocks-ks0.result.0 in
+    let ks1 = known.aes128_encrypt_2blocks-ks0.result.1 in
+    let hks0 : ks0 ≡ aes128_block_spec rk (specs.ctr_block_spec nonce ctr) =
+        known.aes128_encrypt_2blocks-ks0.ensures.value.0 ∙ ap (aes128_block_spec rk) known.make_counter_block-b0.ensures.value in
+    let hks1 : ks1 ≡ aes128_block_spec rk (specs.ctr_block_spec nonce c1) =
+        known.aes128_encrypt_2blocks-ks0.ensures.value.1 ∙ ap (aes128_block_spec rk) known.make_counter_block-b1.ensures.value in
+    let step1 = ctr_step16_inv rk nonce orig known.ctr2.buf known.borrow-xor_block16_in_place.new ks0 off len ctr c1
+        (omega only known.ctr2-test.is)
+        (sym known.len-len.ensures.value)
+        known.ctr2.invariant.1
+        (known.borrow-xor_block16_in_place.length ∙ known.ctr2.invariant.1)
+        known.aes128_encrypt_2blocks-ks0.range-field-0-length
+        hc1 hks0
+        known.ctr2.invariant.2
+        known.xor_block16_in_place.ensures.value.1
+        known.xor_block16_in_place.ensures.value.2
+        known.xor_block16_in_place.ensures.value.3
+        known.ctr2.invariant.3 in
+    let step2 = ctr_step16_inv rk nonce orig known.borrow-xor_block16_in_place.new known.borrow-xor_block16_in_place-2.new ks1 (off + 16) len c1 c2
+        (omega only known.ctr2-test.is)
+        (sym known.len-len.ensures.value)
+        (known.borrow-xor_block16_in_place.length ∙ known.ctr2.invariant.1)
+        (known.borrow-xor_block16_in_place-2.length ∙ known.borrow-xor_block16_in_place.length ∙ known.ctr2.invariant.1)
+        known.aes128_encrypt_2blocks-ks0.range-field-1-length
+        hc2 hks1
+        step1.0
+        known.xor_block16_in_place-2.ensures.value.1
+        known.xor_block16_in_place-2.ensures.value.2
+        known.xor_block16_in_place-2.ensures.value.3
+        step1.1 in
+    let hoff : off + 16 + 16 ≡ known.off.result = omega only known.off.is in
+    (omega only (known.ctr2-test.is, known.off.is),
+     known.borrow-xor_block16_in_place-2.length ∙ known.borrow-xor_block16_in_place.length ∙ known.ctr2.invariant.1,
+     rw hoff at step2.0,
+     rw hoff at step2.1)
+
+xor_bytes_take_rhs : (xs ks : List ℕ) → length xs ≤ length ks
+    → specs.xor_bytes_list xs (take (length xs) ks) ≡ specs.xor_bytes_list xs ks
+xor_bytes_take_rhs [] _ _ = refl
+xor_bytes_take_rhs (_ ∷ _) [] h = absurd (omega only h)
+xor_bytes_take_rhs (x ∷ xs) (k ∷ ks) h = ap (λ t. bit_xor x k ∷ t) (xor_bytes_take_rhs xs ks (omega only h))
+
+pub aes_gcm-ctr_xor_in_place-ctr_tail-init {𝓁} : aes_gcm-ctr_xor_in_place-ctr_tail-init-goal {𝓁}
+aes_gcm-ctr_xor_in_place-ctr_tail-init known =
+    let rk = known.args.rk.now in
+    let nonce = known.args.nonce.now in
+    let orig = known.args.buf.old in
+    let len = known.len-len.result in
+    let after16 : (known.if-len-ge16.off ≤ len)
+                  × (len - known.if-len-ge16.off < 16)
+                  × (length known.if-len-ge16.buf ≡ len)
+                  × (drop known.if-len-ge16.off known.if-len-ge16.buf ≡ drop known.if-len-ge16.off orig)
+                  × (take known.if-len-ge16.off known.if-len-ge16.buf ++ specs.xor_bytes_list (drop known.if-len-ge16.off orig)
+                      (specs.ctr_keystream_fuel rk nonce known.if-len-ge16.counter (len - known.if-len-ge16.off) (len - known.if-len-ge16.off))
+                     ≡ specs.xor_bytes_list orig (specs.ctr_keystream_fuel rk nonce 2 len len)) =
+        elim known.if-len-ge16.branch [
+          | inl way ↦
+              let hc1 : way.wrapping_add-counter-then-len-ge16.result ≡ (known.ctr2.counter + 1) % 2 ^ 32 =
+                  grind (auto, with_powers, way.wrapping_add-counter-then-len-ge16.ensures.low_bits, way.wrapping_add-counter-then-len-ge16.range) in
+              let hks : way.aes128_encrypt_block-ks.result ≡ aes128_block_spec rk (specs.ctr_block_spec nonce known.ctr2.counter) =
+                  way.aes128_encrypt_block-ks.ensures.value ∙ ap (aes128_block_spec rk) way.make_counter_block.ensures.value in
+              let st = ctr_step16_inv rk nonce orig known.ctr2.buf way.borrow-xor_block16_in_place-then-len-ge16.new way.aes128_encrypt_block-ks.result
+                  known.ctr2.off len known.ctr2.counter way.wrapping_add-counter-then-len-ge16.result
+                  (omega only way.if-len-ge16.is)
+                  (sym known.len-len.ensures.value)
+                  known.ctr2.invariant.1
+                  (way.borrow-xor_block16_in_place-then-len-ge16.length ∙ known.ctr2.invariant.1)
+                  way.aes128_encrypt_block-ks.range-length
+                  hc1 hks
+                  known.ctr2.invariant.2
+                  way.xor_block16_in_place-then-len-ge16.ensures.value.1
+                  way.xor_block16_in_place-then-len-ge16.ensures.value.2
+                  way.xor_block16_in_place-then-len-ge16.ensures.value.3
+                  known.ctr2.invariant.3 in
+              (omega only (way.if-len-ge16.is, way.off.is, way.off-is),
+               omega only (known.ctr2-test.is, way.if-len-ge16.is, way.off.is, way.off-is),
+               rw (sym way.buf-is) at (way.borrow-xor_block16_in_place-then-len-ge16.length ∙ known.ctr2.invariant.1),
+               rw (sym way.buf-is, sym way.off.is, sym way.off-is) at st.0,
+               rw (sym way.buf-is, sym way.off.is, sym way.off-is, sym way.counter-is) at st.1)
+          | inr way ↦
+              (rw (sym way.off-is) at known.ctr2.invariant.0,
+               rw (sym way.off-is) at way.if-len-ge16.is,
+               rw (sym way.buf-is) at known.ctr2.invariant.1,
+               rw (sym way.buf-is, sym way.off-is) at known.ctr2.invariant.2,
+               rw (sym way.buf-is, sym way.off-is, sym way.counter-is) at known.ctr2.invariant.3)
+        ] in
+    let off = known.if-len-ge16.off in
+    let rem = known.rem.result in
+    let ks = known.aes128_encrypt_block-ks-then-off-len.result in
+    let hks : ks ≡ aes128_block_spec rk (specs.ctr_block_spec nonce known.if-len-ge16.counter) =
+        known.aes128_encrypt_block-ks-then-off-len.ensures.value ∙ ap (aes128_block_spec rk) known.make_counter_block-then-off-len.ensures.value in
+    let hfuel : specs.ctr_keystream_fuel rk nonce known.if-len-ge16.counter (len - off) (len - off) ≡ take (len - off) ks =
+        let st : len - off ≡ suc (len - off - 1) = omega only known.if-off-len.is in
+        let hz : specs.ctr_keystream_fuel rk nonce ((known.if-len-ge16.counter + 1) % 2 ^ 32) 0 (len - off - 1) ≡ [] =
+            ctr_keystream_fuel_step rk nonce _ 0 (len - off - 1) 0 omega omega in
+        ap (specs.ctr_keystream_fuel rk nonce known.if-len-ge16.counter (len - off)) st
+        ∙ grind (auto, after16.1, known.if-off-len.is, hks, hz, append-nil) in
+    let hlen_drop : length (drop off orig) ≡ len - off =
+        grind (auto, lengths, known.len-len.ensures.value, after16.0) in
+    let hxor_eq : specs.xor_bytes_list (drop off orig) ks
+                  ≡ specs.xor_bytes_list (drop off orig) (take (len - off) ks) =
+        sym (ap (λ n. specs.xor_bytes_list (drop off orig) (take n ks)) (sym hlen_drop)
+             ∙ xor_bytes_take_rhs (drop off orig) ks (omega only (hlen_drop, after16.1, known.aes128_encrypt_block-ks-then-off-len.range-length))) in
+    let hz0 : off + 0 ≡ off = omega in
+    (omega,
+     after16.2,
+     refl,
+     rw hz0 after16.3,
+     rw hz0 (ap (λ t. take off known.if-len-ge16.buf ++ t) (hxor_eq ∙ ap (specs.xor_bytes_list (drop off orig)) (sym hfuel)) ∙ after16.4))
+
+pub aes_gcm-ctr_xor_in_place-ctr_tail-preserved {𝓁} : aes_gcm-ctr_xor_in_place-ctr_tail-preserved-goal {𝓁}
+aes_gcm-ctr_xor_in_place-ctr_tail-preserved known =
+    let buf = known.ctr_tail.buf in
+    let orig = known.args.buf.old in
+    let off = known.if-len-ge16.off in
+    let j = known.ctr_tail.j in
+    let ks = known.aes128_encrypt_block-ks-then-off-len.result in
+    let v = bit_xor known.element-buf.value known.element-ks.value in
+    let buf1 = set buf (off + j) v in
+    let hlen1 : length buf1 ≡ known.len-len.result =
+        grind (auto, lengths, known.ctr_tail.invariant.1) in
+    let hlt_pos : off + j < length buf = omega only (known.ctr_tail.invariant.1, known.ctr_tail-test.is, known.rem.is) in
+    let h_drop_next : drop (off + (j + 1)) buf1 ≡ drop (off + (j + 1)) orig =
+        let heq : off + (j + 1) ≡ (off + j) + 1 = omega in
+        rw heq (drop_set_next buf orig (off + j) v hlt_pos
+            (omega only (hlt_pos, known.ctr_tail.invariant.1, known.len-len.ensures.value))
+            known.ctr_tail.invariant.3) in
+    let h_el_orig : known.element-buf.value ≡ get_or orig (off + j) 0 =
+        let h1 : known.element-buf.value ≡ get_or buf (off + j) 0 =
+            sym (get_or_some 0 buf (off + j) _ known.element-buf.is) in
+        let h2 : get_or (drop (off + j) buf) 0 0 ≡ get_or (drop (off + j) orig) 0 0 =
+            ap (λ xs. get_or xs 0 0) known.ctr_tail.invariant.3 in
+        h1 ∙ grind (auto, elements, lengths, hlt_pos, known.ctr_tail.invariant.1, known.len-len.ensures.value, h2) in
+    let h_el_ks : known.element-ks.value ≡ get_or ks j 0 =
+        sym (get_or_some 0 ks j _ known.element-ks.is) in
+    let h_tk_step : take (off + (j + 1)) buf1 ≡ take (off + j) buf ++ [ v ] =
+        ext_get_or 0 _ _ (grind (auto, lengths, hlt_pos)) λ k hk.
+            by_bool (ltb k (off + j))
+              (λ ht. grind (auto, elements, lengths, hlt_pos, ht))
+              (λ hf.
+                  let keq : k ≡ off + j = grind (auto, lengths, hlt_pos, hk, hf) in
+                  grind (auto, elements, lengths, hlt_pos, keq)) in
+    let h_drop_orig_cons : drop (off + j) orig ≡ get_or orig (off + j) 0 ∷ drop (off + (j + 1)) orig =
+        ext_get_or 0 _ _ (grind (auto, lengths, hlt_pos, known.ctr_tail.invariant.1, known.len-len.ensures.value)) λ k hk.
+            grind (auto, elements, lengths, hlt_pos, known.ctr_tail.invariant.1, known.len-len.ensures.value, hk) in
+    let h_drop_ks_cons : drop j ks ≡ get_or ks j 0 ∷ drop (j + 1) ks =
+        let hj16 : j < length ks =
+            let hrem16 : known.rem.result < 16 =
+                elim known.if-len-ge16.branch [
+                  | inl way ↦ omega only (known.ctr2-test.is, way.if-len-ge16.is, way.off.is, way.off-is, known.rem.is)
+                  | inr way ↦ omega only (way.if-len-ge16.is, way.off-is, known.rem.is)
+                ] in
+            omega only (known.ctr_tail-test.is, hrem16, known.aes128_encrypt_block-ks-then-off-len.range-length) in
+        ext_get_or 0 _ _ (grind (auto, lengths, hj16)) λ k hk.
+            grind (auto, elements, lengths, hj16, hk) in
+    let h_xor_step : specs.xor_bytes_list (drop (off + j) orig) (drop j ks)
+                     ≡ [ v ] ++ specs.xor_bytes_list (drop (off + (j + 1)) orig) (drop (j + 1) ks) =
+        ap (λ t. specs.xor_bytes_list t (drop j ks)) h_drop_orig_cons
+        ∙ ap (specs.xor_bytes_list (get_or orig (off + j) 0 ∷ drop (off + (j + 1)) orig)) h_drop_ks_cons
+        ∙ ap (λ t. t ∷ specs.xor_bytes_list (drop (off + (j + 1)) orig) (drop (j + 1) ks))
+            (ap (λ a. bit_xor a (get_or ks j 0)) (sym h_el_orig) ∙ ap (bit_xor known.element-buf.value) (sym h_el_ks)) in
+    let h_inv_next =
+        ap (λ t. t ++ specs.xor_bytes_list (drop (off + (j + 1)) orig) (drop (j + 1) ks)) h_tk_step
+        ∙ append_assoc (take (off + j) buf) [ v ] _
+        ∙ ap (λ t. take (off + j) buf ++ t) (sym h_xor_step)
+        ∙ known.ctr_tail.invariant.4 in
+    (omega only (known.ctr_tail-test.is, known.j.is),
+     hlen1,
+     refl,
+     rw (sym known.j.is) at h_drop_next,
+     rw (sym known.j.is) at h_inv_next)
+
+pub aes_gcm-ctr_xor_in_place-returns {𝓁} : aes_gcm-ctr_xor_in_place-returns-goal {𝓁}
+unfolding gcm_keystream_spec
+aes_gcm-ctr_xor_in_place-returns known =
+    let rk = known.args.rk.now in
+    let nonce = known.args.nonce.now in
+    let orig = known.args.buf.old in
+    let len = known.len-len.result in
+    let hlen_eq : len ≡ length orig = known.len-len.ensures.value in
+    let hres : (length known.if-off-len.buf ≡ len)
+               × (known.if-off-len.buf ≡ specs.xor_bytes_list orig (specs.ctr_keystream_fuel rk nonce 2 len len)) =
+        elim known.if-off-len.branch [
+          | inl way ↦
+              let jeq : way.ctr_tail.j ≡ way.rem.result = omega only (way.ctr_tail.invariant.0, way.ctr_tail-test.is) in
+              let hfull : known.if-len-ge16.off + way.ctr_tail.j ≡ len = omega only (jeq, way.rem.is, way.if-off-len.is) in
+              let htk : take (known.if-len-ge16.off + way.ctr_tail.j) way.ctr_tail.buf ≡ way.ctr_tail.buf =
+                  rw hfull (take_of_length-le way.ctr_tail.buf {i = len} (omega only way.ctr_tail.invariant.1)) in
+              let hdr : drop (known.if-len-ge16.off + way.ctr_tail.j) orig ≡ [] =
+                  rw hfull (drop_of_length-le orig {i = len} (omega only hlen_eq)) in
+              let hfin : way.ctr_tail.buf ≡ specs.xor_bytes_list orig (specs.ctr_keystream_fuel rk nonce 2 len len) =
+                  sym (append-nil way.ctr_tail.buf)
+                  ∙ sym (ap (λ t. t ++ []) htk)
+                  ∙ ap (λ t. take (known.if-len-ge16.off + way.ctr_tail.j) way.ctr_tail.buf ++ specs.xor_bytes_list t (drop way.ctr_tail.j way.aes128_encrypt_block-ks-then-off-len.result)) (sym hdr)
+                  ∙ way.ctr_tail.invariant.4 in
+              (rw (sym way.buf-is) at way.ctr_tail.invariant.1, rw (sym way.buf-is) at hfin)
+          | inr way ↦
+              let after16 : (known.if-len-ge16.off ≤ len)
+                            × (length known.if-len-ge16.buf ≡ len)
+                            × (take known.if-len-ge16.off known.if-len-ge16.buf ++ specs.xor_bytes_list (drop known.if-len-ge16.off orig)
+                                (specs.ctr_keystream_fuel rk nonce known.if-len-ge16.counter (len - known.if-len-ge16.off) (len - known.if-len-ge16.off))
+                               ≡ specs.xor_bytes_list orig (specs.ctr_keystream_fuel rk nonce 2 len len)) =
+                  elim known.if-len-ge16.branch [
+                    | inl w16 ↦
+                        let hc1 : w16.wrapping_add-counter-then-len-ge16.result ≡ (known.ctr2.counter + 1) % 2 ^ 32 =
+                            grind (auto, with_powers, w16.wrapping_add-counter-then-len-ge16.ensures.low_bits, w16.wrapping_add-counter-then-len-ge16.range) in
+                        let hks : w16.aes128_encrypt_block-ks.result ≡ aes128_block_spec rk (specs.ctr_block_spec nonce known.ctr2.counter) =
+                            w16.aes128_encrypt_block-ks.ensures.value ∙ ap (aes128_block_spec rk) w16.make_counter_block.ensures.value in
+                        let st = ctr_step16_inv rk nonce orig known.ctr2.buf w16.borrow-xor_block16_in_place-then-len-ge16.new w16.aes128_encrypt_block-ks.result
+                            known.ctr2.off len known.ctr2.counter w16.wrapping_add-counter-then-len-ge16.result
+                            (omega only w16.if-len-ge16.is)
+                            (sym hlen_eq)
+                            known.ctr2.invariant.1
+                            (w16.borrow-xor_block16_in_place-then-len-ge16.length ∙ known.ctr2.invariant.1)
+                            w16.aes128_encrypt_block-ks.range-length
+                            hc1 hks
+                            known.ctr2.invariant.2
+                            w16.xor_block16_in_place-then-len-ge16.ensures.value.1
+                            w16.xor_block16_in_place-then-len-ge16.ensures.value.2
+                            w16.xor_block16_in_place-then-len-ge16.ensures.value.3
+                            known.ctr2.invariant.3 in
+                        (omega only (w16.if-len-ge16.is, w16.off.is, w16.off-is),
+                         rw (sym w16.buf-is) at (w16.borrow-xor_block16_in_place-then-len-ge16.length ∙ known.ctr2.invariant.1),
+                         rw (sym w16.buf-is, sym w16.off.is, sym w16.off-is, sym w16.counter-is) at st.1)
+                    | inr w16 ↦
+                        (rw (sym w16.off-is) at known.ctr2.invariant.0,
+                         rw (sym w16.buf-is) at known.ctr2.invariant.1,
+                         rw (sym w16.buf-is, sym w16.off-is, sym w16.counter-is) at known.ctr2.invariant.3)
+                  ] in
+              let hoff_eq : known.if-len-ge16.off ≡ len = omega only (after16.0, way.if-off-len.is) in
+              let htk : take known.if-len-ge16.off known.if-len-ge16.buf ≡ known.if-len-ge16.buf =
+                  rw hoff_eq (take_of_length-le known.if-len-ge16.buf {i = len} (omega only after16.1)) in
+              let hdr : drop known.if-len-ge16.off orig ≡ [] =
+                  rw hoff_eq (drop_of_length-le orig {i = len} (omega only hlen_eq)) in
+              let hfin : known.if-len-ge16.buf ≡ specs.xor_bytes_list orig (specs.ctr_keystream_fuel rk nonce 2 len len) =
+                  sym (append-nil known.if-len-ge16.buf)
+                  ∙ sym (ap (λ t. t ++ []) htk)
+                  ∙ ap (λ t. take known.if-len-ge16.off known.if-len-ge16.buf ++ specs.xor_bytes_list t (specs.ctr_keystream_fuel rk nonce known.if-len-ge16.counter (len - known.if-len-ge16.off) (len - known.if-len-ge16.off))) (sym hdr)
+                  ∙ after16.2 in
+              (rw (sym way.buf-is) at after16.1, rw (sym way.buf-is) at hfin)
+        ] in
+    (ap length known.end-buf ∙ hres.0 ∙ hlen_eq,
+     known.end-buf ∙ hres.1 ∙ ap (λ n. specs.xor_bytes_list orig (specs.ctr_keystream_fuel rk nonce 2 n n)) hlen_eq)

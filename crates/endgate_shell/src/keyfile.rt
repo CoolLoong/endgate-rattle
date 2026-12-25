@@ -1,0 +1,819 @@
+use endgate_auth::encode_subject_public_key_info;
+use endgate_crypto::{
+    CertPublicKey, P256SigningKey, P384SigningKey, TAG_INTEGER, TAG_OCTET_STRING, TAG_OID,
+    TAG_SEQUENCE, Uuid, decode_standard, encode_standard, parse_x509_der, read_der_tlv,
+    strip_leading_zeros,
+};
+use endgate_net::{TlsServerConfig, TlsServerKey};
+use std::fs::{self, File};
+use std::io::Write;
+use std::os::linux;
+
+const P384_OID_TAGGED: [u8; 9] = [0xa0, 0x07, 0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x22];
+const OID_RSA_ENCRYPTION: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
+const OID_EC_PUBLIC_KEY: [u8; 7] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
+const OID_PRIME256V1: [u8; 8] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
+const OID_SECP384R1: [u8; 5] = [0x2b, 0x81, 0x04, 0x00, 0x22];
+
+#[total]
+fn push_der_len(out: &mut Vec<u8>, len: usize) {
+    if len < 128 {
+        out.push(len as u8);
+    } else if len < 256 {
+        out.push(0x81);
+        out.push(len as u8);
+    } else {
+        out.push(0x82);
+        out.push(((len >> 8) & 0xff) as u8);
+        out.push((len & 0xff) as u8);
+    }
+}
+
+#[total]
+fn wrap_der(tag: u8, body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(body.len().saturating_add(4));
+    out.push(tag);
+    push_der_len(&mut out, body.len());
+    out.extend_from_copies(body);
+    out
+}
+
+#[total]
+pub fn encode_p384_sec1_pem(key: &P384SigningKey) -> Option<String> {
+    let vk = key.verifying_key()?;
+    let priv_bytes = key.to_bytes();
+    let version: [u8; 3] = [0x02, 0x01, 0x01];
+    let priv_tlv = wrap_der(TAG_OCTET_STRING, priv_bytes);
+
+    let mut pub_bits = Vec::with_capacity(98);
+    pub_bits.push(0x00);
+    pub_bits.push(0x04);
+    pub_bits.extend_from_copies(vk.x_bytes());
+    pub_bits.extend_from_copies(vk.y_bytes());
+    let bit_tlv = wrap_der(0x03, pub_bits.as_slice());
+    let pub_tagged = wrap_der(0xa1, bit_tlv.as_slice());
+
+    let mut seq_body = Vec::with_capacity(170);
+    seq_body.extend_from_copies(&version);
+    seq_body.extend_from_copies(priv_tlv.as_slice());
+    seq_body.extend_from_copies(&P384_OID_TAGGED);
+    seq_body.extend_from_copies(pub_tagged.as_slice());
+    let der = wrap_der(TAG_SEQUENCE, seq_body.as_slice());
+
+    let b64 = encode_standard(der.as_slice());
+    let b64_bytes = b64.as_bytes();
+    let mut pem = String::from("-----BEGIN EC PRIVATE KEY-----\n");
+    let mut off: usize = 0;
+    'pem_l: while off < b64_bytes.len() {
+        let rem = b64_bytes.len() - off;
+        let step = if rem > 64 { 64 } else { rem };
+        if let Ok(chunk) = core::str::from_utf8(&b64_bytes[off..off + step]) {
+            pem.push_str(chunk);
+            pem.push_str("\n");
+        }
+        off += step;
+    }
+    pem.push_str("-----END EC PRIVATE KEY-----\n");
+    Some(pem)
+}
+
+#[total]
+pub fn encode_p384_spki_pem(key: &P384SigningKey) -> Option<String> {
+    let vk = key.verifying_key()?;
+    let b64 = encode_subject_public_key_info(&vk);
+    let b64_bytes = b64.as_bytes();
+    let mut pem = String::from("-----BEGIN PUBLIC KEY-----\n");
+    let mut off: usize = 0;
+    'spki_l: while off < b64_bytes.len() {
+        let rem = b64_bytes.len() - off;
+        let step = if rem > 64 { 64 } else { rem };
+        if let Ok(chunk) = core::str::from_utf8(&b64_bytes[off..off + step]) {
+            pem.push_str(chunk);
+            pem.push_str("\n");
+        }
+        off += step;
+    }
+    pem.push_str("-----END PUBLIC KEY-----\n");
+    Some(pem)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ForwardingKeyStatus {
+    Created,
+    Matched,
+    Mismatched,
+}
+
+#[partial]
+fn strip_ascii_ws(s: &str) -> Vec<u8> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i: usize = 0;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if c != 32 && c != 9 && c != 10 && c != 13 {
+            out.push(c);
+        }
+        i += 1;
+    }
+    out
+}
+
+#[partial]
+#[unconfined]
+pub fn sync_forwarding_key_file(
+    path: &str,
+    key: &P384SigningKey,
+) -> Result<ForwardingKeyStatus, String> {
+    let Some(pem) = encode_p384_spki_pem(key) else {
+        return Err(String::from("unable to encode forwarding public key"));
+    };
+    match fs::read_to_string(path) {
+        Ok(existing) => {
+            if strip_ascii_ws(existing.as_str()) == strip_ascii_ws(pem.as_str()) {
+                Ok(ForwardingKeyStatus::Matched)
+            } else {
+                Ok(ForwardingKeyStatus::Mismatched)
+            }
+        }
+        Err(_) => {
+            if let Some(dir) = parent_directory(path) {
+                if fs::create_dir_all(dir).is_err() {
+                    return Err(String::from("unable to create forwarding key directory"));
+                }
+            }
+            match File::create(path) {
+                Ok(mut f) => {
+                    if f.write_all(pem.as_bytes()).is_err() {
+                        return Err(String::from("unable to write forwarding key file"));
+                    }
+                    Ok(ForwardingKeyStatus::Created)
+                }
+                Err(_) => Err(String::from("unable to create forwarding key file")),
+            }
+        }
+    }
+}
+
+#[total]
+fn extract_sec1_priv48(der: &[u8]) -> Option<[u8; 48]> {
+    let (seq, _) = read_der_tlv(der)?;
+    if seq.tag != TAG_SEQUENCE {
+        return None;
+    }
+    let body = seq.value.as_slice();
+    let (ver, off1) = read_der_tlv(body)?;
+    if ver.tag != 0x02 || off1 >= body.len() {
+        return None;
+    }
+    let (elem2, off2) = read_der_tlv(&body[off1..body.len()])?;
+    if elem2.tag == TAG_OCTET_STRING && elem2.value.len() == 48 {
+        let mut out = [0u8; 48];
+        out.copy_from_slice(elem2.value.as_slice());
+        return Some(out);
+    }
+    if elem2.tag == TAG_SEQUENCE && off1 + off2 < body.len() {
+        let (oct, _) = read_der_tlv(&body[off1 + off2..body.len()])?;
+        if oct.tag == TAG_OCTET_STRING {
+            let inner = oct.value.as_slice();
+            let (iseq, _) = read_der_tlv(inner)?;
+            if iseq.tag != TAG_SEQUENCE {
+                return None;
+            }
+            let ibody = iseq.value.as_slice();
+            let (_, ioff1) = read_der_tlv(ibody)?;
+            if ioff1 >= ibody.len() {
+                return None;
+            }
+            let (ipriv, _) = read_der_tlv(&ibody[ioff1..ibody.len()])?;
+            if ipriv.tag == TAG_OCTET_STRING && ipriv.value.len() == 48 {
+                let mut out = [0u8; 48];
+                out.copy_from_slice(ipriv.value.as_slice());
+                return Some(out);
+            }
+        }
+    }
+    None
+}
+
+#[total]
+pub fn parse_p384_pem(pem: &str) -> Option<P384SigningKey> {
+    let bytes = pem.as_bytes();
+    let mut b64_clean = Vec::with_capacity(bytes.len());
+    let mut pos: usize = 0;
+    let mut in_body = false;
+    'pp_l: while pos < bytes.len() {
+        let mut end = pos;
+        'pp_e: while end < bytes.len() && bytes[end] != 10 {
+            end += 1;
+        }
+        let mut trim_end = end;
+        if trim_end > pos && bytes[trim_end - 1] == 13 {
+            trim_end -= 1;
+        }
+        let line = &bytes[pos..trim_end];
+        if line.len() >= 11 && &line[0..11] == b"-----BEGIN " {
+            in_body = true;
+        } else if line.len() >= 9 && &line[0..9] == b"-----END " {
+            break;
+        } else if in_body {
+            let mut k: usize = 0;
+            'pp_c: while k < line.len() {
+                let c = line[k];
+                if c != 32 && c != 9 {
+                    b64_clean.push(c);
+                }
+                k += 1;
+            }
+        }
+        pos = if end < bytes.len() { end + 1 } else { bytes.len() };
+    }
+    let Ok(b64_str) = core::str::from_utf8(b64_clean.as_slice()) else {
+        return None;
+    };
+    let der = decode_standard(b64_str)?;
+    let raw = extract_sec1_priv48(der.as_slice())?;
+    P384SigningKey::from_bytes(raw)
+}
+
+#[partial]
+#[unconfined]
+pub fn fill_random_bytes(buf: &mut [u8]) -> bool {
+    let total = buf.len();
+    let mut off: usize = 0;
+    while off < total {
+        let rc = linux::getrandom(&mut buf[off..total], 0);
+        if rc > 0 {
+            let n = rc as usize;
+            if n <= total - off {
+                off += n;
+            } else {
+                return false;
+            }
+        } else if rc == -4 {
+            continue;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+#[partial]
+#[unconfined]
+pub fn generate_random_p384_key() -> Option<P384SigningKey> {
+    let mut attempt: usize = 0;
+    while attempt < 16 {
+        attempt += 1;
+        let mut raw = [0u8; 48];
+        if !fill_random_bytes(&mut raw) {
+            return None;
+        }
+        if let Some(k) = P384SigningKey::from_bytes(raw) {
+            return Some(k);
+        }
+    }
+    None
+}
+
+#[total]
+fn parent_directory(path: &str) -> Option<&str> {
+    let b = path.as_bytes();
+    let mut i = b.len();
+    'pd_s: while i > 0 {
+        i -= 1;
+        if b[i] == b'/' {
+            if i == 0 {
+                return None;
+            }
+            if path.is_char_boundary(i) {
+                let (p, _) = path.split_at(i);
+                return Some(p);
+            }
+            return None;
+        }
+    }
+    None
+}
+
+#[partial]
+#[unconfined]
+pub fn generate_random_uuid_v4() -> String {
+    let mut b = [0u8; 16];
+    let _ = fill_random_bytes(&mut b);
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    Uuid::from_bytes(b).to_dashed_string()
+}
+
+#[partial]
+#[unconfined]
+pub fn load_or_create_server_identity_key(path: &str) -> Result<(P384SigningKey, bool), String> {
+    match fs::read_to_string(path) {
+        Ok(pem) => match parse_p384_pem(pem.as_str()) {
+            Some(key) => Ok((key, false)),
+            None => Err(String::from("expected an unencrypted P-384 private key in PEM")),
+        },
+        Err(_) => {
+            let Some(key) = generate_random_p384_key() else {
+                return Err(String::from("unable to generate P-384 server identity key"));
+            };
+            let Some(pem) = encode_p384_sec1_pem(&key) else {
+                return Err(String::from("unable to encode P-384 server identity key"));
+            };
+            if let Some(dir) = parent_directory(path) {
+                if fs::create_dir_all(dir).is_err() {
+                    return Err(String::from("unable to create key directory"));
+                }
+            }
+            match File::create(path) {
+                Ok(mut f) => {
+                    if f.write_all(pem.as_bytes()).is_err() {
+                        return Err(String::from("unable to write server identity key"));
+                    }
+                    Ok((key, true))
+                }
+                Err(_) => Err(String::from("unable to create server identity key file")),
+            }
+        }
+    }
+}
+
+#[total]
+fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= b'0' && b <= b'9' {
+        Some(b - b'0')
+    } else if b >= b'a' && b <= b'f' {
+        Some(b - b'a' + 10)
+    } else if b >= b'A' && b <= b'F' {
+        Some(b - b'A' + 10)
+    } else {
+        None
+    }
+}
+
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn parse_hex_32(s: &str) -> Option<[u8; 32]> {
+    let raw = s.as_bytes();
+    let mut start: usize = 0;
+    while start < raw.len()
+        && (raw[start] == 32 || raw[start] == 9 || raw[start] == 10 || raw[start] == 13)
+    {
+        start += 1;
+    }
+    let mut end = raw.len();
+    while end > start
+        && end <= raw.len()
+        && (raw[end - 1] == 32 || raw[end - 1] == 9 || raw[end - 1] == 10 || raw[end - 1] == 13)
+    {
+        end -= 1;
+    }
+    if raw.len() < 64 || end <= start || end - start != 64 || start > raw.len() - 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    let mut i: usize = 0;
+    while i < 32 {
+        let base = start.saturating_add(i * 2);
+        if base >= raw.len() || base + 1 >= raw.len() {
+            return None;
+        }
+        let hi = hex_nibble(raw[base])?;
+        let lo = hex_nibble(raw[base + 1])?;
+        out[i] = (hi << 4) | lo;
+        i += 1;
+    }
+    Some(out)
+}
+
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn encode_hex_32(bytes: &[u8; 32]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out: Vec<u8> = Vec::with_capacity(64);
+    let mut i: usize = 0;
+    while i < 32 {
+        out.push(HEX[(bytes[i] >> 4) as usize]);
+        out.push(HEX[(bytes[i] & 0x0f) as usize]);
+        i += 1;
+    }
+    match core::str::from_utf8(out.as_slice()) {
+        Ok(s) => String::from(s),
+        Err(_) => String::new(),
+    }
+}
+
+#[partial]
+#[never_panics]
+fn parse_pem_blocks(pem: &str) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let bytes = pem.as_bytes();
+    let mut blocks: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut pos: usize = 0;
+    let mut active_label: Option<String> = None;
+    let mut b64_buf: Vec<u8> = Vec::new();
+
+    while pos < bytes.len() {
+        let mut end = pos;
+        while end < bytes.len() && bytes[end] != 10 {
+            end += 1;
+        }
+        if end > bytes.len() || end < pos {
+            break;
+        }
+        let mut trim_end = end;
+        if trim_end > pos && trim_end <= bytes.len() && bytes[trim_end - 1] == 13 {
+            trim_end -= 1;
+        }
+        if trim_end < pos || trim_end > bytes.len() {
+            break;
+        }
+        let line = &bytes[pos..trim_end];
+        if line.len() >= 16
+            && &line[0..11] == b"-----BEGIN "
+            && &line[line.len() - 5..line.len()] == b"-----"
+        {
+            if active_label.is_some() {
+                return Err(String::from("nested PEM BEGIN marker"));
+            }
+            let Ok(lbl) = core::str::from_utf8(&line[11..line.len() - 5]) else {
+                return Err(String::from("invalid UTF-8 in PEM header"));
+            };
+            active_label = Some(String::from(lbl));
+            b64_buf.clear();
+        } else if line.len() >= 14
+            && &line[0..9] == b"-----END "
+            && &line[line.len() - 5..line.len()] == b"-----"
+        {
+            let Some(lbl) = active_label.take() else {
+                return Err(String::from("unexpected PEM END marker"));
+            };
+            let Ok(end_lbl) = core::str::from_utf8(&line[9..line.len() - 5]) else {
+                return Err(String::from("invalid UTF-8 in PEM footer"));
+            };
+            if lbl.as_str() != end_lbl {
+                return Err(String::from("mismatched PEM BEGIN/END markers"));
+            }
+            let Ok(b64_str) = core::str::from_utf8(b64_buf.as_slice()) else {
+                return Err(String::from("invalid base64 in PEM block"));
+            };
+            let Some(der) = decode_standard(b64_str) else {
+                return Err(String::from("unable to decode PEM base64"));
+            };
+            blocks.push((lbl, der));
+            b64_buf.clear();
+        } else if active_label.is_some() {
+            let mut k: usize = 0;
+            while k < line.len() {
+                let c = line[k];
+                if c != 32 && c != 9 {
+                    b64_buf.push(c);
+                }
+                k += 1;
+            }
+        }
+        pos = if end < bytes.len() {
+            end + 1
+        } else {
+            bytes.len()
+        };
+    }
+
+    if active_label.is_some() {
+        return Err(String::from("unterminated PEM block"));
+    }
+    Ok(blocks)
+}
+
+#[partial]
+#[never_panics]
+pub fn parse_cert_chain_pem(pem: &str) -> Result<Vec<Vec<u8>>, String> {
+    let blocks = parse_pem_blocks(pem)?;
+    let mut chain: Vec<Vec<u8>> = Vec::new();
+    let mut i: usize = 0;
+    while i < blocks.len() {
+        if blocks[i].0.as_str() == "CERTIFICATE" {
+            chain.push(blocks[i].1.clone());
+        }
+        i += 1;
+    }
+    if chain.is_empty() {
+        return Err(String::from("no CERTIFICATE blocks found in tls-certificate"));
+    }
+    Ok(chain)
+}
+
+#[partial]
+#[never_panics]
+fn pad_be_32(raw: &[u8]) -> Option<[u8; 32]> {
+    let trimmed = strip_leading_zeros(raw);
+    if trimmed.is_empty() || trimmed.len() > 32 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    let pad = 32 - trimmed.len();
+    out[pad..32].copy_from_slice(trimmed);
+    Some(out)
+}
+
+#[partial]
+#[never_panics]
+fn pad_be_48(raw: &[u8]) -> Option<[u8; 48]> {
+    let trimmed = strip_leading_zeros(raw);
+    if trimmed.is_empty() || trimmed.len() > 48 {
+        return None;
+    }
+    let mut out = [0u8; 48];
+    let pad = 48 - trimmed.len();
+    out[pad..48].copy_from_slice(trimmed);
+    Some(out)
+}
+
+#[partial]
+#[never_panics]
+fn der_positive_int_be(raw: &[u8]) -> Option<Vec<u8>> {
+    if raw.is_empty() || (raw[0] & 0x80) != 0 {
+        return None;
+    }
+    let trimmed = strip_leading_zeros(raw);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(trimmed.len());
+    out.extend_from_copies(trimmed);
+    Some(out)
+}
+
+#[partial]
+#[never_panics]
+fn curve_bits_from_oid(oid: &[u8]) -> Option<u16> {
+    if oid == &OID_PRIME256V1 {
+        Some(256)
+    } else if oid == &OID_SECP384R1 {
+        Some(384)
+    } else {
+        None
+    }
+}
+
+#[partial]
+#[never_panics]
+fn parse_ec_sec1_key(der: &[u8], expected_bits: Option<u16>) -> Option<TlsServerKey> {
+    let (seq, _) = read_der_tlv(der)?;
+    if seq.tag != TAG_SEQUENCE {
+        return None;
+    }
+    let body = seq.value.as_slice();
+    let (ver, off1) = read_der_tlv(body)?;
+    if ver.tag != TAG_INTEGER || off1 >= body.len() {
+        return None;
+    }
+    let (priv_tlv, off2) = read_der_tlv(&body[off1..body.len()])?;
+    if priv_tlv.tag != TAG_OCTET_STRING {
+        return None;
+    }
+    let mut curve_bits = expected_bits;
+    let mut pos = off1 + off2;
+    while pos < body.len() {
+        let (tlv, step) = read_der_tlv(&body[pos..body.len()])?;
+        if step == 0 || step > body.len() - pos {
+            return None;
+        }
+        pos += step;
+        if tlv.tag == 0xa0 {
+            let (oid_tlv, _) = read_der_tlv(tlv.value.as_slice())?;
+            if oid_tlv.tag != TAG_OID {
+                return None;
+            }
+            let bits = curve_bits_from_oid(oid_tlv.value.as_slice())?;
+            if let Some(exp) = curve_bits {
+                if exp != bits {
+                    return None;
+                }
+            }
+            curve_bits = Some(bits);
+        }
+    }
+    let bits = match curve_bits {
+        Some(b) => b,
+        None => {
+            if priv_tlv.value.len() == 32 {
+                256
+            } else if priv_tlv.value.len() == 48 {
+                384
+            } else {
+                return None;
+            }
+        }
+    };
+    match bits {
+        256 => {
+            let raw = pad_be_32(priv_tlv.value.as_slice())?;
+            let sk = P256SigningKey::from_bytes(raw)?;
+            Some(TlsServerKey::EcP256(sk))
+        }
+        384 => {
+            let raw = pad_be_48(priv_tlv.value.as_slice())?;
+            let sk = P384SigningKey::from_bytes(raw)?;
+            Some(TlsServerKey::EcP384(sk))
+        }
+        _ => None,
+    }
+}
+
+#[partial]
+#[never_panics]
+fn parse_rsa_pkcs1_key(der: &[u8]) -> Option<TlsServerKey> {
+    let (seq, _) = read_der_tlv(der)?;
+    if seq.tag != TAG_SEQUENCE {
+        return None;
+    }
+    let body = seq.value.as_slice();
+    let (ver, off1) = read_der_tlv(body)?;
+    if ver.tag != TAG_INTEGER || off1 >= body.len() {
+        return None;
+    }
+    let (n_tlv, off2) = read_der_tlv(&body[off1..body.len()])?;
+    if n_tlv.tag != TAG_INTEGER || off2 > body.len() - off1 {
+        return None;
+    }
+    let p2 = off1 + off2;
+    if p2 >= body.len() {
+        return None;
+    }
+    let (e_tlv, off3) = read_der_tlv(&body[p2..body.len()])?;
+    if e_tlv.tag != TAG_INTEGER || off3 > body.len() - p2 {
+        return None;
+    }
+    let p3 = p2 + off3;
+    if p3 >= body.len() {
+        return None;
+    }
+    let (d_tlv, _) = read_der_tlv(&body[p3..body.len()])?;
+    if d_tlv.tag != TAG_INTEGER {
+        return None;
+    }
+    let n = der_positive_int_be(n_tlv.value.as_slice())?;
+    let e = der_positive_int_be(e_tlv.value.as_slice())?;
+    let d = der_positive_int_be(d_tlv.value.as_slice())?;
+    if n.len() < 128 || n.len() > 512 || d.len() > n.len() {
+        return None;
+    }
+    Some(TlsServerKey::Rsa { n, e, d })
+}
+
+#[partial]
+#[never_panics]
+fn parse_pkcs8_key(der: &[u8]) -> Option<TlsServerKey> {
+    let (seq, _) = read_der_tlv(der)?;
+    if seq.tag != TAG_SEQUENCE {
+        return None;
+    }
+    let body = seq.value.as_slice();
+    let (ver, off1) = read_der_tlv(body)?;
+    if ver.tag != TAG_INTEGER || off1 >= body.len() {
+        return None;
+    }
+    let (alg_seq, off2) = read_der_tlv(&body[off1..body.len()])?;
+    if alg_seq.tag != TAG_SEQUENCE || off2 > body.len() - off1 {
+        return None;
+    }
+    let p2 = off1 + off2;
+    if p2 >= body.len() {
+        return None;
+    }
+    let (priv_oct, _) = read_der_tlv(&body[p2..body.len()])?;
+    if priv_oct.tag != TAG_OCTET_STRING {
+        return None;
+    }
+    let alg_body = alg_seq.value.as_slice();
+    let (alg_oid, aoff) = read_der_tlv(alg_body)?;
+    if alg_oid.tag != TAG_OID {
+        return None;
+    }
+    if alg_oid.value.as_slice() == &OID_RSA_ENCRYPTION {
+        parse_rsa_pkcs1_key(priv_oct.value.as_slice())
+    } else if alg_oid.value.as_slice() == &OID_EC_PUBLIC_KEY {
+        let mut expected_bits: Option<u16> = None;
+        if aoff < alg_body.len() {
+            let (param_tlv, _) = read_der_tlv(&alg_body[aoff..alg_body.len()])?;
+            if param_tlv.tag == TAG_OID {
+                expected_bits = Some(curve_bits_from_oid(param_tlv.value.as_slice())?);
+            }
+        }
+        parse_ec_sec1_key(priv_oct.value.as_slice(), expected_bits)
+    } else {
+        None
+    }
+}
+
+#[partial]
+#[never_panics]
+pub fn parse_tls_private_key_pem(pem: &str) -> Result<TlsServerKey, String> {
+    let blocks = parse_pem_blocks(pem)?;
+    let mut i: usize = 0;
+    while i < blocks.len() {
+        let lbl = blocks[i].0.as_str();
+        let der = blocks[i].1.as_slice();
+        match lbl {
+            "ENCRYPTED PRIVATE KEY" => {
+                return Err(String::from(
+                    "encrypted TLS private keys are not supported",
+                ));
+            }
+            "PRIVATE KEY" => {
+                if let Some(k) = parse_pkcs8_key(der) {
+                    return Ok(k);
+                }
+                return Err(String::from(
+                    "unsupported or invalid PKCS#8 private key (expected EC P-256, EC P-384, or RSA)",
+                ));
+            }
+            "EC PRIVATE KEY" => {
+                if let Some(k) = parse_ec_sec1_key(der, None) {
+                    return Ok(k);
+                }
+                return Err(String::from(
+                    "unsupported or invalid EC private key (expected P-256 or P-384)",
+                ));
+            }
+            "RSA PRIVATE KEY" => {
+                if let Some(k) = parse_rsa_pkcs1_key(der) {
+                    return Ok(k);
+                }
+                return Err(String::from(
+                    "unsupported or invalid RSA private key (expected 1024-4096 bit unencrypted RSA key)",
+                ));
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    Err(String::from(
+        "no supported private key block found in tls-certificate-key",
+    ))
+}
+
+#[partial]
+#[never_panics]
+fn key_matches_cert_pubkey(key: &TlsServerKey, pubkey: &CertPublicKey) -> bool {
+    match (key, pubkey) {
+        (TlsServerKey::EcP256(sk), CertPublicKey::EcP256(vk)) => sk.verifying_key() == Some(*vk),
+        (TlsServerKey::EcP384(sk), CertPublicKey::EcP384(vk)) => sk.verifying_key() == Some(*vk),
+        (TlsServerKey::Rsa { n, e, .. }, CertPublicKey::Rsa { n: cn, e: ce }) => {
+            strip_leading_zeros(n.as_slice()) == strip_leading_zeros(cn.as_slice())
+                && strip_leading_zeros(e.as_slice()) == strip_leading_zeros(ce.as_slice())
+        }
+        _ => false,
+    }
+}
+
+#[partial]
+#[unconfined]
+pub fn load_tls_server_config(
+    cert_path: &str,
+    key_path: &str,
+) -> Result<TlsServerConfig, String> {
+    if cert_path.is_empty() || key_path.is_empty() {
+        return Err(String::from(
+            "tls-certificate and tls-certificate-key must both be set",
+        ));
+    }
+    let Ok(cert_pem) = fs::read_to_string(cert_path) else {
+        let mut m = String::from("unable to read tls-certificate file: ");
+        m.push_str(cert_path);
+        return Err(m);
+    };
+    let Ok(key_pem) = fs::read_to_string(key_path) else {
+        let mut m = String::from("unable to read tls-certificate-key file: ");
+        m.push_str(key_path);
+        return Err(m);
+    };
+    let cert_chain = parse_cert_chain_pem(cert_pem.as_str())?;
+    let key = parse_tls_private_key_pem(key_pem.as_str())?;
+    if cert_chain.is_empty() {
+        return Err(String::from("no CERTIFICATE blocks found in tls-certificate"));
+    }
+    let Ok(leaf) = parse_x509_der(cert_chain[0].as_slice()) else {
+        return Err(String::from(
+            "unable to parse leaf certificate in tls-certificate",
+        ));
+    };
+    let mut ci: usize = 1;
+    while ci < cert_chain.len() {
+        if parse_x509_der(cert_chain[ci].as_slice()).is_err() {
+            return Err(String::from(
+                "unable to parse intermediate certificate in tls-certificate",
+            ));
+        }
+        ci += 1;
+    }
+    if !key_matches_cert_pubkey(&key, &leaf.public_key) {
+        return Err(String::from(
+            "tls-certificate-key does not match tls-certificate public key",
+        ));
+    }
+    Ok(TlsServerConfig { cert_chain, key })
+}

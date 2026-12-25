@@ -1,0 +1,165 @@
+use crate::config::ProxyConfig;
+use crate::kernel::{Kernel, ReplyTarget};
+use crate::limits::RatelimiterCore;
+use crate::messages::{
+    MSG_EVACUATION_FAILED, MSG_RELOAD_FAILED, MSG_RELOAD_SUCCESS, MSG_RESTART_ONLY_WARN,
+};
+use crate::routing::{lookup_server_target_with_dyn, next_server_with_dyn};
+use endgate_formats::Level;
+use endgate_protocol::{consts, encode};
+use endgate_session::{
+    Clock, CloseMode, Effect, LoggerName, Player, PlayerId, ServerTarget, close_player_links,
+    close_with_disconnect, link_current_server, send_client_one,
+};
+
+impl Kernel {
+    fn reply_reload_waiters(&mut self, msg: &str, fx: &mut Vec<Effect>) {
+        let waiters = core::mem::replace(&mut self.reload_waiters, Vec::new());
+        let mut i: usize = 0;
+        'rw_l: while i < waiters.len() {
+            match waiters[i] {
+                ReplyTarget::Console(ticket) => {
+                    let mut lines = Vec::with_capacity(1);
+                    lines.push(String::from(msg));
+                    fx.push(Effect::Reply { ticket, lines });
+                }
+                ReplyTarget::Player(pid) => {
+                    if let Some(entry) = self.players.take(pid) {
+                        if let Player::Online(ref on) = entry.player {
+                            let frame = encode::encode_text(on.data.version, msg);
+                            send_client_one(pid, Some(on.data.compression), frame, fx);
+                        }
+                        self.players.put(pid, entry);
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+
+    pub(crate) fn on_config_text(
+        &mut self,
+        clock: Clock,
+        text: Option<String>,
+        fx: &mut Vec<Effect>,
+    ) {
+        let Some(raw) = text else {
+            self.reply_reload_waiters(MSG_RELOAD_FAILED, fx);
+            return;
+        };
+        let Ok(mut new_cfg) = ProxyConfig::from_toml_str(raw.as_str()) else {
+            self.reply_reload_waiters(MSG_RELOAD_FAILED, fx);
+            return;
+        };
+        let report = new_cfg.validate();
+        if !report.is_valid() {
+            self.reply_reload_waiters(MSG_RELOAD_FAILED, fx);
+            return;
+        }
+        let restart_changed = new_cfg.get_bind() != self.config.get_bind()
+            || new_cfg.is_online_mode() != self.config.is_online_mode()
+            || new_cfg.get_tls_certificate() != self.config.get_tls_certificate()
+            || new_cfg.get_tls_certificate_key() != self.config.get_tls_certificate_key();
+        if restart_changed {
+            Kernel::log_msg(
+                fx,
+                Level::Warn,
+                LoggerName::ProxyServer,
+                String::from(MSG_RESTART_ONLY_WARN),
+            );
+        }
+        new_cfg.keep_restart_settings(&self.config);
+        self.ip_limiter = RatelimiterCore::create_with_milliseconds(new_cfg.get_login_ratelimit());
+        self.cmd_limiter =
+            RatelimiterCore::create_with_milliseconds(new_cfg.get_command_rate_limit());
+        self.config = new_cfg;
+        self.refresh_command_inject_cache();
+
+        let ids = self.players.ids();
+        let mut switches: Vec<(PlayerId, ServerTarget)> = Vec::new();
+        let mut i: usize = 0;
+        'ev_l: while i < ids.len() {
+            let pid = ids[i];
+            if let Some(mut entry) = self.players.take(pid) {
+                let mut should_evac = false;
+                if let Player::Online(ref on) = entry.player {
+                    if let Some(cur) = link_current_server(&on.link) {
+                        if lookup_server_target_with_dyn(
+                            &self.config,
+                            self.dynamic_servers.as_slice(),
+                            cur,
+                        )
+                        .is_none()
+                        {
+                            should_evac = true;
+                        }
+                    }
+                }
+                if should_evac {
+                    let mut next_target: Option<ServerTarget> = None;
+                    let mut ver_comp: Option<(endgate_protocol::ProtocolVersion, endgate_formats::Compression)> =
+                        None;
+                    if let Player::Online(ref mut on) = entry.player {
+                        let cur_copy = link_current_server(&on.link).map(String::from);
+                        on.data.route.next_index = 0;
+                        next_target = next_server_with_dyn(
+                            &self.config,
+                            self.dynamic_servers.as_slice(),
+                            &mut on.data.route,
+                            cur_copy.as_deref(),
+                            None,
+                            cur_copy.as_deref(),
+                        );
+                        ver_comp = Some((on.data.version, on.data.compression));
+                    }
+                    match next_target {
+                        Some(target) => {
+                            self.players.put(pid, entry);
+                            switches.push((pid, target));
+                        }
+                        None => {
+                            let old_p = core::mem::replace(
+                                &mut entry.player,
+                                Player::Closing(endgate_session::Closing {
+                                    deadline_ms: u64::MAX,
+                                    was_online: None,
+                                }),
+                            );
+                            let was_online = close_player_links(old_p, CloseMode::Graceful, fx);
+                            self.registry.remove(pid);
+                            if let Some((v, comp)) = ver_comp {
+                                let next_p = close_with_disconnect(
+                                    pid,
+                                    v,
+                                    Some(comp),
+                                    consts::disconnect_reason_disconnected(v),
+                                    MSG_EVACUATION_FAILED,
+                                    clock.mono_ms,
+                                    was_online,
+                                    fx,
+                                );
+                                let dummy = core::mem::replace(&mut entry.player, next_p);
+                                let _ = close_player_links(dummy, CloseMode::Abort, fx);
+                            }
+                            self.players.put(pid, entry);
+                        }
+                    }
+                } else {
+                    self.players.put(pid, entry);
+                }
+            }
+            i += 1;
+        }
+        let mut s_idx: usize = 0;
+        'ev_s: while s_idx < switches.len() {
+            let pid = switches[s_idx].0;
+            let target = switches[s_idx].1.clone();
+            self.start_switch_to_target(pid, target, clock, fx);
+            s_idx += 1;
+        }
+        self.sync_stats_and_motd(fx);
+        self.motd_dirty = true;
+        fx.push(Effect::NotifyReload);
+        self.reply_reload_waiters(MSG_RELOAD_SUCCESS, fx);
+    }
+}

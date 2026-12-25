@@ -1,0 +1,33 @@
+from Prim.Native.Nat use ℕ, ◌≤◌
+from Rattle.endgate_protocol_gen.types use commands-Commands as Commands
+from native.List use length, lengths, take, take-append_of_le, take-length, take-take
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, sym, ◌∙◌, ◌≡◌
+
+abbrev pub enum_values_prefix : Commands → Commands → Type 0
+enum_values_prefix (Commands.A old) (Commands.A new) =
+    take (length old.enum_values) new.enum_values ≡ old.enum_values
+
+abbrev pub enums_prefix : Commands → Commands → Type 0
+enums_prefix (Commands.A old) (Commands.A new) =
+    take (length old.enums) new.enums ≡ old.enums
+
+pub prefix_refl : {A : Type 0} (xs : List A) → take (length xs) xs ≡ xs
+prefix_refl xs = take-length xs
+
+pub prefix_push : {A : Type 0} (xs : List A) (x : A) → take (length xs) (xs ++ [ x ]) ≡ xs
+prefix_push xs x = take-append_of_le (length xs) xs [ x ] omega ∙ take-length xs
+
+pub prefix_len : {A : Type 0} (xs ys : List A) → take (length xs) ys ≡ xs → length xs ≤ length ys
+prefix_len xs ys h =
+    let l1 : length (take (length xs) ys) ≡ length xs = ap length h in
+    grind (lengths, l1)
+
+pub prefix_trans : {A : Type 0} (xs ys zs : List A) →
+    take (length xs) ys ≡ xs → take (length ys) zs ≡ ys → take (length xs) zs ≡ xs
+prefix_trans xs ys zs h1 h2 =
+    let le : length xs ≤ length ys = prefix_len xs ys h1 in
+    let tt = take-take (length xs) (length ys) zs in
+    let t1 : take (length xs) (take (length ys) zs) ≡ take (length xs) zs = grind (tt, le) in
+    let t2 : take (length xs) (take (length ys) zs) ≡ take (length xs) ys = ap (take (length xs)) h2 in
+    sym t1 ∙ t2 ∙ h1

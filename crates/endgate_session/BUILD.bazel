@@ -1,0 +1,14 @@
+load("//bazel:defs.bzl", "rattle_library")
+
+rattle_library(
+    name = "endgate_session",
+    deps = [
+        "//crates/endgate_auth",
+        "//crates/endgate_crypto",
+        "//crates/endgate_formats",
+        "//crates/endgate_protocol",
+        "//crates/endgate_protocol_gen",
+        "//crates/endgate_wire",
+        "@rattle//library/std",
+    ],
+)

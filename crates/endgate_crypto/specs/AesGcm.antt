@@ -1,0 +1,308 @@
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.core.specs.Numbers.Bits use big_endian, of_big_endian
+from native.Bits use bit_xor_cancel_right
+from native.Bool use eqb, ltb
+from native.List use drop, get_or, length, lengths, take
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+abbrev pub aes_sbox : List ℕ
+aes_sbox = [
+  0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76,
+  0xca, 0x82, 0xc9, 0x7d, 0xfa, 0x59, 0x47, 0xf0, 0xad, 0xd4, 0xa2, 0xaf, 0x9c, 0xa4, 0x72, 0xc0,
+  0xb7, 0xfd, 0x93, 0x26, 0x36, 0x3f, 0xf7, 0xcc, 0x34, 0xa5, 0xe5, 0xf1, 0x71, 0xd8, 0x31, 0x15,
+  0x04, 0xc7, 0x23, 0xc3, 0x18, 0x96, 0x05, 0x9a, 0x07, 0x12, 0x80, 0xe2, 0xeb, 0x27, 0xb2, 0x75,
+  0x09, 0x83, 0x2c, 0x1a, 0x1b, 0x6e, 0x5a, 0xa0, 0x52, 0x3b, 0xd6, 0xb3, 0x29, 0xe3, 0x2f, 0x84,
+  0x53, 0xd1, 0x00, 0xed, 0x20, 0xfc, 0xb1, 0x5b, 0x6a, 0xcb, 0xbe, 0x39, 0x4a, 0x4c, 0x58, 0xcf,
+  0xd0, 0xef, 0xaa, 0xfb, 0x43, 0x4d, 0x33, 0x85, 0x45, 0xf9, 0x02, 0x7f, 0x50, 0x3c, 0x9f, 0xa8,
+  0x51, 0xa3, 0x40, 0x8f, 0x92, 0x9d, 0x38, 0xf5, 0xbc, 0xb6, 0xda, 0x21, 0x10, 0xff, 0xf3, 0xd2,
+  0xcd, 0x0c, 0x13, 0xec, 0x5f, 0x97, 0x44, 0x17, 0xc4, 0xa7, 0x7e, 0x3d, 0x64, 0x5d, 0x19, 0x73,
+  0x60, 0x81, 0x4f, 0xdc, 0x22, 0x2a, 0x90, 0x88, 0x46, 0xee, 0xb8, 0x14, 0xde, 0x5e, 0x0b, 0xdb,
+  0xe0, 0x32, 0x3a, 0x0a, 0x49, 0x06, 0x24, 0x5c, 0xc2, 0xd3, 0xac, 0x62, 0x91, 0x95, 0xe4, 0x79,
+  0xe7, 0xc8, 0x37, 0x6d, 0x8d, 0xd5, 0x4e, 0xa9, 0x6c, 0x56, 0xf4, 0xea, 0x65, 0x7a, 0xae, 0x08,
+  0xba, 0x78, 0x25, 0x2e, 0x1c, 0xa6, 0xb4, 0xc6, 0xe8, 0xdd, 0x74, 0x1f, 0x4b, 0xbd, 0x8b, 0x8a,
+  0x70, 0x3e, 0xb5, 0x66, 0x48, 0x03, 0xf6, 0x0e, 0x61, 0x35, 0x57, 0xb9, 0x86, 0xc1, 0x1d, 0x9e,
+  0xe1, 0xf8, 0x98, 0x11, 0x69, 0xd9, 0x8e, 0x94, 0x9b, 0x1e, 0x87, 0xe9, 0xce, 0x55, 0x28, 0xdf,
+  0x8c, 0xa1, 0x89, 0x0d, 0xbf, 0xe6, 0x42, 0x68, 0x41, 0x99, 0x2d, 0x0f, 0xb0, 0x54, 0xbb, 0x16
+]
+
+abbrev pub aes_rcon : List ℕ
+aes_rcon = [ 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36 ]
+
+abbrev pub aes_sbox_at : ℕ → ℕ
+aes_sbox_at b = get_or aes_sbox b 0
+
+abbrev pub aes_xtime : ℕ → ℕ
+aes_xtime b =
+    let s = (bit_and b 0x7f) * 2 in
+    cond (eqb (bit_and b 0x80) 0) s (bit_xor s 0x1b)
+
+abbrev pub aes_next_rk : List ℕ → ℕ → List ℕ
+aes_next_rk prev r =
+    let p0 = get_or prev 0 0 in
+    let p1 = get_or prev 1 0 in
+    let p2 = get_or prev 2 0 in
+    let p3 = get_or prev 3 0 in
+    let p4 = get_or prev 4 0 in
+    let p5 = get_or prev 5 0 in
+    let p6 = get_or prev 6 0 in
+    let p7 = get_or prev 7 0 in
+    let p8 = get_or prev 8 0 in
+    let p9 = get_or prev 9 0 in
+    let p10 = get_or prev 10 0 in
+    let p11 = get_or prev 11 0 in
+    let p12 = get_or prev 12 0 in
+    let p13 = get_or prev 13 0 in
+    let p14 = get_or prev 14 0 in
+    let p15 = get_or prev 15 0 in
+    let n0 = bit_xor (bit_xor p0 (aes_sbox_at p13)) (get_or aes_rcon r 0) in
+    let n1 = bit_xor p1 (aes_sbox_at p14) in
+    let n2 = bit_xor p2 (aes_sbox_at p15) in
+    let n3 = bit_xor p3 (aes_sbox_at p12) in
+    let n4 = bit_xor p4 n0 in
+    let n5 = bit_xor p5 n1 in
+    let n6 = bit_xor p6 n2 in
+    let n7 = bit_xor p7 n3 in
+    let n8 = bit_xor p8 n4 in
+    let n9 = bit_xor p9 n5 in
+    let n10 = bit_xor p10 n6 in
+    let n11 = bit_xor p11 n7 in
+    let n12 = bit_xor p12 n8 in
+    let n13 = bit_xor p13 n9 in
+    let n14 = bit_xor p14 n10 in
+    let n15 = bit_xor p15 n11 in
+    [ n0, n1, n2, n3, n4, n5, n6, n7, n8, n9, n10, n11, n12, n13, n14, n15 ]
+
+abbrev pub aes_expand_steps : List ℕ → ℕ → ℕ → List (List ℕ)
+aes_expand_steps prev _ zero = [ prev ]
+aes_expand_steps prev r (suc rem) = prev ∷ aes_expand_steps (aes_next_rk prev r) (r + 1) rem
+
+unfoldable pub aes128_expand_spec : List ℕ → List (List ℕ)
+aes128_expand_spec key = aes_expand_steps key 0 10
+
+abbrev pub xor_bytes_list : List ℕ → List ℕ → List ℕ
+xor_bytes_list [] _ = []
+xor_bytes_list (a ∷ at) [] = a ∷ at
+xor_bytes_list (a ∷ at) (b ∷ bt) = bit_xor a b ∷ xor_bytes_list at bt
+
+pub xor_bytes_involution : (xs ks : List ℕ) → xor_bytes_list (xor_bytes_list xs ks) ks ≡ xs
+xor_bytes_involution [] _ = refl
+xor_bytes_involution (_ ∷ _) [] = refl
+xor_bytes_involution (a ∷ at) (b ∷ bt) =
+    let h1 : bit_xor (bit_xor a b) b ≡ a = bit_xor_cancel_right a b in
+    let h2 = xor_bytes_involution at bt in
+    ap (λ x. x ∷ xor_bytes_list (xor_bytes_list at bt) bt) h1 ∙ ap (λ rest. a ∷ rest) h2
+
+abbrev pub aes_sub_shift : List ℕ → List ℕ
+aes_sub_shift s =
+    [ aes_sbox_at (get_or s 0 0), aes_sbox_at (get_or s 5 0),
+      aes_sbox_at (get_or s 10 0), aes_sbox_at (get_or s 15 0),
+      aes_sbox_at (get_or s 4 0), aes_sbox_at (get_or s 9 0),
+      aes_sbox_at (get_or s 14 0), aes_sbox_at (get_or s 3 0),
+      aes_sbox_at (get_or s 8 0), aes_sbox_at (get_or s 13 0),
+      aes_sbox_at (get_or s 2 0), aes_sbox_at (get_or s 7 0),
+      aes_sbox_at (get_or s 12 0), aes_sbox_at (get_or s 1 0),
+      aes_sbox_at (get_or s 6 0), aes_sbox_at (get_or s 11 0) ]
+
+abbrev pub aes_mix_col : List ℕ → ℕ → List ℕ
+aes_mix_col s i =
+    let a0 = get_or s i 0 in
+    let a1 = get_or s (i + 1) 0 in
+    let a2 = get_or s (i + 2) 0 in
+    let a3 = get_or s (i + 3) 0 in
+    let t = bit_xor (bit_xor (bit_xor a0 a1) a2) a3 in
+    [ bit_xor (bit_xor a0 t) (aes_xtime (bit_xor a0 a1)),
+      bit_xor (bit_xor a1 t) (aes_xtime (bit_xor a1 a2)),
+      bit_xor (bit_xor a2 t) (aes_xtime (bit_xor a2 a3)),
+      bit_xor (bit_xor a3 t) (aes_xtime (bit_xor a3 a0)) ]
+
+abbrev pub aes_mix_columns : List ℕ → List ℕ
+aes_mix_columns s =
+    aes_mix_col s 0 ++ aes_mix_col s 4 ++ aes_mix_col s 8 ++ aes_mix_col s 12
+
+pub aes_rounds : List (List ℕ) → List ℕ → ℕ → ℕ → List ℕ
+aes_rounds _ state _ zero = state
+aes_rounds rks state r (suc rem) =
+    let next = xor_bytes_list (aes_mix_columns (aes_sub_shift state)) (get_or rks r []) in
+    aes_rounds rks next (r + 1) rem
+
+pub aes_rounds_zero : (rks : List (List ℕ)) (state : List ℕ) (r : ℕ)
+    → aes_rounds rks state r 0 ≡ state
+unfolding aes_rounds
+aes_rounds_zero _ _ _ = refl
+
+pub aes_rounds_step : (rks : List (List ℕ)) (state : List ℕ) (r rem : ℕ)
+    → aes_rounds rks state r (suc rem)
+      ≡ aes_rounds rks (xor_bytes_list (aes_mix_columns (aes_sub_shift state)) (get_or rks r [])) (r + 1) rem
+unfolding aes_rounds
+aes_rounds_step _ _ _ _ = refl
+
+unfoldable pub aes128_block_spec : List (List ℕ) → List ℕ → List ℕ
+aes128_block_spec rks blk =
+    let s0 = xor_bytes_list blk (get_or rks 0 []) in
+    let s9 = aes_rounds rks s0 1 9 in
+    xor_bytes_list (aes_sub_shift s9) (get_or rks 10 [])
+
+pub ghash_mul_steps : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+ghash_mul_steps _ z _ _ zero = z
+ghash_mul_steps x z v i (suc rem) =
+    let bit = bit_and (x / (2 ^ (127 - i))) 1 in
+    let z1 = cond (eqb bit 0) z (bit_xor z v) in
+    let lsb = bit_and v 1 in
+    let v1 = v / 2 in
+    let v2 = cond (eqb lsb 0) v1 (bit_xor v1 0xe1000000000000000000000000000000) in
+    ghash_mul_steps x z1 v2 (i + 1) rem
+
+pub ghash_mul_steps_zero : (x z v i : ℕ) → ghash_mul_steps x z v i 0 ≡ z
+unfolding ghash_mul_steps
+ghash_mul_steps_zero _ _ _ _ = refl
+
+pub ghash_mul_steps_step : (x z v i rem : ℕ)
+    → ghash_mul_steps x z v i (suc rem)
+      ≡ ghash_mul_steps x
+          (cond (eqb (bit_and (x / (2 ^ (127 - i))) 1) 0) z (bit_xor z v))
+          (cond (eqb (bit_and v 1) 0) (v / 2) (bit_xor (v / 2) 0xe1000000000000000000000000000000))
+          (i + 1) rem
+unfolding ghash_mul_steps
+ghash_mul_steps_step _ _ _ _ _ = refl
+
+abbrev pub ghash_mul_x_spec : ℕ → ℕ
+ghash_mul_x_spec v =
+    cond (eqb (bit_and v 1) 0) (v / 2) (bit_xor (v / 2) 0xe1000000000000000000000000000000)
+
+unfoldable pub ghash_mul_spec : ℕ → ℕ → ℕ
+ghash_mul_spec x y = ghash_mul_steps x 0 y 0 128
+
+abbrev pub ghash_table_valid : ℕ → List ℕ → List ℕ → Type 0
+ghash_table_valid h h_hi h_lo =
+    (length h_hi ≡ 16)
+    × (length h_lo ≡ 16)
+    × ((i : ℕ) → i < 16 → get_or h_hi i 0 ≡ ghash_mul_spec (i * 2 ^ 124) h)
+    × ((i : ℕ) → i < 16 → get_or h_lo i 0 ≡ ghash_mul_spec (i * 2 ^ 120) h)
+
+abbrev pub ghash_tables4_valid :
+    ℕ → List ℕ → List ℕ → List ℕ → List ℕ → List ℕ → List ℕ → List ℕ → List ℕ → Type 0
+ghash_tables4_valid h h1_hi h1_lo h2_hi h2_lo h3_hi h3_lo h4_hi h4_lo =
+    let h2 = ghash_mul_spec h h in
+    let h3 = ghash_mul_spec h2 h in
+    let h4 = ghash_mul_spec h3 h in
+    (h < 2 ^ 128)
+    × ghash_table_valid h h1_hi h1_lo
+    × ghash_table_valid h2 h2_hi h2_lo
+    × ghash_table_valid h3 h3_hi h3_lo
+    × ghash_table_valid h4 h4_hi h4_lo
+
+abbrev pub gcm_key_valid :
+    List ℕ → List (List ℕ) → ℕ
+    → List ℕ → List ℕ → List ℕ → List ℕ → List ℕ → List ℕ → List ℕ → List ℕ → Type 0
+gcm_key_valid key rk h h1_hi h1_lo h2_hi h2_lo h3_hi h3_lo h4_hi h4_lo =
+    (rk ≡ aes128_expand_spec key)
+    × (h ≡ of_big_endian (aes128_block_spec rk [ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 ]))
+    × ghash_tables4_valid h h1_hi h1_lo h2_hi h2_lo h3_hi h3_lo h4_hi h4_lo
+
+abbrev pub pad16 : List ℕ → List ℕ
+pad16 blk =
+    [ get_or blk 0 0, get_or blk 1 0, get_or blk 2 0, get_or blk 3 0,
+      get_or blk 4 0, get_or blk 5 0, get_or blk 6 0, get_or blk 7 0,
+      get_or blk 8 0, get_or blk 9 0, get_or blk 10 0, get_or blk 11 0,
+      get_or blk 12 0, get_or blk 13 0, get_or blk 14 0, get_or blk 15 0 ]
+
+abbrev pub ghash_blocks_fuel : ℕ → ℕ → List ℕ → ℕ → ℕ → ℕ
+ghash_blocks_fuel acc _ _ _ zero = acc
+ghash_blocks_fuel acc h bs off (suc fuel) =
+    cond (ltb off (length bs))
+      (let chunk = take 16 (drop off bs) in
+       let x = of_big_endian (pad16 chunk) in
+       let next = ghash_mul_spec (bit_xor acc x) h in
+       ghash_blocks_fuel next h bs (off + length chunk) fuel)
+      acc
+
+by_bool : {A : Type 0} (b : Bool) → (b ≡ true → A) → (b ≡ false → A) → A
+by_bool true pt _ = pt refl
+by_bool false _ pf = pf refl
+
+pub ghash_blocks_fuel_step : (acc h : ℕ) (bs : List ℕ) (off f1 f2 : ℕ)
+    → length bs - off ≤ f1 → length bs - off ≤ f2
+    → ghash_blocks_fuel acc h bs off f1 ≡ ghash_blocks_fuel acc h bs off f2
+ghash_blocks_fuel_step _ _ _ _ zero zero _ _ = refl
+ghash_blocks_fuel_step acc h bs off zero (suc _) h1 _ =
+    let ge : ltb off (length bs) ≡ false = grind (auto, h1) in
+    grind only ge
+ghash_blocks_fuel_step acc h bs off (suc _) zero _ h2 =
+    let ge : ltb off (length bs) ≡ false = grind (auto, h2) in
+    grind only ge
+ghash_blocks_fuel_step acc h bs off (suc f1) (suc f2) h1 h2 =
+    by_bool (ltb off (length bs))
+      (λ ht.
+          let chunk = take 16 (drop off bs) in
+          let clen : 0 < length chunk = grind (auto, lengths, ht) in
+          let x = of_big_endian (pad16 chunk) in
+          let next = ghash_mul_spec (bit_xor acc x) h in
+          let ih = ghash_blocks_fuel_step next h bs (off + length chunk) f1 f2
+            (omega only (h1, clen)) (omega only (h2, clen)) in
+          grind only (ht, ih))
+      (λ hf. grind only hf)
+
+unfoldable pub ghash_compute_spec : ℕ → List ℕ → List ℕ → List ℕ
+ghash_compute_spec h aad ct =
+    let a1 = ghash_blocks_fuel 0 h aad 0 (length aad) in
+    let a2 = ghash_blocks_fuel a1 h ct 0 (length ct) in
+    let aad_bits = cond (ltb (length aad * 8) (2 ^ 64)) (length aad * 8) (2 ^ 64 - 1) in
+    let ct_bits = cond (ltb (length ct * 8) (2 ^ 64)) (length ct * 8) (2 ^ 64 - 1) in
+    let len_blk = aad_bits * (2 ^ 64) + ct_bits in
+    big_endian 16 (ghash_mul_spec (bit_xor a2 len_blk) h)
+
+abbrev pub ctr_block_spec : List ℕ → ℕ → List ℕ
+ctr_block_spec nonce ctr = take 12 nonce ++ big_endian 4 (ctr % (2 ^ 32))
+
+abbrev pub ctr_keystream_fuel : List (List ℕ) → List ℕ → ℕ → ℕ → ℕ → List ℕ
+ctr_keystream_fuel _ _ _ _ zero = []
+ctr_keystream_fuel rks nonce ctr rem (suc fuel) =
+    cond (eqb rem 0)
+      []
+      (let ks = aes128_block_spec rks (ctr_block_spec nonce ctr) in
+       let n = cond (ltb rem 16) rem 16 in
+       take n ks ++ ctr_keystream_fuel rks nonce ((ctr + 1) % (2 ^ 32)) (rem - n) fuel)
+
+pub ctr_keystream_fuel_step : (rks : List (List ℕ)) (nonce : List ℕ) (ctr rem f1 f2 : ℕ)
+    → rem ≤ f1 → rem ≤ f2
+    → ctr_keystream_fuel rks nonce ctr rem f1 ≡ ctr_keystream_fuel rks nonce ctr rem f2
+ctr_keystream_fuel_step _ _ _ _ zero zero _ _ = refl
+ctr_keystream_fuel_step rks nonce ctr rem zero (suc _) h1 _ =
+    let z : eqb rem 0 ≡ true = grind (auto, h1) in
+    grind only z
+ctr_keystream_fuel_step rks nonce ctr rem (suc _) zero _ h2 =
+    let z : eqb rem 0 ≡ true = grind (auto, h2) in
+    grind only z
+ctr_keystream_fuel_step rks nonce ctr rem (suc f1) (suc f2) h1 h2 =
+    by_bool (eqb rem 0)
+      (λ ht. grind only ht)
+      (λ hf.
+          let ks = aes128_block_spec rks (ctr_block_spec nonce ctr) in
+          let n = cond (ltb rem 16) rem 16 in
+          let npos : 0 < n = grind (auto, hf) in
+          let ih = ctr_keystream_fuel_step rks nonce ((ctr + 1) % (2 ^ 32)) (rem - n) f1 f2
+            (omega only (h1, npos)) (omega only (h2, npos)) in
+          let h_app = ap (λ t. take n ks ++ t) ih in
+          grind only (hf, h_app))
+
+unfoldable pub gcm_keystream_spec : List (List ℕ) → List ℕ → ℕ → List ℕ
+gcm_keystream_spec rks nonce len = ctr_keystream_fuel rks nonce 2 len len
+
+abbrev pub gcm_tag_spec : List ℕ → List ℕ → List ℕ → List ℕ → List ℕ
+gcm_tag_spec key nonce aad ct =
+    let rks = aes128_expand_spec key in
+    let h = of_big_endian (aes128_block_spec rks [ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 ]) in
+    let s0 = aes128_block_spec rks (ctr_block_spec nonce 1) in
+    let gh = ghash_compute_spec h aad ct in
+    xor_bytes_list gh s0
+
+abbrev pub gcm_seal_spec : List ℕ → List ℕ → List ℕ → List ℕ → (List ℕ × List ℕ)
+gcm_seal_spec key nonce aad pt =
+    let rks = aes128_expand_spec key in
+    let ks = gcm_keystream_spec rks nonce (length pt) in
+    let ct = xor_bytes_list pt ks in
+    (ct, gcm_tag_spec key nonce aad ct)

@@ -1,0 +1,166 @@
+use crate::addr::{parse_ip_literal, std_to_sockaddr};
+use crate::inbox::{ShardInbox, ShardMsg};
+use crate::os::SockAddr;
+use endgate_session::LegId;
+use std::collections::VecDeque;
+use std::net::{IpAddr, SocketAddr, dns::Resolver};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+
+#[derive(Drop)]
+pub enum ResolveReq {
+    Leg {
+        shard: usize,
+        leg: LegId,
+        host: String,
+        port: u16,
+    },
+    Ping {
+        slot: u32,
+        host: String,
+        port: u16,
+    },
+}
+
+#[derive(Drop)]
+struct ResolveQueue {
+    items: VecDeque<ResolveReq>,
+    stopped: bool,
+}
+
+struct ResolveShared {
+    q: Mutex<ResolveQueue>,
+    cv: Condvar,
+}
+
+impl Drop for ResolveShared {
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn drop(&mut self) {}
+}
+
+pub struct ResolverHandle {
+    shared: Arc<ResolveShared>,
+    handle: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Drop for ResolverHandle {
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn drop(&mut self) {
+        self.stop_and_join();
+    }
+}
+
+#[partial]
+#[unconfined]
+fn resolve_host_port(host: &str, port: u16) -> Option<SockAddr> {
+    if let Some(sa) = parse_ip_literal(host, port) {
+        return Some(sa);
+    }
+    if host == "localhost" {
+        return Some(SockAddr::v4([127, 0, 0, 1], port));
+    }
+    let Ok(resolver) = Resolver::of_system() else {
+        return None;
+    };
+    let Ok(addrs) = resolver.look_up(host) else {
+        return None;
+    };
+    let mut i: usize = 0;
+    while i < addrs.len() {
+        if let IpAddr::V4(_) = addrs[i] {
+            return Some(std_to_sockaddr(SocketAddr::new(addrs[i], port)));
+        }
+        i += 1;
+    }
+    if !addrs.is_empty() {
+        return Some(std_to_sockaddr(SocketAddr::new(addrs[0], port)));
+    }
+    None
+}
+
+#[partial]
+#[unconfined]
+fn run_resolver_worker(bg: Arc<ResolveShared>, shards: Vec<Arc<ShardInbox>>) {
+    loop {
+        let req = {
+            let mut guard = bg.q.lock();
+            'rw_wait: while guard.items.is_empty() && !guard.stopped {
+                guard = bg.cv.wait(guard);
+            }
+            match guard.items.pop_front() {
+                Some(r) => r,
+                None => break,
+            }
+        };
+        match req {
+            ResolveReq::Leg {
+                shard,
+                leg,
+                host,
+                port,
+            } => {
+                let addr = resolve_host_port(host.as_str(), port);
+                if shard < shards.len() {
+                    shards[shard].post(ShardMsg::LegResolved { leg, addr });
+                }
+            }
+            ResolveReq::Ping { slot, host, port } => {
+                let addr = resolve_host_port(host.as_str(), port);
+                if !shards.is_empty() {
+                    shards[0].post(ShardMsg::PingResolved { slot, addr });
+                }
+            }
+        }
+    }
+}
+
+impl ResolverHandle {
+    #[partial]
+    #[unconfined]
+    pub fn spawn(shards: Vec<Arc<ShardInbox>>) -> ResolverHandle {
+        let shared = Arc::new(ResolveShared {
+            q: Mutex::new(ResolveQueue {
+                items: VecDeque::new(),
+                stopped: false,
+            }),
+            cv: Condvar::new(),
+        });
+        let bg = Arc::clone(&shared);
+        let handle = thread::spawn(move || {
+            run_resolver_worker(bg, shards);
+        });
+        ResolverHandle {
+            shared,
+            handle: Mutex::new(Some(handle)),
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn submit(&self, req: ResolveReq) {
+        let mut guard = self.shared.q.lock();
+        if guard.stopped {
+            return;
+        }
+        guard.items.push_back(req);
+        self.shared.cv.notify_one();
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn stop_and_join(&self) {
+        {
+            let mut guard = self.shared.q.lock();
+            guard.stopped = true;
+            self.shared.cv.notify_all();
+        }
+        let h = self.handle.lock().take();
+        if let Some(handle) = h {
+            let _ = handle.join();
+        }
+    }
+}

@@ -1,0 +1,59 @@
+use crate::{Bytes, Writer};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Edit {
+    RuntimeUvar64(u64),
+    UniqueVar64(i64),
+    UniqueI64Le(i64),
+    UniqueUvar64(u64),
+    UniqueU64Le(u64),
+    ZeroU64Le,
+    FalseBool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Patch {
+    pub at: usize,
+    pub len: usize,
+    pub edit: Edit,
+}
+
+pub fn write_edit(w: &mut Writer, edit: Edit)
+    ensures { w.new ≡ w.old ++ specs.edit_bytes edit }
+{
+    match edit {
+        Edit::RuntimeUvar64(v) => w.uvarint64(v),
+        Edit::UniqueVar64(v) => w.varint64(v),
+        Edit::UniqueI64Le(v) => w.i64(v),
+        Edit::UniqueUvar64(v) => w.uvarint64(v),
+        Edit::UniqueU64Le(v) => w.u64(v),
+        Edit::ZeroU64Le => w.u64(0),
+        Edit::FalseBool => w.bool(false),
+    }
+}
+
+pub fn splice_into(w: &mut Writer, body: &[u8], patches: &[Patch])
+    requires { specs.Ordered patches.now (length body.now) }
+    ensures { w.new ≡ w.old ++ specs.splice_spec body.now 0 patches.now }
+{
+    let mut cursor: usize = 0;
+    let mut i: usize = 0;
+    'splice: while i < patches.len() {
+        let p = patches[i];
+        w.put_slice(&body[cursor..p.at]);
+        write_edit(w, p.edit);
+        cursor = p.at + p.len;
+        i += 1;
+    }
+    w.put_slice(&body[cursor..body.len()]);
+}
+
+pub fn splice(body: &Bytes, patches: &[Patch]) -> Bytes
+    requires { specs.Ordered patches.now (length body.now) }
+    ensures { result ≡ specs.splice_spec body.now 0 patches.now }
+{
+    let raw = body.as_slice();
+    let mut w = Writer::with_capacity(raw.len().saturating_add(patches.len().saturating_mul(10)));
+    splice_into(&mut w, raw, patches);
+    w.into_bytes()
+}

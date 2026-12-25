@@ -1,0 +1,16 @@
+from Prim.Native.Nat use bit_and, bit_or, ℕ, ◌<◌, ◌^◌
+from native.List use get_or, set
+from std.List use List
+
+abbrev pub fe_limbs_bounded : List ℕ → Type 0
+fe_limbs_bounded l =
+    (get_or l 0 0 < 2 ^ 51)
+    × (get_or l 1 0 < 2 ^ 51)
+    × (get_or l 2 0 < 2 ^ 51)
+    × (get_or l 3 0 < 2 ^ 51)
+    × (get_or l 4 0 < 2 ^ 51)
+
+abbrev pub x25519_clamp : List ℕ → List ℕ
+x25519_clamp k =
+    let k0 = set k 0 (bit_and (get_or k 0 0) 248) in
+    set k0 31 (bit_or (bit_and (get_or k0 31 0) 127) 64)

@@ -1,0 +1,183 @@
+from Prim.Native.Nat use max, suc, zero, ℕ, ◌+◌
+from Rattle.core.specs.Traits.Cmp use bool_cmp, int_cmp, is_eq, list_eq, nat_cmp
+from Rattle.endgate_formats.types use
+    toml-TomlValue as TomlValue,
+    toml-TomlValue-Table-pair as TomlPair,
+    toml-TomlValue-Table-pair-list as TomlPairList,
+    toml-TomlValue-Table-pair-list-view as toml_pair_list_view,
+    toml-TomlValue-list as TomlList,
+    toml-TomlValue-list-view as toml_list_view
+from RattleIntegers.Integer use ℤ
+from native.Bool use eqb, leb
+from native.List use take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+abbrev pub toml_bytes_eq : List ℕ → List ℕ → Bool
+toml_bytes_eq a b = list_eq (λ x y. is_eq (nat_cmp x y)) a b
+
+abbrev pub toml_as_str : TomlValue → Option (List ℕ)
+toml_as_str (TomlValue.Str s) = some s
+toml_as_str _ = none
+
+abbrev pub toml_as_i64 : TomlValue → Option ℤ
+toml_as_i64 (TomlValue.Int n) = some n
+toml_as_i64 _ = none
+
+abbrev pub toml_as_bool : TomlValue → Option Bool
+toml_as_bool (TomlValue.Bool b) = some b
+toml_as_bool _ = none
+
+abbrev pub toml_as_array : TomlValue → Option (List TomlValue)
+toml_as_array (TomlValue.Array items) = some (toml_list_view items)
+toml_as_array _ = none
+
+abbrev pub toml_as_table : TomlValue → Option (List (List ℕ × TomlValue))
+toml_as_table (TomlValue.Table entries) = some (toml_pair_list_view entries)
+toml_as_table _ = none
+
+abbrev pub assoc_toml_get : List (List ℕ × TomlValue) → List ℕ → Option TomlValue
+assoc_toml_get [] _ = none
+assoc_toml_get (kv ∷ rest) key = cond (toml_bytes_eq kv.0 key) (some kv.1) (assoc_toml_get rest key)
+
+abbrev pub toml_table_get : TomlValue → List ℕ → Option TomlValue
+toml_table_get (TomlValue.Table entries) key = assoc_toml_get (toml_pair_list_view entries) key
+toml_table_get _ _ = none
+
+abbrev pub toml_is_table : TomlValue → Bool
+toml_is_table (TomlValue.Table _) = true
+toml_is_table _ = false
+
+abbrev pub count_newlines : List ℕ → ℕ
+count_newlines [] = 0
+count_newlines (b ∷ rest) = (cond (eqb b 10) 1 0) + count_newlines rest
+
+abbrev pub line_at : List ℕ → ℕ → ℕ
+line_at bytes pos = 1 + count_newlines (take pos bytes)
+
+abbrev mutual
+  pub toml_size : TomlValue → ℕ
+  toml_size (TomlValue.Array items) = toml_list_size items + 1
+  toml_size (TomlValue.Table entries) = toml_pairs_size entries + 1
+  toml_size _ = 1
+
+  pub toml_list_size : TomlList → ℕ
+  toml_list_size TomlList.toml-TomlValue-list-nil = 0
+  toml_list_size (TomlList.toml-TomlValue-list-cons v rest) = toml_size v + toml_list_size rest + 1
+
+  pub toml_pair_size : TomlPair → ℕ
+  toml_pair_size (TomlPair.toml-TomlValue-Table-pair-make _ v) = toml_size v + 1
+
+  pub toml_pairs_size : TomlPairList → ℕ
+  toml_pairs_size TomlPairList.toml-TomlValue-Table-pair-list-nil = 0
+  toml_pairs_size (TomlPairList.toml-TomlValue-Table-pair-list-cons p rest) =
+      toml_pair_size p + toml_pairs_size rest + 1
+
+abbrev mutual
+  pub toml_depth : TomlValue → ℕ
+  toml_depth (TomlValue.Array items) = toml_list_depth items + 1
+  toml_depth (TomlValue.Table entries) = toml_pairs_depth entries + 1
+  toml_depth _ = 0
+
+  pub toml_list_depth : TomlList → ℕ
+  toml_list_depth TomlList.toml-TomlValue-list-nil = 0
+  toml_list_depth (TomlList.toml-TomlValue-list-cons v rest) =
+      max (toml_depth v) (toml_list_depth rest)
+
+  pub toml_pair_depth : TomlPair → ℕ
+  toml_pair_depth (TomlPair.toml-TomlValue-Table-pair-make _ v) = toml_depth v
+
+  pub toml_pairs_depth : TomlPairList → ℕ
+  toml_pairs_depth TomlPairList.toml-TomlValue-Table-pair-list-nil = 0
+  toml_pairs_depth (TomlPairList.toml-TomlValue-Table-pair-list-cons p rest) =
+      max (toml_pair_depth p) (toml_pairs_depth rest)
+
+abbrev pub key_absent_list : List (List ℕ × TomlValue) → List ℕ → Bool
+key_absent_list [] _ = true
+key_absent_list (kv ∷ rest) key = not (toml_bytes_eq kv.0 key) && key_absent_list rest key
+
+abbrev pub no_key_in_prefix : List (List ℕ × TomlValue) → ℕ → List ℕ → Bool
+no_key_in_prefix entries idx key = key_absent_list (take idx entries) key
+
+abbrev pub key_absent_pairs : TomlPairList → List ℕ → Bool
+key_absent_pairs TomlPairList.toml-TomlValue-Table-pair-list-nil _ = true
+key_absent_pairs (TomlPairList.toml-TomlValue-Table-pair-list-cons (TomlPair.toml-TomlValue-Table-pair-make k _) rest) key =
+    not (toml_bytes_eq k key) && key_absent_pairs rest key
+
+abbrev mutual
+  pub toml_well_formed : TomlValue → Bool
+  toml_well_formed (TomlValue.Array items) = toml_list_wf items
+  toml_well_formed (TomlValue.Table entries) = toml_pairs_wf entries
+  toml_well_formed _ = true
+
+  pub toml_list_wf : TomlList → Bool
+  toml_list_wf TomlList.toml-TomlValue-list-nil = true
+  toml_list_wf (TomlList.toml-TomlValue-list-cons v rest) =
+      toml_well_formed v && toml_list_wf rest
+
+  pub toml_pairs_wf : TomlPairList → Bool
+  toml_pairs_wf TomlPairList.toml-TomlValue-Table-pair-list-nil = true
+  toml_pairs_wf (TomlPairList.toml-TomlValue-Table-pair-list-cons (TomlPair.toml-TomlValue-Table-pair-make k v) rest) =
+      key_absent_pairs rest k && toml_well_formed v && toml_pairs_wf rest
+
+abbrev pub toml_slice_wf : List TomlValue → ℕ → Bool
+toml_slice_wf [] _ = true
+toml_slice_wf (v ∷ rest) d =
+    toml_well_formed v && leb (toml_depth v + d) 65 && toml_slice_wf rest d
+
+abbrev pub toml_pairs_slice_wf : List (List ℕ × TomlValue) → ℕ → Bool
+toml_pairs_slice_wf [] _ = true
+toml_pairs_slice_wf (kv ∷ rest) d =
+    key_absent_list rest kv.0
+    && toml_well_formed kv.1
+    && leb (toml_depth kv.1 + d) 65
+    && toml_pairs_slice_wf rest d
+
+abbrev mutual
+  pub toml_eq : TomlValue → TomlValue → Bool
+  toml_eq (TomlValue.Str a) (TomlValue.Str b) = toml_bytes_eq a b
+  toml_eq (TomlValue.Int a) (TomlValue.Int b) = is_eq (int_cmp a b)
+  toml_eq (TomlValue.Bool a) (TomlValue.Bool b) = is_eq (bool_cmp a b)
+  toml_eq (TomlValue.Array a) (TomlValue.Array b) = toml_list_eq a b
+  toml_eq (TomlValue.Table a) (TomlValue.Table b) = toml_pairs_eq a b
+  toml_eq _ _ = false
+
+  pub toml_list_eq : TomlList → TomlList → Bool
+  toml_list_eq TomlList.toml-TomlValue-list-nil TomlList.toml-TomlValue-list-nil = true
+  toml_list_eq (TomlList.toml-TomlValue-list-cons x xs) (TomlList.toml-TomlValue-list-cons y ys) =
+      toml_eq x y && toml_list_eq xs ys
+  toml_list_eq _ _ = false
+
+  pub toml_pair_eq : TomlPair → TomlPair → Bool
+  toml_pair_eq (TomlPair.toml-TomlValue-Table-pair-make k1 v1) (TomlPair.toml-TomlValue-Table-pair-make k2 v2) =
+      toml_bytes_eq k1 k2 && toml_eq v1 v2
+
+  pub toml_pairs_eq : TomlPairList → TomlPairList → Bool
+  toml_pairs_eq TomlPairList.toml-TomlValue-Table-pair-list-nil TomlPairList.toml-TomlValue-Table-pair-list-nil = true
+  toml_pairs_eq (TomlPairList.toml-TomlValue-Table-pair-list-cons p ps) (TomlPairList.toml-TomlValue-Table-pair-list-cons q qs) =
+      toml_pair_eq p q && toml_pairs_eq ps qs
+  toml_pairs_eq _ _ = false
+
+abbrev pub toml_slice_eq : List TomlValue → List TomlValue → Bool
+toml_slice_eq [] [] = true
+toml_slice_eq (x ∷ xs) (y ∷ ys) = toml_eq x y && toml_slice_eq xs ys
+toml_slice_eq _ _ = false
+
+abbrev pub toml_tbl_slice_eq : List (List ℕ × TomlValue) → List (List ℕ × TomlValue) → Bool
+toml_tbl_slice_eq [] [] = true
+toml_tbl_slice_eq (p ∷ ps) (q ∷ qs) = toml_bytes_eq p.0 q.0 && toml_eq p.1 q.1 && toml_tbl_slice_eq ps qs
+toml_tbl_slice_eq _ _ = false
+
+abbrev pub toml_tbl_prefix_wf : List (List ℕ × TomlValue) → ℕ → ℕ → Bool
+toml_tbl_prefix_wf _ zero _ = true
+toml_tbl_prefix_wf entries (suc k) d =
+    toml_tbl_prefix_wf entries k d
+    && (match_entry (native.List.get_elem? entries k) entries k d)
+  where
+    match_entry : Option (List ℕ × TomlValue) → List (List ℕ × TomlValue) → ℕ → ℕ → Bool
+    match_entry none _ _ _ = true
+    match_entry (some kv) all idx dep =
+        no_key_in_prefix all idx kv.0
+        && toml_well_formed kv.1
+        && native.Bool.leb (toml_depth kv.1 + dep) 65

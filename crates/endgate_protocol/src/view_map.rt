@@ -1,0 +1,344 @@
+use crate::domain::{
+    ActorLinkRef, BlockPos, BossBarEvent, BossBarOp, ChunkRadius, ChunkRef, Clientbound,
+    CompressionAlgo, ContainerRef, DisconnectInfo, LoginRequest, MobEffectEvent, NetworkSettings,
+    PlayStatusCode, PlayerActionKind, PlayerListDelta, PublisherUpdate, ResourcePackChunkReq,
+    ResourcePackRef, ResourcePackResponseKind, ResourcePackStackView, RespawnInfo,
+    RespawnStateCode, ScoreEntry, ServerHandshake, Serverbound, ShapeChange, SpawnUpdate,
+    StartGameView, TransferInfo, Vec3f,
+};
+use crate::raw::RawPacket;
+use endgate_protocol_gen::{PacketView, ProtocolVersion, consts, ids, read_view};
+use endgate_wire::{ActorRuntimeID, ActorUniqueID, BStr, Result, Uuid};
+
+pub fn clientbound(v: ProtocolVersion, pkt: &RawPacket) -> Option<Result<Clientbound>> {
+    let id = pkt.id();
+    match id {
+        ids::AVAILABLE_COMMANDS_PACKET => return Some(Ok(Clientbound::AvailableCommands)),
+        ids::REQUEST_NETWORK_SETTINGS_PACKET
+        | ids::LOGIN_PACKET
+        | ids::CLIENT_TO_SERVER_HANDSHAKE_PACKET
+        | ids::REQUEST_CHUNK_RADIUS_PACKET
+        | ids::CLIENT_CACHE_STATUS_PACKET
+        | ids::PLAYER_ACTION_PACKET
+        | ids::COMMAND_REQUEST_PACKET
+        | ids::PLAYER_AUTH_INPUT_PACKET
+        | ids::RESOURCE_PACK_CLIENT_RESPONSE_PACKET
+        | ids::RESOURCE_PACK_CHUNK_REQUEST_PACKET
+        | ids::RESOURCE_PACKS_READY_FOR_VALIDATION_PACKET => return None,
+        _ => {}
+    }
+    let view = match read_view(v, id, pkt.body())? {
+        Ok(pv) => pv,
+        Err(e) => return Some(Err(e)),
+    };
+    let mapped = match view {
+        PacketView::NetworkSettings(ns) => {
+            let algorithm = if ns.compression_algorithm == consts::compression_zlib(v) {
+                CompressionAlgo::Zlib
+            } else if ns.compression_algorithm == consts::compression_snappy(v) {
+                CompressionAlgo::Snappy
+            } else {
+                CompressionAlgo::None
+            };
+            Clientbound::NetworkSettings(NetworkSettings {
+                threshold: ns.compression_threshold,
+                algorithm,
+            })
+        }
+        PacketView::ServerToClientHandshake(sh) => {
+            Clientbound::ServerHandshake(ServerHandshake { token: sh.token })
+        }
+        PacketView::PlayStatus(ps) => Clientbound::PlayStatus(PlayStatusCode(ps.status)),
+        PacketView::Disconnect(d) => Clientbound::Disconnect(DisconnectInfo {
+            reason: d.reason,
+            message: d.messages_DisconnectPacketMessages_message,
+        }),
+        PacketView::StartGame(sg) => {
+            let mut exps: Vec<(BStr, bool)> =
+                Vec::with_capacity(sg.settings_experiments_toggles.len());
+            for item in &sg.settings_experiments_toggles {
+                exps.push((
+                    item.settings_experiments_toggles_name.clone(),
+                    item.settings_experiments_toggles_enabled,
+                ));
+            }
+            Clientbound::StartGame(StartGameView {
+                entity_id: ActorUniqueID(sg.entity_id),
+                runtime_id: ActorRuntimeID(sg.runtime_id),
+                entity_game_type: sg.entity_game_type,
+                pos: Vec3f {
+                    x: sg.pos.0,
+                    y: sg.pos.1,
+                    z: sg.pos.2,
+                },
+                dimension: sg.settings_spawn_settings_dimension,
+                game_type: sg.settings_game_type,
+                difficulty: sg.settings_game_difficulty,
+                default_spawn: BlockPos {
+                    x: sg.settings_default_spawn.0,
+                    y: sg.settings_default_spawn.1,
+                    z: sg.settings_default_spawn.2,
+                },
+                time: sg.settings_time,
+                rain_level: sg.settings_rain_level,
+                lightning_level: sg.settings_lightning_level,
+                commands_enabled: sg.settings_commands_enabled,
+                game_rules_raw: sg.settings_game_rules,
+                experiments: exps,
+                server_auth_block_breaking: sg.movement_settings_server_auth_block_breaking,
+                block_registry_checksum: sg.server_block_type_registry_checksum,
+                block_network_ids_are_hashes: sg.block_network_ids_are_hashes,
+                store_entry_point_raw:
+                    sg.server_configuration_join_info_client_store_entry_point_configuration,
+                seed_span: sg.settings_seed,
+                client_side_generation_span: sg.server_enabled_client_side_generation,
+            })
+        }
+        PacketView::ResourcePacksInfo(rp) => {
+            let mut out: Vec<ResourcePackRef> = Vec::with_capacity(rp.resource_packs.len());
+            for item in &rp.resource_packs {
+                out.push(ResourcePackRef {
+                    id: item.resource_packs_pack_id_version_id,
+                    version: item.resource_packs_pack_id_version_version_version.clone(),
+                    subpack: item.resource_packs_subpack_name.clone(),
+                });
+            }
+            Clientbound::ResourcePacksInfo(out)
+        }
+        PacketView::ResourcePackStack(s) => Clientbound::ResourcePackStack(ResourcePackStackView {
+            required_span: s.texture_pack_required,
+            packs_span: s.texture_pack_ids_and_versions,
+        }),
+        PacketView::ItemRegistry => Clientbound::Registry {
+            id: ids::ITEM_REGISTRY_PACKET,
+        },
+        PacketView::DimensionData => Clientbound::Registry {
+            id: ids::DIMENSION_DATA_PACKET,
+        },
+        PacketView::BiomeDefinitionList | PacketView::AvailableActorIdentifiers => {
+            Clientbound::BiomeOrActorIds
+        }
+        PacketView::Transfer(t) => Clientbound::Transfer(TransferInfo {
+            host: t.destination,
+            port: t.destination_port,
+        }),
+        PacketView::PlayerList(pl) => {
+            let mut adds: Vec<Uuid> = Vec::new();
+            let mut rems: Vec<Uuid> = Vec::new();
+            for item in &pl.entries {
+                if let Some(u) = item.entries_AddEntry_uuid {
+                    adds.push(u);
+                }
+                if let Some(u) = item.entries_RemoveEntry_uuid {
+                    rems.push(u);
+                }
+            }
+            if !adds.is_empty() && !rems.is_empty() {
+                Clientbound::PlayerList(PlayerListDelta::Mixed {
+                    add: adds,
+                    remove: rems,
+                })
+            } else if !rems.is_empty() {
+                Clientbound::PlayerList(PlayerListDelta::Remove(rems))
+            } else {
+                Clientbound::PlayerList(PlayerListDelta::Add(adds))
+            }
+        }
+        PacketView::ServerStoreInfo(ss) => {
+            Clientbound::ServerStoreInfo(ss.client_store_entry_point_configuration)
+        }
+        PacketView::Respawn(rs) => {
+            let state = if rs.state == consts::respawn_searching(v) {
+                RespawnStateCode::Searching
+            } else if rs.state == consts::respawn_ready_server(v) {
+                RespawnStateCode::ReadyServer
+            } else if rs.state == consts::respawn_ready_client(v) {
+                RespawnStateCode::ReadyClient
+            } else {
+                RespawnStateCode::Other(rs.state)
+            };
+            Clientbound::Respawn(RespawnInfo {
+                state,
+                runtime_id: ActorRuntimeID(rs.runtime_id),
+                pos: Vec3f {
+                    x: rs.pos.0,
+                    y: rs.pos.1,
+                    z: rs.pos.2,
+                },
+            })
+        }
+        PacketView::AddActor(a) => Clientbound::AddActor(ActorUniqueID(a.entity_id)),
+        PacketView::AddPlayer(a) => {
+            Clientbound::AddActor(ActorUniqueID(a.abilities_data_target_player))
+        }
+        PacketView::AddItemActor(a) => Clientbound::AddActor(ActorUniqueID(a.id)),
+        PacketView::AddPainting(a) => Clientbound::AddActor(ActorUniqueID(a.entity_id)),
+        PacketView::RemoveActor(a) => Clientbound::RemoveActor(ActorUniqueID(a.entity_id)),
+        PacketView::SetActorLink(l) => Clientbound::ActorLink(ActorLinkRef {
+            a: ActorUniqueID(l.link_a),
+            b: ActorUniqueID(l.link_b),
+            removes: l.link_type == consts::actor_link_none(v),
+        }),
+        PacketView::UpdateClientInputLocks(il) => {
+            Clientbound::InputLocks(il.input_lock_component_data)
+        }
+        PacketView::BossEvent(be) => {
+            let op = if be.event_type == consts::boss_event_add(v) {
+                BossBarOp::Add
+            } else if be.event_type == consts::boss_event_remove(v) {
+                BossBarOp::Remove
+            } else {
+                BossBarOp::Other
+            };
+            Clientbound::BossBar(BossBarEvent {
+                boss_id: ActorUniqueID(be.boss_id),
+                op,
+            })
+        }
+        PacketView::SetDisplayObjective(o) => Clientbound::DisplayObjective(o.objective_name),
+        PacketView::RemoveObjective(o) => Clientbound::RemoveObjective(o.objective_name),
+        PacketView::SetScore(sc) => {
+            let mut out: Vec<ScoreEntry> = Vec::with_capacity(sc.score_info.len());
+            for item in &sc.score_info {
+                if let Some(sid) = item.score_info_RemoveScore_scoreboard_id {
+                    out.push(ScoreEntry {
+                        scoreboard_id: sid,
+                        objective: None,
+                        remove: true,
+                    });
+                } else if let Some(sid) = item.score_info_ChangePlayerScore_scoreboard_id {
+                    out.push(ScoreEntry {
+                        scoreboard_id: sid,
+                        objective: item.score_info_ChangePlayerScore_objective_name.clone(),
+                        remove: false,
+                    });
+                } else if let Some(sid) = item.score_info_ChangeEntityScore_scoreboard_id {
+                    out.push(ScoreEntry {
+                        scoreboard_id: sid,
+                        objective: item.score_info_ChangeEntityScore_objective_name.clone(),
+                        remove: false,
+                    });
+                } else if let Some(sid) = item.score_info_ChangeFakePlayerScore_scoreboard_id {
+                    out.push(ScoreEntry {
+                        scoreboard_id: sid,
+                        objective: item.score_info_ChangeFakePlayerScore_objective_name.clone(),
+                        remove: false,
+                    });
+                }
+            }
+            Clientbound::Scores(out)
+        }
+        PacketView::MobEffect(me) => Clientbound::MobEffect(MobEffectEvent {
+            runtime_id: ActorRuntimeID(me.runtime_id),
+            remove: me.event_id == consts::mob_effect_remove(v),
+            effect_id: me.effect_id,
+        }),
+        PacketView::ContainerOpen(co) => Clientbound::ContainerOpen(ContainerRef {
+            container_id: co.container_id.cast_unsigned(),
+            container_type: co.r#type.cast_unsigned(),
+        }),
+        PacketView::ContainerClose => Clientbound::ContainerClose,
+        PacketView::PrimitiveShapes(ps) => {
+            let mut out: Vec<ShapeChange> = Vec::with_capacity(ps.shapes.len());
+            for item in &ps.shapes {
+                out.push(ShapeChange {
+                    network_id: item.shapes_network_id,
+                    present: item.shapes_shape_type,
+                });
+            }
+            Clientbound::Shapes(out)
+        }
+        PacketView::LevelChunk(lc) => Clientbound::LevelChunk(ChunkRef {
+            x: lc.pos_x,
+            z: lc.pos_z,
+        }),
+        PacketView::ChunkRadiusUpdated(cr) => Clientbound::ChunkRadiusUpdated(cr.chunk_radius),
+        PacketView::NetworkChunkPublisherUpdate(np) => Clientbound::Publisher(PublisherUpdate {
+            x: np.position_x,
+            z: np.position_z,
+            radius: np.radius,
+        }),
+        PacketView::SetSpawnPosition(sp) => Clientbound::Spawn(SpawnUpdate {
+            player_respawn: sp.spawn_pos_type == consts::spawn_pos_player_respawn(v),
+            x: sp.pos_x,
+            z: sp.pos_z,
+        }),
+        PacketView::ChangeDimension(cd) => Clientbound::ChangeDimension(cd.dimension_id),
+        _ => return None,
+    };
+    Some(Ok(mapped))
+}
+
+pub fn serverbound(v: ProtocolVersion, pkt: &RawPacket) -> Option<Result<Serverbound>> {
+    let id = pkt.id();
+    if id == ids::RESPAWN_PACKET {
+        return Some(Ok(Serverbound::Respawn));
+    }
+    if id == ids::RESOURCE_PACKS_READY_FOR_VALIDATION_PACKET {
+        return Some(Ok(Serverbound::ResourcePacksReadyForValidation));
+    }
+    if id != ids::LOGIN_PACKET
+        && id != ids::CLIENT_TO_SERVER_HANDSHAKE_PACKET
+        && id != ids::REQUEST_CHUNK_RADIUS_PACKET
+        && id != ids::CLIENT_CACHE_STATUS_PACKET
+        && id != ids::PLAYER_ACTION_PACKET
+        && id != ids::COMMAND_REQUEST_PACKET
+        && id != ids::PLAYER_AUTH_INPUT_PACKET
+        && id != ids::RESOURCE_PACK_CLIENT_RESPONSE_PACKET
+        && id != ids::RESOURCE_PACK_CHUNK_REQUEST_PACKET
+    {
+        return None;
+    }
+    let view = match read_view(v, id, pkt.body())? {
+        Ok(pv) => pv,
+        Err(e) => return Some(Err(e)),
+    };
+    let mapped = match view {
+        PacketView::Login(l) => Serverbound::Login(LoginRequest {
+            protocol: l.client_network_version,
+            connection_request: l.connection_request,
+        }),
+        PacketView::ClientToServerHandshake => Serverbound::ClientHandshake,
+        PacketView::RequestChunkRadius(cr) => Serverbound::RequestChunkRadius(ChunkRadius {
+            radius: cr.chunk_radius,
+            max_radius: cr.max_chunk_radius,
+        }),
+        PacketView::ClientCacheStatus(cs) => Serverbound::CacheStatus(cs.enabled),
+        PacketView::PlayerAction(pa) => {
+            if pa.action == consts::player_action_respawn(v) {
+                Serverbound::PlayerAction(PlayerActionKind::Respawn)
+            } else {
+                Serverbound::PlayerAction(PlayerActionKind::Other)
+            }
+        }
+        PacketView::CommandRequest(cr) => Serverbound::CommandRequest(cr.command.0),
+        PacketView::PlayerAuthInput(ai) => Serverbound::AuthInputPos {
+            x: ai.pos_x,
+            z: ai.pos_z,
+        },
+        PacketView::ResourcePackClientResponse(resp) => {
+            let kind = match resp.response {
+                0 => ResourcePackResponseKind::Cancel,
+                1 => {
+                    let ids = match resp.response_Downloading_downloading_packs {
+                        Some(list) => list,
+                        None => Vec::new(),
+                    };
+                    ResourcePackResponseKind::Downloading(ids)
+                }
+                2 => ResourcePackResponseKind::DownloadingFinished,
+                3 => ResourcePackResponseKind::StackFinished,
+                _ => return None,
+            };
+            Serverbound::ResourcePackClientResponse(kind)
+        }
+        PacketView::ResourcePackChunkRequest(req) => {
+            Serverbound::ResourcePackChunkRequest(ResourcePackChunkReq {
+                resource_name: req.resource_name,
+                chunk: req.chunk,
+            })
+        }
+        _ => return None,
+    };
+    Some(Ok(mapped))
+}

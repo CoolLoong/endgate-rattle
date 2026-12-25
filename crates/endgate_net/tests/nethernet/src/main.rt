@@ -1,0 +1,1076 @@
+#![targets("x86_64-linux")]
+#![never_panics]
+
+use core::str;
+use endgate_crypto::{CertPublicKey, P384SigningKey, parse_x509_der, sign_es384};
+use endgate_net::{
+    PingClient, PingError, PingProgress, SignalingClient, SignalingError, SignalingProgress,
+    ConnEvent, Connection, DtlsCipherState, DtlsEngine, DtlsError, DtlsRole, DtlsState,
+    FrameError, Host, HostConfig, HostEvent, HttpSignalingError, Identity, IdentityError,
+    MAX_PACKET, PeerId, Reassembler, SctpEngine, SctpEvent, SctpRole, SctpState, SdpSetup,
+    TLS_REFUSAL, answer_sdp, build_binding_request, build_binding_response, build_vanilla_sdp,
+    dtls_record_roundtrip, format_sha256_fingerprint, fragment_message, generate_libwebrtc_cert,
+    hmac_sha1, ice_credentials_from_seed, identity_line, insert_session_line, is_stun, is_tls,
+    join_path, offer_request, offline_identity, parse_candidate_addr, parse_request,
+    parse_response, parse_sdp, parse_sha256_fingerprint, probe_request, request_complete,
+    request_length, request_ufrag, response, response_complete, server_identity, sha1,
+    sign_answer, verify_answer, verify_binding_request, verify_binding_response, verify_offer,
+    dtls::DTLS_CONTENT_APP_DATA,
+};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::os::linux;
+use std::time::Duration;
+
+#[total]
+fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= b'0' && b <= b'9' {
+        Some(b - b'0')
+    } else if b >= b'a' && b <= b'f' {
+        Some(b - b'a' + 10)
+    } else if b >= b'A' && b <= b'F' {
+        Some(b - b'A' + 10)
+    } else {
+        None
+    }
+}
+
+#[total]
+fn from_hex(s: &[u8]) -> Option<Vec<u8>> {
+    if (s.len() & 1) != 0 {
+        return None;
+    }
+    let pairs = s.len() / 2;
+    let mut out = Vec::with_capacity(pairs);
+    let mut i: usize = 0;
+    'hx: while i < pairs {
+        let hi = hex_nibble(s[i * 2])?;
+        let lo = hex_nibble(s[i * 2 + 1])?;
+        out.push((hi << 4) | lo);
+        i += 1;
+    }
+    Some(out)
+}
+
+#[total]
+fn make_payload(len: usize, seed: u8) -> Vec<u8> {
+    let mut out = Vec::with_capacity(len);
+    let mut i: usize = 0;
+    'mp: while i < len {
+        let v = ((((i.wrapping_mul(37)) ^ ((i >> 5).wrapping_mul(13))) & 0xff) as u8).wrapping_add(seed);
+        out.push(v);
+        i += 1;
+    }
+    out
+}
+
+#[total]
+fn fill_entropy(base: u8) -> [u8; 160] {
+    let mut out = [0u8; 160];
+    let mut i: usize = 0;
+    'fe: while i < 160 {
+        out[i] = base.wrapping_add((((i.wrapping_mul(17)).wrapping_add(3)) & 0xff) as u8);
+        i += 1;
+    }
+    out
+}
+
+#[total]
+fn make_p384_key(seed: u8) -> Option<P384SigningKey> {
+    let mut raw = [0u8; 48];
+    let mut i: usize = 0;
+    'pk: while i < 48 {
+        raw[i] = seed.wrapping_add((((i.wrapping_mul(7)).wrapping_add(1)) & 0xff) as u8);
+        i += 1;
+    }
+    raw[0] = raw[0] & 0x3f;
+    raw[47] = raw[47] | 1;
+    P384SigningKey::from_bytes(raw)
+}
+
+#[total]
+fn test_http_signaling_codec() -> bool {
+    let probe = probe_request("play.example.com:19132");
+    let expected_probe = b"GET /v1/join HTTP/1.1\r\nConnection: Keep-Alive\r\nUser-Agent: libhttpclient/1.0.0.0\r\nHost: play.example.com:19132\r\n\r\n";
+    if probe.as_slice() != expected_probe {
+        return false;
+    }
+    if !request_complete(probe.as_slice()) {
+        return false;
+    }
+    let Ok(req_p) = parse_request(probe.as_slice()) else {
+        return false;
+    };
+    if req_p.method != "GET" || req_p.path != "/v1/join" || !req_p.body.is_empty() {
+        return false;
+    }
+    if req_p.host != "play.example.com:19132" {
+        return false;
+    }
+
+    if join_path(42).as_str() != "/v1/join/42" {
+        return false;
+    }
+    let offer = offer_request("127.0.0.1:19132", 9001, "v=0\r\n");
+    if !request_complete(offer.as_slice()) {
+        return false;
+    }
+    if request_length(offer.as_slice()) != Some(offer.len()) {
+        return false;
+    }
+    let Ok(req_o) = parse_request(offer.as_slice()) else {
+        return false;
+    };
+    if req_o.method != "POST" || req_o.path != "/v1/join/9001" || req_o.body != b"v=0\r\n" {
+        return false;
+    }
+
+    let qreq = b"GET /v1/join?x=1 HTTP/1.1\r\nHost: h\r\n\r\n";
+    let Ok(parsed_q) = parse_request(qreq) else {
+        return false;
+    };
+    if parsed_q.path != "/v1/join" {
+        return false;
+    }
+
+    let bad_len = b"POST /v1/join/1 HTTP/1.1\r\nContent-Length: 99999999\r\n\r\n";
+    if request_length(bad_len).is_some() {
+        return false;
+    }
+
+    let resp = response(200, "application/sdp", "v=0\r\ns=-\r\n");
+    if !response_complete(resp.as_slice()) {
+        return false;
+    }
+    let Ok((status, body)) = parse_response(resp.as_slice()) else {
+        return false;
+    };
+    if status != 200 || body != b"v=0\r\ns=-\r\n" {
+        return false;
+    }
+    let Ok(ans) = answer_sdp(resp.as_slice()) else {
+        return false;
+    };
+    if ans.as_str() != "v=0\r\ns=-" {
+        return false;
+    }
+
+    let resp37 = response(400, "text/plain", "37");
+    match answer_sdp(resp37.as_slice()) {
+        Err(HttpSignalingError::SignalingRefused(37)) => {}
+        _ => return false,
+    }
+
+    let resp404 = response(404, "text/plain", "nope");
+    match answer_sdp(resp404.as_slice()) {
+        Err(HttpSignalingError::HttpStatus(404)) => {}
+        _ => return false,
+    }
+
+    if !is_tls(&[0x16, 0x03, 0x01, 0x00, 0x05]) {
+        return false;
+    }
+    if is_tls(probe.as_slice()) {
+        return false;
+    }
+    if TLS_REFUSAL[0] != 0x15 || TLS_REFUSAL[6] != 0x28 {
+        return false;
+    }
+    true
+}
+
+#[total]
+fn test_frame_fragment_reassemble() -> bool {
+    let small = b"hello bedrock";
+    let Ok(frags1) = fragment_message(small, 1000) else {
+        return false;
+    };
+    if frags1.len() != 1
+        || frags1[0].is_empty()
+        || frags1[0][0] != 0
+        || &frags1[0].as_slice()[1..frags1[0].len()] != small
+    {
+        return false;
+    }
+    let mut reass = Reassembler::new();
+    match reass.push(frags1[0].as_slice()) {
+        Ok(Some(msg)) => {
+            if msg.as_slice() != small {
+                return false;
+            }
+        }
+        _ => return false,
+    }
+
+    let big = make_payload(25000, 0x33);
+    let Ok(frags3) = fragment_message(big.as_slice(), 10000) else {
+        return false;
+    };
+    if frags3.len() != 3
+        || frags3[0].is_empty()
+        || frags3[1].is_empty()
+        || frags3[2].is_empty()
+        || frags3[0][0] != 2
+        || frags3[1][0] != 1
+        || frags3[2][0] != 0
+    {
+        return false;
+    }
+    let mut r2 = Reassembler::new();
+    match r2.push(frags3[0].as_slice()) {
+        Ok(None) => {}
+        _ => return false,
+    }
+    match r2.push(frags3[1].as_slice()) {
+        Ok(None) => {}
+        _ => return false,
+    }
+    match r2.push(frags3[2].as_slice()) {
+        Ok(Some(assembled)) => {
+            if assembled != big {
+                return false;
+            }
+        }
+        _ => return false,
+    }
+
+    let mut r_bad = Reassembler::new();
+    match r_bad.push(&[]) {
+        Err(FrameError::EmptyFrame) => {}
+        _ => return false,
+    }
+    let _ = r_bad.push(&[2, 1, 2]);
+    match r_bad.push(&[2, 3, 4]) {
+        Err(FrameError::OutOfSequence) => {}
+        _ => return false,
+    }
+
+    let tiny_mtu = make_payload(2600, 0x11);
+    match fragment_message(tiny_mtu.as_slice(), 10) {
+        Err(FrameError::TooManyFragments) => {}
+        _ => return false,
+    }
+    if MAX_PACKET != 8 * 1024 * 1024 {
+        return false;
+    }
+    true
+}
+
+#[total]
+fn test_cert_sdp_and_identity() -> bool {
+    let key_seed = [0x2au8; 32];
+    let ser_seed = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+    let now_u: u64 = 1_750_000_000;
+    let Some(cert) = generate_libwebrtc_cert(&key_seed, &ser_seed, now_u) else {
+        return false;
+    };
+    let Ok(parsed_cert) = parse_x509_der(cert.cert_der.as_slice()) else {
+        return false;
+    };
+    match parsed_cert.public_key {
+        CertPublicKey::EcP256(vk) => {
+            if vk != cert.verifying_key {
+                return false;
+            }
+        }
+        _ => return false,
+    }
+    let fp_str = format_sha256_fingerprint(&cert.fingerprint_bytes);
+    if fp_str != cert.fingerprint_line {
+        return false;
+    }
+    let Some(fp_back) = parse_sha256_fingerprint(fp_str.as_str()) else {
+        return false;
+    };
+    if fp_back != cert.fingerprint_bytes {
+        return false;
+    }
+
+    let ice_seed = [0x42u8; 28];
+    let (ufrag, pwd) = ice_credentials_from_seed(&ice_seed);
+    if ufrag.len() != 4 || pwd.len() != 24 {
+        return false;
+    }
+
+    let addr4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 19132);
+    let sdp4 = build_vanilla_sdp(
+        123456789,
+        ufrag.as_str(),
+        pwd.as_str(),
+        fp_str.as_str(),
+        SdpSetup::Actpass,
+        Some(addr4),
+        777,
+    );
+    let Ok(ps4) = parse_sdp(sdp4.as_str()) else {
+        return false;
+    };
+    if ps4.ice_ufrag != ufrag
+        || ps4.ice_pwd != pwd
+        || ps4.fingerprint != cert.fingerprint_bytes
+        || ps4.setup != SdpSetup::Actpass
+        || ps4.candidates.len() != 1
+        || ps4.candidates[0] != addr4
+    {
+        return false;
+    }
+
+    let addr6 = SocketAddr::new(
+        IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1)),
+        19133,
+    );
+    let sdp6 = build_vanilla_sdp(
+        987654321,
+        ufrag.as_str(),
+        pwd.as_str(),
+        fp_str.as_str(),
+        SdpSetup::Active,
+        Some(addr6),
+        888,
+    );
+    let Ok(ps6) = parse_sdp(sdp6.as_str()) else {
+        return false;
+    };
+    if ps6.candidates.len() != 1 || ps6.candidates[0] != addr6 || ps6.setup != SdpSetup::Active {
+        return false;
+    }
+    if parse_candidate_addr("a=candidate:1 1 UDP 2130706431 ::1 5555 typ host")
+        != Some(SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 5555))
+    {
+        return false;
+    }
+
+    let Some(srv_sk) = make_p384_key(0x55) else {
+        return false;
+    };
+    let Some(srv_vk) = srv_sk.verifying_key() else {
+        return false;
+    };
+    let Some(signed_ans) = sign_answer(sdp6.as_str(), &srv_sk, now_u as i64) else {
+        return false;
+    };
+    let Ok(verified_srv_vk) = verify_answer(signed_ans.as_str(), now_u as i64) else {
+        return false;
+    };
+    if verified_srv_vk != srv_vk {
+        return false;
+    }
+    match verify_answer(signed_ans.as_str(), (now_u as i64) + 120) {
+        Err(IdentityError::Expired) => {}
+        _ => return false,
+    }
+
+    let Some(cli_sk) = make_p384_key(0x77) else {
+        return false;
+    };
+    let Some(cli_vk) = cli_sk.verifying_key() else {
+        return false;
+    };
+    let Some(off_id) = offline_identity(&cli_sk, now_u as i64) else {
+        return false;
+    };
+    let Some(id_ln) = identity_line(sdp4.as_str(), &off_id) else {
+        return false;
+    };
+    let signed_off = insert_session_line(sdp4.as_str(), id_ln.as_str());
+    let Ok(Some(verified_off)) = verify_offer(signed_off.as_str()) else {
+        return false;
+    };
+    if verified_off.key != cli_vk || !verified_off.cpk_is_der || !verified_off.self_signed {
+        return false;
+    }
+
+    let Some(self_id) = server_identity(&cli_sk, now_u as i64) else {
+        return false;
+    };
+    let Some(self_ln) = identity_line(sdp4.as_str(), &self_id) else {
+        return false;
+    };
+    let signed_self = insert_session_line(sdp4.as_str(), self_ln.as_str());
+    let Ok(Some(verified_self)) = verify_offer(signed_self.as_str()) else {
+        return false;
+    };
+    if verified_self.key != cli_vk || verified_self.cpk_is_der || !verified_self.self_signed {
+        return false;
+    }
+
+    let Some(other_cert) = generate_libwebrtc_cert(&[0x99u8; 32], &ser_seed, now_u) else {
+        return false;
+    };
+    let other_sdp = build_vanilla_sdp(
+        123456789,
+        ufrag.as_str(),
+        pwd.as_str(),
+        other_cert.fingerprint_line.as_str(),
+        SdpSetup::Actpass,
+        Some(addr4),
+        777,
+    );
+    let borrowed = insert_session_line(other_sdp.as_str(), id_ln.as_str());
+    match verify_offer(borrowed.as_str()) {
+        Err(IdentityError::BadSignature) => {}
+        _ => return false,
+    }
+    true
+}
+
+#[total]
+fn test_stun_sha1_and_ice_binding() -> bool {
+    let Some(sha_empty) = from_hex(b"da39a3ee5e6b4b0d3255bfef95601890afd80709") else {
+        return false;
+    };
+    if sha1(b"").as_slice() != sha_empty.as_slice() {
+        return false;
+    }
+    let Some(sha_abc) = from_hex(b"a9993e364706816aba3e25717850c26c9cd0d89d") else {
+        return false;
+    };
+    if sha1(b"abc").as_slice() != sha_abc.as_slice() {
+        return false;
+    }
+    let Some(sha_448) = from_hex(b"84983e441c3bd26ebaae4aa1f95129e5e54670f1") else {
+        return false;
+    };
+    if sha1(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq").as_slice()
+        != sha_448.as_slice()
+    {
+        return false;
+    }
+
+    let Some(hmac_tc1) = from_hex(b"b617318655057264e28bc0b6fb378c8ef146be00") else {
+        return false;
+    };
+    if hmac_sha1(&[0x0bu8; 20], b"Hi There").as_slice() != hmac_tc1.as_slice() {
+        return false;
+    }
+    let Some(hmac_tc2) = from_hex(b"effcdf6ae5eb2fa2d27416d5f184df9c259a7c79") else {
+        return false;
+    };
+    if hmac_sha1(b"Jefe", b"what do ya want for nothing?").as_slice() != hmac_tc2.as_slice() {
+        return false;
+    }
+
+    let tx_id: [u8; 12] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+    let req = build_binding_request(
+        &tx_id,
+        "srvU",
+        "cliU",
+        "server_secret_pwd_1234",
+        2130706431,
+        0x1122334455667788,
+        true,
+        true,
+    );
+    if !is_stun(req.as_slice()) {
+        return false;
+    }
+    if request_ufrag(req.as_slice()) != Some("srvU") {
+        return false;
+    }
+    let Some(parsed_req) =
+        verify_binding_request(req.as_slice(), "srvU", "cliU", "server_secret_pwd_1234")
+    else {
+        return false;
+    };
+    if parsed_req.transaction_id != tx_id || !parsed_req.use_candidate {
+        return false;
+    }
+    if verify_binding_request(req.as_slice(), "srvU", "cliU", "wrong_pwd").is_some() {
+        return false;
+    }
+    let mut bad_req = req.clone();
+    let last = bad_req.len() - 1;
+    bad_req[last] = bad_req[last] ^ 0x01;
+    if verify_binding_request(bad_req.as_slice(), "srvU", "cliU", "server_secret_pwd_1234")
+        .is_some()
+    {
+        return false;
+    }
+
+    let addr4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 42)), 19132);
+    let resp4 = build_binding_response(&tx_id, addr4, "server_secret_pwd_1234");
+    let Some(parsed_r4) =
+        verify_binding_response(resp4.as_slice(), &tx_id, "server_secret_pwd_1234")
+    else {
+        return false;
+    };
+    if parsed_r4.xor_mapped != Some(addr4) {
+        return false;
+    }
+
+    let addr6 = SocketAddr::new(
+        IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0x1234, 0, 0, 0, 0, 0x5678)),
+        54321,
+    );
+    let resp6 = build_binding_response(&tx_id, addr6, "server_secret_pwd_1234");
+    let Some(parsed_r6) =
+        verify_binding_response(resp6.as_slice(), &tx_id, "server_secret_pwd_1234")
+    else {
+        return false;
+    };
+    if parsed_r6.xor_mapped != Some(addr6) {
+        return false;
+    }
+    true
+}
+
+#[partial]
+#[never_panics]
+fn test_dtls12_and_sctp_engines() -> bool {
+    let st = DtlsCipherState::new([0x11u8; 16], [0x22, 0x33, 0x44, 0x55], 1, 7);
+    let pt_long = make_payload(1400, 0x5a);
+    if pt_long.len() > 16384 {
+        return false;
+    }
+    match dtls_record_roundtrip(&st, DTLS_CONTENT_APP_DATA, b"") {
+        Ok(v) if v.is_empty() => {}
+        _ => return false,
+    }
+    match dtls_record_roundtrip(&st, DTLS_CONTENT_APP_DATA, pt_long.as_slice()) {
+        Ok(v) if v == pt_long => {}
+        _ => return false,
+    }
+
+    let now_u: u64 = 1_750_000_000;
+    let Some(c_cert) = generate_libwebrtc_cert(&[0x31u8; 32], &[1, 2, 3, 4, 5, 6, 7, 8], now_u)
+    else {
+        return false;
+    };
+    let Some(s_cert) = generate_libwebrtc_cert(&[0x62u8; 32], &[8, 7, 6, 5, 4, 3, 2, 1], now_u)
+    else {
+        return false;
+    };
+    let c_fp = c_cert.fingerprint_bytes;
+    let s_fp = s_cert.fingerprint_bytes;
+    let mut cli_ent = [0x44u8; 64];
+    cli_ent[0] = 0x10;
+    let mut srv_ent = [0x88u8; 64];
+    srv_ent[0] = 0x20;
+    let Some(mut cli) = DtlsEngine::new(DtlsRole::Client, c_cert.clone(), s_fp, &cli_ent)
+    else {
+        return false;
+    };
+    let Some(mut srv) = DtlsEngine::new(DtlsRole::Server, s_cert.clone(), c_fp, &srv_ent)
+    else {
+        return false;
+    };
+
+    cli.start(100);
+    let mut round: usize = 0;
+    while round < 40 && (!cli.is_established() || !srv.is_established()) {
+        while let Some(pkt) = cli.poll_transmit() {
+            if srv.handle_datagram(pkt.as_slice(), 100 + (round as u64) * 10).is_err() {
+                return false;
+            }
+        }
+        while let Some(pkt) = srv.poll_transmit() {
+            if cli.handle_datagram(pkt.as_slice(), 100 + (round as u64) * 10).is_err() {
+                return false;
+            }
+        }
+        round += 1;
+    }
+    if cli.state() != DtlsState::Established || srv.state() != DtlsState::Established {
+        return false;
+    }
+
+    let msg_cs = make_payload(1100, 0xaa);
+    if cli.send_app_data(msg_cs.as_slice()).is_err() {
+        return false;
+    }
+    while let Some(pkt) = cli.poll_transmit() {
+        if srv.handle_datagram(pkt.as_slice(), 500).is_err() {
+            return false;
+        }
+    }
+    if srv.poll_app_data() != Some(msg_cs) {
+        return false;
+    }
+
+    let msg_sc = make_payload(900, 0xbb);
+    if srv.send_app_data(msg_sc.as_slice()).is_err() {
+        return false;
+    }
+    while let Some(pkt) = srv.poll_transmit() {
+        if cli.handle_datagram(pkt.as_slice(), 510).is_err() {
+            return false;
+        }
+    }
+    if cli.poll_app_data() != Some(msg_sc) {
+        return false;
+    }
+
+    let wrong_fp = [0xffu8; 32];
+    let Some(mut bad_cli) = DtlsEngine::new(DtlsRole::Client, c_cert, wrong_fp, &cli_ent)
+    else {
+        return false;
+    };
+    let Some(mut bad_srv) = DtlsEngine::new(DtlsRole::Server, s_cert, c_fp, &srv_ent) else {
+        return false;
+    };
+    bad_cli.start(100);
+    let mut fp_failed = false;
+    let mut br: usize = 0;
+    while br < 20 && !fp_failed {
+        while let Some(pkt) = bad_cli.poll_transmit() {
+            let _ = bad_srv.handle_datagram(pkt.as_slice(), 100);
+        }
+        while let Some(pkt) = bad_srv.poll_transmit() {
+            if let Err(DtlsError::FingerprintMismatch) = bad_cli.handle_datagram(pkt.as_slice(), 100)
+            {
+                fp_failed = true;
+            }
+        }
+        br += 1;
+    }
+    if !fp_failed {
+        return false;
+    }
+
+    let mut sc = SctpEngine::new(SctpRole::Client, 0x11223344, 1000);
+    let mut ss = SctpEngine::new(SctpRole::Server, 0x55667788, 2000);
+    sc.start(100);
+    let mut sr: usize = 0;
+    while sr < 40 && (!sc.channels_open() || !ss.channels_open()) {
+        while let Some(pkt) = sc.poll_transmit() {
+            ss.handle_packet(pkt.as_slice(), 100 + (sr as u64) * 5);
+        }
+        while let Some(pkt) = ss.poll_transmit() {
+            sc.handle_packet(pkt.as_slice(), 100 + (sr as u64) * 5);
+        }
+        sr += 1;
+    }
+    if sc.state() != SctpState::Established
+        || ss.state() != SctpState::Established
+        || !sc.channels_open()
+        || !ss.channels_open()
+    {
+        return false;
+    }
+    while sc.poll_event().is_some() {}
+    while ss.poll_event().is_some() {}
+
+    let big_sctp = make_payload(18000, 0x7e);
+    if !sc.send_reliable(big_sctp.as_slice(), 500) {
+        return false;
+    }
+    let mut tx_pkts: Vec<Vec<u8>> = Vec::new();
+    while let Some(pkt) = sc.poll_transmit() {
+        tx_pkts.push(pkt);
+    }
+    if tx_pkts.len() < 3 {
+        return false;
+    }
+    ss.handle_packet(tx_pkts[1].as_slice(), 505);
+    ss.handle_packet(tx_pkts[0].as_slice(), 506);
+    let mut k: usize = 2;
+    while k < tx_pkts.len() {
+        ss.handle_packet(tx_pkts[k].as_slice(), 507 + (k as u64));
+        k += 1;
+    }
+    let mut r2: usize = 0;
+    while r2 < 20 {
+        let mut moved = false;
+        while let Some(pkt) = ss.poll_transmit() {
+            sc.handle_packet(pkt.as_slice(), 530 + (r2 as u64) * 5);
+            moved = true;
+        }
+        while let Some(pkt) = sc.poll_transmit() {
+            ss.handle_packet(pkt.as_slice(), 532 + (r2 as u64) * 5);
+            moved = true;
+        }
+        if !moved {
+            break;
+        }
+        r2 += 1;
+    }
+    let mut got_big = false;
+    while let Some(ev) = ss.poll_event() {
+        match ev {
+            SctpEvent::Data {
+                stream_id: 0,
+                reliable: true,
+                payload,
+            } => {
+                if payload == big_sctp {
+                    got_big = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    got_big
+}
+
+#[partial]
+#[never_panics]
+fn test_connection_host_full_loopback() -> bool {
+    let now_u: u64 = 1_750_000_000;
+    let Some(srv_sk) = make_p384_key(0x21) else {
+        return false;
+    };
+    let Some(srv_vk) = srv_sk.verifying_key() else {
+        return false;
+    };
+    let Some(cli_sk) = make_p384_key(0x43) else {
+        return false;
+    };
+    let Some(cli_id) = offline_identity(&cli_sk, now_u as i64) else {
+        return false;
+    };
+
+    let cli_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 40001);
+    let srv_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 40002);
+    let cli_ent = fill_entropy(0x11);
+    let srv_ent = fill_entropy(0x88);
+
+    let Ok((mut conn, offer_sdp)) = Connection::offer(cli_addr, &cli_id, &cli_ent, now_u) else {
+        return false;
+    };
+    let mut host = Host::new(srv_sk, HostConfig::default_config());
+    let Ok((peer_id, answer_sdp)) = host.answer(offer_sdp.as_str(), srv_addr, &srv_ent, now_u, 1000)
+    else {
+        return false;
+    };
+    if conn.accept_answer(answer_sdp.as_str(), now_u as i64, 1000).is_err() {
+        return false;
+    }
+    if conn.server_key() != Some(srv_vk) {
+        return false;
+    }
+
+    let mut cli_open = false;
+    let mut srv_open = false;
+    let mut now_ms: u64 = 1000;
+    let mut step: usize = 0;
+    while step < 80 && (!cli_open || !srv_open) {
+        while let Some(tx) = conn.poll_transmit() {
+            let _ = host.handle_datagram(now_ms, cli_addr, tx.contents.as_slice());
+        }
+        while let Some((_dst, pkt)) = host.poll_transmit() {
+            conn.handle_datagram(now_ms, srv_addr, pkt.as_slice());
+        }
+        while let Some(ev) = conn.poll_event() {
+            if ev == ConnEvent::Open {
+                cli_open = true;
+            }
+        }
+        while let Some(ev) = host.poll_event() {
+            match ev {
+                HostEvent::Open(id) if id == peer_id => srv_open = true,
+                _ => {}
+            }
+        }
+        now_ms = now_ms.saturating_add(10);
+        step += 1;
+    }
+    if !cli_open || !srv_open || !conn.is_open() {
+        return false;
+    }
+
+    let c2s_small = make_payload(96, 0x12);
+    let s2c_big = make_payload(65536, 0x34);
+    conn.send(c2s_small.clone(), now_ms);
+    host.send(peer_id, s2c_big.clone(), now_ms);
+
+    let mut got_c2s = false;
+    let mut got_s2c = false;
+    let mut dstep: usize = 0;
+    while dstep < 80 && (!got_c2s || !got_s2c) {
+        while let Some(tx) = conn.poll_transmit() {
+            let _ = host.handle_datagram(now_ms, cli_addr, tx.contents.as_slice());
+        }
+        while let Some((_dst, pkt)) = host.poll_transmit() {
+            conn.handle_datagram(now_ms, srv_addr, pkt.as_slice());
+        }
+        while let Some(msg) = conn.poll_message() {
+            if msg == s2c_big {
+                got_s2c = true;
+            }
+        }
+        while let Some(ev) = host.poll_event() {
+            match ev {
+                HostEvent::Message(id, msg) if id == peer_id => {
+                    if msg == c2s_small {
+                        got_c2s = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        now_ms = now_ms.saturating_add(5);
+        dstep += 1;
+    }
+    if !got_c2s || !got_s2c {
+        return false;
+    }
+
+    conn.close();
+    let mut srv_closed = false;
+    let mut cstep: usize = 0;
+    while cstep < 20 && !srv_closed {
+        while let Some(tx) = conn.poll_transmit() {
+            let _ = host.handle_datagram(now_ms, cli_addr, tx.contents.as_slice());
+        }
+        while let Some((_dst, pkt)) = host.poll_transmit() {
+            conn.handle_datagram(now_ms, srv_addr, pkt.as_slice());
+        }
+        while let Some(ev) = host.poll_event() {
+            match ev {
+                HostEvent::Closed(id) if id == peer_id => srv_closed = true,
+                _ => {}
+            }
+        }
+        cstep += 1;
+    }
+    srv_closed && conn.is_closed() && host.len() == 0
+}
+
+#[partial]
+#[never_panics]
+#[unconfined]
+fn test_real_udp_socket_nethernet_loopback() -> bool {
+    let Ok(cli_sock) = UdpSocket::bind("127.0.0.1:0") else {
+        return false;
+    };
+    let Ok(srv_sock) = UdpSocket::bind("127.0.0.1:0") else {
+        return false;
+    };
+    let Ok(cli_addr) = cli_sock.local_addr() else {
+        return false;
+    };
+    let Ok(srv_addr) = srv_sock.local_addr() else {
+        return false;
+    };
+    if cli_sock.set_nonblocking(true).is_err() || srv_sock.set_nonblocking(true).is_err() {
+        return false;
+    }
+
+    let now_u: u64 = 1_750_000_000;
+    let Some(srv_sk) = make_p384_key(0x61) else {
+        return false;
+    };
+    let Some(cli_sk) = make_p384_key(0x72) else {
+        return false;
+    };
+    let Some(cli_id) = offline_identity(&cli_sk, now_u as i64) else {
+        return false;
+    };
+    let cli_ent = fill_entropy(0x22);
+    let srv_ent = fill_entropy(0x99);
+
+    let Ok((mut conn, offer_sdp)) = Connection::offer(cli_addr, &cli_id, &cli_ent, now_u) else {
+        return false;
+    };
+    let mut host = Host::new(srv_sk, HostConfig::default_config());
+    let Ok((peer_id, answer_sdp)) = host.answer(offer_sdp.as_str(), srv_addr, &srv_ent, now_u, 1000)
+    else {
+        return false;
+    };
+    if conn.accept_answer(answer_sdp.as_str(), now_u as i64, 1000).is_err() {
+        return false;
+    }
+
+    let mut buf = [0u8; 4096];
+    let mut cli_open = false;
+    let mut srv_open = false;
+    let mut now_ms: u64 = 1000;
+    let mut step: usize = 0;
+    while step < 120 && (!cli_open || !srv_open) {
+        while let Some(tx) = conn.poll_transmit() {
+            let _ = cli_sock.send_to(tx.contents.as_slice(), tx.destination);
+        }
+        while let Some((dst, pkt)) = host.poll_transmit() {
+            let _ = srv_sock.send_to(pkt.as_slice(), dst);
+        }
+        let mut rx_g: usize = 0;
+        while rx_g < 32 {
+            rx_g += 1;
+            match srv_sock.recv_from(&mut buf) {
+                Ok((n, src)) if n <= buf.len() => {
+                    let _ = host.handle_datagram(now_ms, src, &buf[0..n]);
+                }
+                _ => break,
+            }
+        }
+        rx_g = 0;
+        while rx_g < 32 {
+            rx_g += 1;
+            match cli_sock.recv_from(&mut buf) {
+                Ok((n, src)) if n <= buf.len() => {
+                    conn.handle_datagram(now_ms, src, &buf[0..n]);
+                }
+                _ => break,
+            }
+        }
+        while let Some(ev) = conn.poll_event() {
+            if ev == ConnEvent::Open {
+                cli_open = true;
+            }
+        }
+        while let Some(ev) = host.poll_event() {
+            match ev {
+                HostEvent::Open(id) if id == peer_id => srv_open = true,
+                _ => {}
+            }
+        }
+        now_ms = now_ms.saturating_add(5);
+        step += 1;
+    }
+    if !cli_open || !srv_open {
+        return false;
+    }
+
+    let payload = make_payload(24576, 0x5c);
+    conn.send(payload.clone(), now_ms);
+    let mut echoed = false;
+    let mut dstep: usize = 0;
+    while dstep < 120 && !echoed {
+        while let Some(tx) = conn.poll_transmit() {
+            let _ = cli_sock.send_to(tx.contents.as_slice(), tx.destination);
+        }
+        while let Some((dst, pkt)) = host.poll_transmit() {
+            let _ = srv_sock.send_to(pkt.as_slice(), dst);
+        }
+        let mut rx_g: usize = 0;
+        while rx_g < 32 {
+            rx_g += 1;
+            match srv_sock.recv_from(&mut buf) {
+                Ok((n, src)) if n <= buf.len() => {
+                    let _ = host.handle_datagram(now_ms, src, &buf[0..n]);
+                }
+                _ => break,
+            }
+        }
+        rx_g = 0;
+        while rx_g < 32 {
+            rx_g += 1;
+            match cli_sock.recv_from(&mut buf) {
+                Ok((n, src)) if n <= buf.len() => {
+                    conn.handle_datagram(now_ms, src, &buf[0..n]);
+                }
+                _ => break,
+            }
+        }
+        while let Some(ev) = host.poll_event() {
+            match ev {
+                HostEvent::Message(id, msg) if id == peer_id => {
+                    host.send(id, msg, now_ms);
+                }
+                _ => {}
+            }
+        }
+        while let Some(msg) = conn.poll_message() {
+            if msg == payload {
+                echoed = true;
+            }
+        }
+        now_ms = now_ms.saturating_add(5);
+        dstep += 1;
+    }
+    let _ = Duration::from_millis(1);
+    echoed
+}
+
+#[total]
+fn test_signaling_and_ping_clients() -> bool {
+    let mut sc = SignalingClient::new("127.0.0.1", 19132, 42, "v=0\r\n", 1000, 5000);
+    if sc.deadline_ms() != 6000 || sc.pending_output().is_empty() {
+        return false;
+    }
+    let req_len = sc.pending_output().len();
+    sc.advance_output(10);
+    if sc.pending_output().len() + 10 != req_len {
+        return false;
+    }
+    sc.advance_output(req_len);
+    if !sc.pending_output().is_empty() {
+        return false;
+    }
+    if sc.on_timeout(5999) != SignalingProgress::Pending {
+        return false;
+    }
+    let resp = response(200, "application/sdp", "v=0\r\ns=ans\r\n");
+    let mid = resp.len() / 2;
+    if sc.on_bytes(&resp.as_slice()[0..mid]) != SignalingProgress::Pending {
+        return false;
+    }
+    let ans = sc.on_bytes(&resp.as_slice()[mid..resp.len()]);
+    if ans != SignalingProgress::Answer(String::from("v=0\r\ns=ans")) {
+        return false;
+    }
+    if sc.on_timeout(99999) != SignalingProgress::Answer(String::from("v=0\r\ns=ans")) {
+        return false;
+    }
+
+    let mut sc_to = SignalingClient::new("::1", 19132, 1, "v=0\r\n", 100, 200);
+    if sc_to.on_timeout(300) != SignalingProgress::Failed(SignalingError::Timeout) {
+        return false;
+    }
+    let mut sc_eof = SignalingClient::new("127.0.0.1", 19132, 1, "v=0\r\n", 100, 200);
+    if sc_eof.on_eof() != SignalingProgress::Failed(SignalingError::Closed) {
+        return false;
+    }
+
+    let mut pc = PingClient::new("127.0.0.1", 19132, 500, 1000);
+    let presp = response(200, "application/json", "{\"ok\":true}");
+    let p_ok = match pc.on_bytes(presp.as_slice()) {
+        PingProgress::Body(b) => b.as_slice() == b"{\"ok\":true}",
+        _ => false,
+    };
+    let mut pc_err = PingClient::new("127.0.0.1", 19132, 500, 1000);
+    let err_resp = response(503, "text/plain", "busy");
+    let pe_ok = pc_err.on_bytes(err_resp.as_slice()) == PingProgress::Failed(PingError::Status(503));
+
+    p_ok && pe_ok
+}
+
+#[partial]
+#[never_panics]
+#[unconfined]
+fn write_stdout(s: &str) {
+    let bytes = s.as_bytes();
+    let mut off: usize = 0;
+    while off < bytes.len() {
+        let rc = linux::write(1, &bytes[off..bytes.len()]);
+        if rc <= 0 {
+            break;
+        }
+        off = off.saturating_add(rc as usize);
+    }
+}
+
+#[partial]
+#[never_panics]
+#[unconfined]
+fn run_case(name: &str, ok: bool, passed: &mut usize, failed: &mut usize) {
+    if ok {
+        *passed = (*passed).saturating_add(1);
+        write_stdout("PASS ");
+    } else {
+        *failed = (*failed).saturating_add(1);
+        write_stdout("FAIL ");
+    }
+    write_stdout(name);
+    write_stdout("\n");
+}
+
+#[partial]
+#[never_panics]
+#[unconfined]
+fn main() {
+    let mut passed: usize = 0;
+    let mut failed: usize = 0;
+    run_case("http_signaling_codec", test_http_signaling_codec(), &mut passed, &mut failed);
+    run_case("frame_fragment_reassemble", test_frame_fragment_reassemble(), &mut passed, &mut failed);
+    run_case("cert_sdp_and_identity", test_cert_sdp_and_identity(), &mut passed, &mut failed);
+    run_case("stun_sha1_and_ice_binding", test_stun_sha1_and_ice_binding(), &mut passed, &mut failed);
+    run_case("dtls12_and_sctp_engines", test_dtls12_and_sctp_engines(), &mut passed, &mut failed);
+    run_case("connection_host_full_loopback", test_connection_host_full_loopback(), &mut passed, &mut failed);
+    run_case("real_udp_socket_nethernet_loopback", test_real_udp_socket_nethernet_loopback(), &mut passed, &mut failed);
+    run_case("signaling_and_ping_clients", test_signaling_and_ping_clients(), &mut passed, &mut failed);
+    if failed > 0 {
+        write_stdout("FAILED\n");
+        linux::exit_group(1);
+    }
+    write_stdout("ALL_PASSED 8/8\n");
+}

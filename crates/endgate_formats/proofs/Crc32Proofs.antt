@@ -1,0 +1,455 @@
+from RattleGenerated.Prelude use Some, ThisTarget
+mod Crc32Proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use bit_and, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_powers
+from Rattle.endgate_formats.crate.contracts {0} use
+    crc32-CRC32C_T0-value,
+    crc32-CRC32C_T1-value,
+    crc32-CRC32C_T2-value,
+    crc32-CRC32C_T3-value,
+    crc32-CRC32C_T4-value,
+    crc32-CRC32C_T5-value,
+    crc32-CRC32C_T6-value,
+    crc32-CRC32C_T7-value
+from Rattle.endgate_formats.crate.needs use
+    crc32-crc32c_step1-returns-goal,
+    crc32-crc32c_step8-returns-goal
+from Rattle.endgate_formats.specs.Crc32 use
+    crc32_bits, crc32_byte, crc32_step, crc32_update, poly_castagnoli
+from native.Bits use
+    bit_and-bit_xor_distrib_right,
+    bit_laws,
+    bit_xor-div-two-pow,
+    bit_xor-lt-two-pow,
+    bit_xor-mod-two-pow,
+    bit_xor-mul-two-pow,
+    bit_xor-zero,
+    bit_xor_assoc,
+    bit_xor_comm,
+    bit_xor_left_comm,
+    bit_xor_self,
+    mul-two-pow-bit_xor,
+    zero-bit_xor
+from native.Bool use eqb, ltb
+from native.List use elements, get_or, length, lengths
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+eqb_true : (a b : ℕ) → eqb a b ≡ true → a ≡ b
+eqb_true _ _ h = grind only h
+
+by_bool : {A : Type 0} (b : Bool) → (b ≡ true → A) → (b ≡ false → A) → A
+by_bool true pt _ = pt refl
+by_bool false _ pf = pf refl
+
+all_below : ℕ → (ℕ → Bool) → Bool
+all_below zero _ = true
+all_below (suc n) p = cond (p n) (all_below n p) false
+
+all_below_sound : (n : ℕ) (p : ℕ → Bool) → all_below n p ≡ true → (k : ℕ) → k < n → p k ≡ true
+unfolding all_below
+all_below_sound zero _ _ _ hk = absurd (omega only hk)
+all_below_sound (suc n) p h k hk =
+    by_bool (ltb k n)
+      (λ hlt.
+          let hrest : all_below n p ≡ true =
+              by_bool (p n) (λ ht. grind only (ht, h)) (λ hf. absurd (grind only (hf, h))) in
+          all_below_sound n p hrest k (grind only hlt))
+      (λ hge.
+          let heq : k ≡ n = grind only (hk, hge) in
+          let hpn : p n ≡ true =
+              by_bool (p n) (λ ht. ht) (λ hf. absurd (grind only (hf, h))) in
+          ap p heq ∙ hpn)
+
+mod2_eq_bit_and1 : (n : ℕ) → bit_and n 1 ≡ n % 2
+mod2_eq_bit_and1 n = grind (auto, with_powers, bit_laws)
+
+mod256_eq_bit_and255 : (n : ℕ) → bit_and n 255 ≡ n % 256
+mod256_eq_bit_and255 n = grind (auto, with_powers, bit_laws)
+
+crc32_step_xor : (p x y : ℕ) → crc32_step p (bit_xor x y) ≡ bit_xor (crc32_step p x) (crc32_step p y)
+crc32_step_xor p x y =
+    let hdiv : bit_xor x y / 2 ≡ bit_xor (x / 2) (y / 2) = bit_xor-div-two-pow 1 x y in
+    let hbit : bit_and (bit_xor x y) 1 ≡ bit_xor (bit_and x 1) (bit_and y 1) =
+        bit_and-bit_xor_distrib_right x y 1 in
+    let hx01 : bit_and x 1 < 2 = grind (mod2_eq_bit_and1 x) in
+    let hy01 : bit_and y 1 < 2 = grind (mod2_eq_bit_and1 y) in
+    by_bool (eqb (bit_and x 1) 0)
+      (λ hx0.
+          let ax0 : bit_and x 1 ≡ 0 = eqb_true (bit_and x 1) 0 hx0 in
+          by_bool (eqb (bit_and y 1) 0)
+            (λ hy0.
+                let ay0 : bit_and y 1 ≡ 0 = eqb_true (bit_and y 1) 0 hy0 in
+                let hxy0 : bit_and (bit_xor x y) 1 ≡ 0 = hbit ∙ ap (λ t. bit_xor t (bit_and y 1)) ax0 ∙ zero-bit_xor (bit_and y 1) ∙ ay0 in
+                grind only (hx0, hy0, hxy0, hdiv))
+            (λ hy1.
+                let ay1 : bit_and y 1 ≡ 1 = grind only (hy01, hy1) in
+                let hxy1 : bit_and (bit_xor x y) 1 ≡ 1 = hbit ∙ ap (λ t. bit_xor t (bit_and y 1)) ax0 ∙ zero-bit_xor (bit_and y 1) ∙ ay1 in
+                let h1 : bit_xor (bit_xor (x / 2) (y / 2)) p ≡ bit_xor (x / 2) (bit_xor (y / 2) p) = bit_xor_assoc (x / 2) (y / 2) p in
+                grind only (hx0, hy1, hxy1, hdiv, h1)))
+      (λ hx1.
+          let ax1 : bit_and x 1 ≡ 1 = grind only (hx01, hx1) in
+          by_bool (eqb (bit_and y 1) 0)
+            (λ hy0.
+                let ay0 : bit_and y 1 ≡ 0 = eqb_true (bit_and y 1) 0 hy0 in
+                let hxy1 : bit_and (bit_xor x y) 1 ≡ 1 = hbit ∙ ap (λ t. bit_xor (bit_and x 1) t) ay0 ∙ bit_xor-zero (bit_and x 1) ∙ ax1 in
+                let h1 : bit_xor (bit_xor (x / 2) (y / 2)) p ≡ bit_xor (bit_xor (x / 2) p) (y / 2) =
+                    bit_xor_assoc (x / 2) (y / 2) p ∙ ap (bit_xor (x / 2)) (bit_xor_comm (y / 2) p) ∙ sym (bit_xor_assoc (x / 2) p (y / 2)) in
+                grind only (hx1, hy0, hxy1, hdiv, h1))
+            (λ hy1.
+                let ay1 : bit_and y 1 ≡ 1 = grind only (hy01, hy1) in
+                let hxy0 : bit_and (bit_xor x y) 1 ≡ 0 = hbit ∙ ap (λ t. bit_xor t (bit_and y 1)) ax1 ∙ ap (bit_xor 1) ay1 in
+                let h1 : bit_xor (bit_xor (x / 2) p) (bit_xor (y / 2) p) ≡ bit_xor (x / 2) (y / 2) =
+                    bit_xor_assoc (x / 2) p (bit_xor (y / 2) p)
+                    ∙ ap (bit_xor (x / 2)) (bit_xor_left_comm p (y / 2) p)
+                    ∙ ap (λ t. bit_xor (x / 2) (bit_xor (y / 2) t)) (bit_xor_self p)
+                    ∙ ap (bit_xor (x / 2)) (bit_xor-zero (y / 2)) in
+                grind only (hx1, hy1, hxy0, hdiv, h1)))
+
+crc32_bits_xor : (p k x y : ℕ) → crc32_bits p k (bit_xor x y) ≡ bit_xor (crc32_bits p k x) (crc32_bits p k y)
+crc32_bits_xor _ zero _ _ = refl
+crc32_bits_xor p (suc k) x y =
+    ap (crc32_step p) (crc32_bits_xor p k x y) ∙ crc32_step_xor p (crc32_bits p k x) (crc32_bits p k y)
+
+crc32_bits_shift : (p k hi : ℕ) → crc32_bits p k (hi * 2 ^ k) ≡ hi
+crc32_bits_shift _ zero hi = grind (auto, with_powers)
+crc32_bits_shift p (suc k) hi =
+    let hpow : hi * 2 ^ (suc k) ≡ (hi * 2) * 2 ^ k = grind (auto, with_powers) in
+    let ih = crc32_bits_shift p k (hi * 2) in
+    let hstep : crc32_step p (hi * 2) ≡ hi =
+        let heven : bit_and (hi * 2) 1 ≡ 0 = mod2_eq_bit_and1 (hi * 2) ∙ grind only in
+        let hdiv : (hi * 2) / 2 ≡ hi = grind only in
+        grind only (heven, hdiv) in
+    ap (crc32_bits p (suc k)) hpow ∙ ap (crc32_step p) ih ∙ hstep
+
+crc32_byte_split : (p c b : ℕ) → b < 256 → crc32_byte p c b ≡ bit_xor (c / 256) (crc32_bits p 8 (bit_xor (c % 256) b))
+crc32_byte_split p c b hb =
+    let hmod : c % 256 < 256 = grind only in
+    let hsplit : c ≡ bit_xor ((c / 256) * 256) (c % 256) =
+        grind only ∙ sym (mul-two-pow-bit_xor 8 (c / 256) (c % 256) hmod) in
+    let hxor : bit_xor c b ≡ bit_xor ((c / 256) * 256) (bit_xor (c % 256) b) =
+        ap (λ t. bit_xor t b) hsplit ∙ bit_xor_assoc ((c / 256) * 256) (c % 256) b in
+    ap (crc32_bits p 8) hxor
+    ∙ crc32_bits_xor p 8 ((c / 256) * 256) (bit_xor (c % 256) b)
+    ∙ ap (λ t. bit_xor t (crc32_bits p 8 (bit_xor (c % 256) b))) (crc32_bits_shift p 8 (c / 256))
+
+crc32_bits_split8 : (p c : ℕ) → crc32_bits p 8 c ≡ bit_xor (c / 256) (crc32_bits p 8 (c % 256))
+crc32_bits_split8 p c =
+    sym (ap (crc32_bits p 8) (bit_xor-zero c))
+    ∙ crc32_byte_split p c 0 (grind only)
+    ∙ ap (λ t. bit_xor (c / 256) (crc32_bits p 8 t)) (bit_xor-zero (c % 256))
+
+t_spec : ℕ → ℕ → ℕ
+t_spec zero b = crc32_bits poly_castagnoli 8 b
+t_spec (suc k) b = crc32_bits poly_castagnoli 8 (t_spec k b)
+
+t0_refl : all_below 256 (λ b. eqb (get_or crc32-CRC32C_T0-value b 0) (crc32_bits poly_castagnoli 8 b)) ≡ true
+unfolding all_below
+t0_refl = refl
+
+t0_eq : (b : ℕ) → b < 256 → get_or crc32-CRC32C_T0-value b 0 ≡ t_spec 0 b
+unfolding t_spec
+t0_eq b hb = eqb_true _ _ (all_below_sound 256 _ t0_refl b hb)
+
+next_table_step : List ℕ → ℕ → ℕ
+next_table_step prev b =
+    let v = get_or prev b 0 in
+    bit_xor (v / 256) (get_or crc32-CRC32C_T0-value (v % 256) 0)
+
+t1_refl : all_below 256 (λ b. eqb (get_or crc32-CRC32C_T1-value b 0) (next_table_step crc32-CRC32C_T0-value b)) ≡ true
+unfolding all_below next_table_step
+t1_refl = refl
+t2_refl : all_below 256 (λ b. eqb (get_or crc32-CRC32C_T2-value b 0) (next_table_step crc32-CRC32C_T1-value b)) ≡ true
+unfolding all_below next_table_step
+t2_refl = refl
+t3_refl : all_below 256 (λ b. eqb (get_or crc32-CRC32C_T3-value b 0) (next_table_step crc32-CRC32C_T2-value b)) ≡ true
+unfolding all_below next_table_step
+t3_refl = refl
+t4_refl : all_below 256 (λ b. eqb (get_or crc32-CRC32C_T4-value b 0) (next_table_step crc32-CRC32C_T3-value b)) ≡ true
+unfolding all_below next_table_step
+t4_refl = refl
+t5_refl : all_below 256 (λ b. eqb (get_or crc32-CRC32C_T5-value b 0) (next_table_step crc32-CRC32C_T4-value b)) ≡ true
+unfolding all_below next_table_step
+t5_refl = refl
+t6_refl : all_below 256 (λ b. eqb (get_or crc32-CRC32C_T6-value b 0) (next_table_step crc32-CRC32C_T5-value b)) ≡ true
+unfolding all_below next_table_step
+t6_refl = refl
+t7_refl : all_below 256 (λ b. eqb (get_or crc32-CRC32C_T7-value b 0) (next_table_step crc32-CRC32C_T6-value b)) ≡ true
+unfolding all_below next_table_step
+t7_refl = refl
+
+lift_table : (cur prev : List ℕ) (k : ℕ)
+    → all_below 256 (λ b. eqb (get_or cur b 0) (next_table_step prev b)) ≡ true
+    → ((b : ℕ) → b < 256 → get_or prev b 0 ≡ t_spec k b)
+    → (b : ℕ) → b < 256 → get_or cur b 0 ≡ t_spec (suc k) b
+unfolding t_spec next_table_step
+lift_table cur prev k hcur hprev b hb =
+    let v = get_or prev b 0 in
+    let h1 : get_or cur b 0 ≡ bit_xor (v / 256) (get_or crc32-CRC32C_T0-value (v % 256) 0) =
+        eqb_true _ _ (all_below_sound 256 _ hcur b hb) in
+    let h2 : get_or crc32-CRC32C_T0-value (v % 256) 0 ≡ crc32_bits poly_castagnoli 8 (v % 256) =
+        t0_eq (v % 256) (grind only) in
+    h1 ∙ ap (bit_xor (v / 256)) h2 ∙ sym (crc32_bits_split8 poly_castagnoli v) ∙ ap (crc32_bits poly_castagnoli 8) (hprev b hb)
+
+t1_eq : (b : ℕ) → b < 256 → get_or crc32-CRC32C_T1-value b 0 ≡ t_spec 1 b
+t1_eq = lift_table crc32-CRC32C_T1-value crc32-CRC32C_T0-value 0 t1_refl t0_eq
+
+t2_eq : (b : ℕ) → b < 256 → get_or crc32-CRC32C_T2-value b 0 ≡ t_spec 2 b
+t2_eq = lift_table crc32-CRC32C_T2-value crc32-CRC32C_T1-value 1 t2_refl t1_eq
+
+t3_eq : (b : ℕ) → b < 256 → get_or crc32-CRC32C_T3-value b 0 ≡ t_spec 3 b
+t3_eq = lift_table crc32-CRC32C_T3-value crc32-CRC32C_T2-value 2 t3_refl t2_eq
+
+t4_eq : (b : ℕ) → b < 256 → get_or crc32-CRC32C_T4-value b 0 ≡ t_spec 4 b
+t4_eq = lift_table crc32-CRC32C_T4-value crc32-CRC32C_T3-value 3 t4_refl t3_eq
+
+t5_eq : (b : ℕ) → b < 256 → get_or crc32-CRC32C_T5-value b 0 ≡ t_spec 5 b
+t5_eq = lift_table crc32-CRC32C_T5-value crc32-CRC32C_T4-value 4 t5_refl t4_eq
+
+t6_eq : (b : ℕ) → b < 256 → get_or crc32-CRC32C_T6-value b 0 ≡ t_spec 6 b
+t6_eq = lift_table crc32-CRC32C_T6-value crc32-CRC32C_T5-value 5 t6_refl t5_eq
+
+t7_eq : (b : ℕ) → b < 256 → get_or crc32-CRC32C_T7-value b 0 ≡ t_spec 7 b
+t7_eq = lift_table crc32-CRC32C_T7-value crc32-CRC32C_T6-value 6 t7_refl t6_eq
+
+crc32_zero_rounds : ℕ → ℕ → ℕ → ℕ
+crc32_zero_rounds _ zero c = c
+crc32_zero_rounds p (suc k) c = crc32_bits p 8 (crc32_zero_rounds p k c)
+
+zr_shift : (p k c : ℕ) → crc32_zero_rounds p k (crc32_bits p 8 c) ≡ crc32_zero_rounds p (suc k) c
+unfolding crc32_zero_rounds
+zr_shift _ zero _ = refl
+zr_shift p (suc k) c = ap (crc32_bits p 8) (zr_shift p k c)
+
+crc32_update_xor : (p x y : ℕ) (bs : List ℕ)
+    → crc32_update p (bit_xor x y) bs ≡ bit_xor (crc32_update p x bs) (crc32_zero_rounds p (length bs) y)
+unfolding crc32_zero_rounds
+crc32_update_xor _ x y [] = refl
+crc32_update_xor p x y (b ∷ rest) =
+    let hstep : crc32_byte p (bit_xor x y) b ≡ bit_xor (crc32_byte p x b) (crc32_bits p 8 y) =
+        ap (crc32_bits p 8) (bit_xor_assoc x y b ∙ ap (bit_xor x) (bit_xor_comm y b) ∙ sym (bit_xor_assoc x b y))
+        ∙ crc32_bits_xor p 8 (bit_xor x b) y in
+    let hzr : crc32_zero_rounds p (length rest) (crc32_bits p 8 y) ≡ crc32_zero_rounds p (suc (length rest)) y =
+        zr_shift p (length rest) y in
+    ap (λ t. crc32_update p t rest) hstep
+    ∙ crc32_update_xor p (crc32_byte p x b) (crc32_bits p 8 y) rest
+    ∙ ap (bit_xor (crc32_update p (crc32_byte p x b) rest)) hzr
+
+split_u32_bytes : (c : ℕ) → c < 2 ^ 32
+    → c ≡ bit_xor (c % 256)
+            (bit_xor (((c / 256) % 256) * 256)
+              (bit_xor (((c / 65536) % 256) * 65536)
+                (((c / 16777216) % 256) * 16777216)))
+split_u32_bytes c hc =
+    let b0 = c % 256 in
+    let q1 = c / 256 in
+    let b1 = q1 % 256 in
+    let q2 = c / 65536 in
+    let b2 = q2 % 256 in
+    let b3 = (c / 16777216) % 256 in
+    let h0 : c ≡ bit_xor (q1 * 256) b0 = grind only ∙ sym (mul-two-pow-bit_xor 8 q1 b0 (grind only)) in
+    let h1 : q1 ≡ bit_xor (q2 * 256) b1 = grind only ∙ sym (mul-two-pow-bit_xor 8 q2 b1 (grind only)) in
+    let h2 : q2 ≡ bit_xor (b3 * 256) b2 =
+        let hq3 : q2 / 256 ≡ b3 = grind (auto, with_powers, hc) in
+        grind only (hq3) ∙ sym (mul-two-pow-bit_xor 8 b3 b2 (grind only)) in
+    let h1m : q1 * 256 ≡ bit_xor (q2 * 65536) (b1 * 256) =
+        ap (λ t. t * 256) h1 ∙ bit_xor-mul-two-pow 8 (q2 * 256) b1 ∙ grind (auto, with_powers) in
+    let h2m : q2 * 65536 ≡ bit_xor (b3 * 16777216) (b2 * 65536) =
+        ap (λ t. t * 65536) h2 ∙ bit_xor-mul-two-pow 16 (b3 * 256) b2 ∙ grind (auto, with_powers) in
+    h0
+    ∙ bit_xor_comm (q1 * 256) b0
+    ∙ ap (bit_xor b0) (h1m ∙ bit_xor_comm (q2 * 65536) (b1 * 256)
+        ∙ ap (bit_xor (b1 * 256)) (h2m ∙ bit_xor_comm (b3 * 16777216) (b2 * 65536)))
+
+zr_eq_t_spec : (k b : ℕ) → crc32_zero_rounds poly_castagnoli (suc k) b ≡ t_spec k b
+unfolding t_spec crc32_zero_rounds
+zr_eq_t_spec zero _ = refl
+zr_eq_t_spec (suc k) b = ap (crc32_bits poly_castagnoli 8) (zr_eq_t_spec k b)
+
+xor8_reverse : (a7 a6 a5 a4 a3 a2 a1 a0 : ℕ)
+    → bit_xor (bit_xor (bit_xor (bit_xor (bit_xor (bit_xor (bit_xor a0 a1) a2) a3) a4) a5) a6) a7
+      ≡ bit_xor (bit_xor (bit_xor (bit_xor (bit_xor (bit_xor (bit_xor a7 a6) a5) a4) a3) a2) a1) a0
+xor8_reverse a7 a6 a5 a4 a3 a2 a1 a0 =
+    let p1 = bit_xor_comm (bit_xor (bit_xor (bit_xor (bit_xor (bit_xor (bit_xor a0 a1) a2) a3) a4) a5) a6) a7 in
+    let p2 = ap (bit_xor a7) (bit_xor_comm (bit_xor (bit_xor (bit_xor (bit_xor (bit_xor a0 a1) a2) a3) a4) a5) a6) in
+    let p3 = sym (bit_xor_assoc a7 a6 (bit_xor (bit_xor (bit_xor (bit_xor (bit_xor a0 a1) a2) a3) a4) a5)) in
+    let p4 = ap (bit_xor (bit_xor a7 a6)) (bit_xor_comm (bit_xor (bit_xor (bit_xor (bit_xor a0 a1) a2) a3) a4) a5) in
+    let p5 = sym (bit_xor_assoc (bit_xor a7 a6) a5 (bit_xor (bit_xor (bit_xor (bit_xor a0 a1) a2) a3) a4)) in
+    let p6 = ap (bit_xor (bit_xor (bit_xor a7 a6) a5)) (bit_xor_comm (bit_xor (bit_xor (bit_xor a0 a1) a2) a3) a4) in
+    let p7 = sym (bit_xor_assoc (bit_xor (bit_xor a7 a6) a5) a4 (bit_xor (bit_xor (bit_xor a0 a1) a2) a3)) in
+    let p8 = ap (bit_xor (bit_xor (bit_xor (bit_xor a7 a6) a5) a4)) (bit_xor_comm (bit_xor (bit_xor a0 a1) a2) a3) in
+    let p9 = sym (bit_xor_assoc (bit_xor (bit_xor (bit_xor a7 a6) a5) a4) a3 (bit_xor (bit_xor a0 a1) a2)) in
+    let p10 = ap (bit_xor (bit_xor (bit_xor (bit_xor (bit_xor a7 a6) a5) a4) a3)) (bit_xor_comm (bit_xor a0 a1) a2) in
+    let p11 = sym (bit_xor_assoc (bit_xor (bit_xor (bit_xor (bit_xor a7 a6) a5) a4) a3) a2 (bit_xor a0 a1)) in
+    let p12 = ap (bit_xor (bit_xor (bit_xor (bit_xor (bit_xor (bit_xor a7 a6) a5) a4) a3) a2)) (bit_xor_comm a0 a1) in
+    let p13 = sym (bit_xor_assoc (bit_xor (bit_xor (bit_xor (bit_xor (bit_xor a7 a6) a5) a4) a3) a2) a1 a0) in
+    p1 ∙ p2 ∙ p3 ∙ p4 ∙ p5 ∙ p6 ∙ p7 ∙ p8 ∙ p9 ∙ p10 ∙ p11 ∙ p12 ∙ p13
+
+step8_algebra : (c b0 b1 b2 b3 b4 b5 b6 b7 : ℕ) → c < 2 ^ 32
+    → crc32_update poly_castagnoli c [ b0, b1, b2, b3, b4, b5, b6, b7 ]
+      ≡ bit_xor (bit_xor (bit_xor (bit_xor (bit_xor (bit_xor (bit_xor
+          (t_spec 7 (bit_xor (c % 256) b0))
+          (t_spec 6 (bit_xor ((c / 256) % 256) b1)))
+          (t_spec 5 (bit_xor ((c / 65536) % 256) b2)))
+          (t_spec 4 (bit_xor ((c / 16777216) % 256) b3)))
+          (t_spec 3 b4))
+          (t_spec 2 b5))
+          (t_spec 1 b6))
+          (t_spec 0 b7)
+unfolding t_spec
+step8_algebra c b0 b1 b2 b3 b4 b5 b6 b7 hc =
+    let p = poly_castagnoli in
+    let x0 = c % 256 in
+    let x1 = (c / 256) % 256 in
+    let x2 = (c / 65536) % 256 in
+    let x3 = (c / 16777216) % 256 in
+    let c_tail = bit_xor (x1 * 256) (bit_xor (x2 * 65536) (x3 * 16777216)) in
+    let hm2 : x2 * 65536 ≡ (x2 * 256) * 2 ^ 8 = grind (auto, with_powers) in
+    let hm3 : x3 * 16777216 ≡ (x3 * 65536) * 2 ^ 8 = grind (auto, with_powers) in
+    let hm3b : x3 * 65536 ≡ (x3 * 256) * 2 ^ 8 = grind (auto, with_powers) in
+    let h0 : crc32_byte p c b0 ≡ bit_xor (bit_xor x1 (bit_xor (x2 * 256) (x3 * 65536))) (crc32_bits p 8 (bit_xor x0 b0)) =
+        let hsp = split_u32_bytes c hc in
+        let hx = ap (λ t. bit_xor t b0) (hsp ∙ bit_xor_comm x0 c_tail) ∙ bit_xor_assoc c_tail x0 b0 in
+        let hsh : crc32_bits p 8 c_tail ≡ bit_xor x1 (bit_xor (x2 * 256) (x3 * 65536)) =
+            crc32_bits_xor p 8 (x1 * 256) (bit_xor (x2 * 65536) (x3 * 16777216))
+            ∙ ap (λ t. bit_xor t (crc32_bits p 8 (bit_xor (x2 * 65536) (x3 * 16777216)))) (crc32_bits_shift p 8 x1)
+            ∙ ap (bit_xor x1) (
+                crc32_bits_xor p 8 (x2 * 65536) (x3 * 16777216)
+                ∙ ap (λ t. bit_xor t (crc32_bits p 8 (x3 * 16777216)))
+                    (ap (crc32_bits p 8) hm2 ∙ crc32_bits_shift p 8 (x2 * 256))
+                ∙ ap (bit_xor (x2 * 256))
+                    (ap (crc32_bits p 8) hm3 ∙ crc32_bits_shift p 8 (x3 * 65536))) in
+        ap (crc32_bits p 8) hx ∙ crc32_bits_xor p 8 c_tail (bit_xor x0 b0) ∙ ap (λ t. bit_xor t (crc32_bits p 8 (bit_xor x0 b0))) hsh in
+    let s1 = bit_xor x1 (bit_xor (x2 * 256) (x3 * 65536)) in
+    let h1 : crc32_byte p s1 b1 ≡ bit_xor (bit_xor x2 (x3 * 256)) (crc32_bits p 8 (bit_xor x1 b1)) =
+        let r1 = bit_xor (x2 * 256) (x3 * 65536) in
+        let hx = ap (λ t. bit_xor t b1) (bit_xor_comm x1 r1) ∙ bit_xor_assoc r1 x1 b1 in
+        let hsh : crc32_bits p 8 r1 ≡ bit_xor x2 (x3 * 256) =
+            crc32_bits_xor p 8 (x2 * 256) (x3 * 65536)
+            ∙ ap (λ t. bit_xor t (crc32_bits p 8 (x3 * 65536))) (crc32_bits_shift p 8 x2)
+            ∙ ap (bit_xor x2) (ap (crc32_bits p 8) hm3b ∙ crc32_bits_shift p 8 (x3 * 256)) in
+        ap (crc32_bits p 8) hx ∙ crc32_bits_xor p 8 r1 (bit_xor x1 b1) ∙ ap (λ t. bit_xor t (crc32_bits p 8 (bit_xor x1 b1))) hsh in
+    let s2 = bit_xor x2 (x3 * 256) in
+    let h2 : crc32_byte p s2 b2 ≡ bit_xor x3 (crc32_bits p 8 (bit_xor x2 b2)) =
+        let hx = ap (λ t. bit_xor t b2) (bit_xor_comm x2 (x3 * 256)) ∙ bit_xor_assoc (x3 * 256) x2 b2 in
+        ap (crc32_bits p 8) hx ∙ crc32_bits_xor p 8 (x3 * 256) (bit_xor x2 b2)
+        ∙ ap (λ t. bit_xor t (crc32_bits p 8 (bit_xor x2 b2))) (crc32_bits_shift p 8 x3) in
+    let e0 = ap (λ t. crc32_update p t [ b1, b2, b3, b4, b5, b6, b7 ]) h0
+        ∙ crc32_update_xor p s1 (crc32_bits p 8 (bit_xor x0 b0)) [ b1, b2, b3, b4, b5, b6, b7 ]
+        ∙ ap (bit_xor (crc32_update p s1 [ b1, b2, b3, b4, b5, b6, b7 ])) (zr_shift p 7 (bit_xor x0 b0) ∙ zr_eq_t_spec 7 (bit_xor x0 b0)) in
+    let e1 = ap (λ t. crc32_update p t [ b2, b3, b4, b5, b6, b7 ]) h1
+        ∙ crc32_update_xor p s2 (crc32_bits p 8 (bit_xor x1 b1)) [ b2, b3, b4, b5, b6, b7 ]
+        ∙ ap (bit_xor (crc32_update p s2 [ b2, b3, b4, b5, b6, b7 ])) (zr_shift p 6 (bit_xor x1 b1) ∙ zr_eq_t_spec 6 (bit_xor x1 b1)) in
+    let e2 = ap (λ t. crc32_update p t [ b3, b4, b5, b6, b7 ]) h2
+        ∙ crc32_update_xor p x3 (crc32_bits p 8 (bit_xor x2 b2)) [ b3, b4, b5, b6, b7 ]
+        ∙ ap (bit_xor (crc32_update p x3 [ b3, b4, b5, b6, b7 ])) (zr_shift p 5 (bit_xor x2 b2) ∙ zr_eq_t_spec 5 (bit_xor x2 b2)) in
+    let e3 : crc32_update p x3 [ b3, b4, b5, b6, b7 ] ≡ bit_xor (crc32_update p 0 [ b4, b5, b6, b7 ]) (t_spec 4 (bit_xor x3 b3)) =
+        ap (λ t. crc32_update p t [ b4, b5, b6, b7 ]) (sym (zero-bit_xor (crc32_bits p 8 (bit_xor x3 b3))))
+        ∙ crc32_update_xor p 0 (crc32_bits p 8 (bit_xor x3 b3)) [ b4, b5, b6, b7 ]
+        ∙ ap (bit_xor (crc32_update p 0 [ b4, b5, b6, b7 ])) (zr_shift p 4 (bit_xor x3 b3) ∙ zr_eq_t_spec 4 (bit_xor x3 b3)) in
+    let e4 : crc32_update p 0 [ b4, b5, b6, b7 ] ≡ bit_xor (crc32_update p 0 [ b5, b6, b7 ]) (t_spec 3 b4) =
+        ap (λ t. crc32_update p t [ b5, b6, b7 ]) (ap (crc32_bits p 8) (zero-bit_xor b4) ∙ sym (zero-bit_xor (crc32_bits p 8 b4)))
+        ∙ crc32_update_xor p 0 (crc32_bits p 8 b4) [ b5, b6, b7 ]
+        ∙ ap (bit_xor (crc32_update p 0 [ b5, b6, b7 ])) (zr_shift p 3 b4 ∙ zr_eq_t_spec 3 b4) in
+    let e5 : crc32_update p 0 [ b5, b6, b7 ] ≡ bit_xor (crc32_update p 0 [ b6, b7 ]) (t_spec 2 b5) =
+        ap (λ t. crc32_update p t [ b6, b7 ]) (ap (crc32_bits p 8) (zero-bit_xor b5) ∙ sym (zero-bit_xor (crc32_bits p 8 b5)))
+        ∙ crc32_update_xor p 0 (crc32_bits p 8 b5) [ b6, b7 ]
+        ∙ ap (bit_xor (crc32_update p 0 [ b6, b7 ])) (zr_shift p 2 b5 ∙ zr_eq_t_spec 2 b5) in
+    let e6 : crc32_update p 0 [ b6, b7 ] ≡ bit_xor (t_spec 0 b7) (t_spec 1 b6) =
+        ap (λ t. crc32_update p t [ b7 ]) (ap (crc32_bits p 8) (zero-bit_xor b6) ∙ sym (zero-bit_xor (crc32_bits p 8 b6)))
+        ∙ crc32_update_xor p 0 (crc32_bits p 8 b6) [ b7 ]
+        ∙ ap (λ t. bit_xor t (crc32_zero_rounds p 1 (crc32_bits p 8 b6))) (ap (crc32_bits p 8) (zero-bit_xor b7))
+        ∙ ap (bit_xor (t_spec 0 b7)) (zr_shift p 1 b6 ∙ zr_eq_t_spec 1 b6) in
+    let h_chain =
+        e0
+        ∙ ap (λ t. bit_xor t (t_spec 7 (bit_xor x0 b0)))
+            (e1
+             ∙ ap (λ t. bit_xor t (t_spec 6 (bit_xor x1 b1)))
+                 (e2
+                  ∙ ap (λ t. bit_xor t (t_spec 5 (bit_xor x2 b2)))
+                      (e3
+                       ∙ ap (λ t. bit_xor t (t_spec 4 (bit_xor x3 b3)))
+                           (e4
+                            ∙ ap (λ t. bit_xor t (t_spec 3 b4))
+                                (e5 ∙ ap (λ t. bit_xor t (t_spec 2 b5)) e6))))) in
+    h_chain ∙ xor8_reverse (t_spec 7 (bit_xor x0 b0)) (t_spec 6 (bit_xor x1 b1)) (t_spec 5 (bit_xor x2 b2))
+        (t_spec 4 (bit_xor x3 b3)) (t_spec 3 b4) (t_spec 2 b5) (t_spec 1 b6) (t_spec 0 b7)
+
+pub crc32-crc32c_step1-returns {𝓁} : crc32-crc32c_step1-returns-goal {𝓁}
+unfolding t_spec
+crc32-crc32c_step1-returns known =
+    let c = known.args.crc in
+    let b = known.args.b in
+    let idx = bit_and (bit_xor c b) 255 in
+    let hidx : idx ≡ bit_xor (c % 256) b =
+        mod256_eq_bit_and255 (bit_xor c b)
+        ∙ bit_xor-mod-two-pow 8 c b
+        ∙ ap (bit_xor (c % 256)) (grind (auto, with_powers, known.ranges.b)) in
+    let hlt : idx < 256 = grind (mod256_eq_bit_and255 (bit_xor c b)) in
+    let hv : known.element-value.value ≡ get_or crc32-CRC32C_T0-value idx 0 =
+        grind only (with_elements, elements, lengths, known.element-value.is) in
+    let ht : get_or crc32-CRC32C_T0-value idx 0 ≡ crc32_bits poly_castagnoli 8 (bit_xor (c % 256) b) =
+        t0_eq idx hlt ∙ ap (crc32_bits poly_castagnoli 8) hidx in
+    ap (bit_xor (c / 256)) (hv ∙ ht)
+    ∙ sym (crc32_byte_split poly_castagnoli c b (grind (auto, with_powers, known.ranges.b)))
+
+pub crc32-crc32c_step8-returns {𝓁} : crc32-crc32c_step8-returns-goal {𝓁}
+crc32-crc32c_step8-returns known =
+    let p = poly_castagnoli in
+    let c = known.args.crc in
+    let b0 = known.args.b0 in
+    let b1 = known.args.b1 in
+    let b2 = known.args.b2 in
+    let b3 = known.args.b3 in
+    let b4 = known.args.b4 in
+    let b5 = known.args.b5 in
+    let b6 = known.args.b6 in
+    let b7 = known.args.b7 in
+    let c0 = bit_xor (c % 256) b0 in
+    let c1 = bit_xor ((c / 256) % 256) b1 in
+    let c2 = bit_xor ((c / 65536) % 256) b2 in
+    let c3 = bit_xor ((c / 16777216) % 256) b3 in
+    let hc0 : known.c0.result ≡ c0 =
+        known.c0.is ∙ ap (λ t. bit_xor t b0) (mod256_eq_bit_and255 c) in
+    let hc1 : known.c1.result ≡ c1 =
+        known.c1.is ∙ ap (λ t. bit_xor t b1) (mod256_eq_bit_and255 (c / 256)) in
+    let hc2 : known.c2.result ≡ c2 =
+        known.c2.is ∙ ap (λ t. bit_xor t b2) (mod256_eq_bit_and255 (c / 65536)) in
+    let hc3 : known.c3.result ≡ c3 =
+        known.c3.is ∙ ap (λ t. bit_xor t b3) (mod256_eq_bit_and255 (c / 16777216)) in
+    let hlt0 : c0 < 256 = bit_xor-lt-two-pow 8 (c % 256) b0 (grind only) (grind (auto, with_powers, known.ranges.b0)) in
+    let hlt1 : c1 < 256 = bit_xor-lt-two-pow 8 ((c / 256) % 256) b1 (grind only) (grind (auto, with_powers, known.ranges.b1)) in
+    let hlt2 : c2 < 256 = bit_xor-lt-two-pow 8 ((c / 65536) % 256) b2 (grind only) (grind (auto, with_powers, known.ranges.b2)) in
+    let hlt3 : c3 < 256 = bit_xor-lt-two-pow 8 ((c / 16777216) % 256) b3 (grind only) (grind (auto, with_powers, known.ranges.b3)) in
+    let hv7 : known.element-value.value ≡ t_spec 7 c0 =
+        grind only (with_elements, elements, lengths, known.element-value.is)
+        ∙ ap (λ i. get_or crc32-CRC32C_T7-value i 0) hc0 ∙ t7_eq c0 hlt0 in
+    let hv6 : known.element-value-2.value ≡ t_spec 6 c1 =
+        grind only (with_elements, elements, lengths, known.element-value-2.is)
+        ∙ ap (λ i. get_or crc32-CRC32C_T6-value i 0) hc1 ∙ t6_eq c1 hlt1 in
+    let hv5 : known.element-value-3.value ≡ t_spec 5 c2 =
+        grind only (with_elements, elements, lengths, known.element-value-3.is)
+        ∙ ap (λ i. get_or crc32-CRC32C_T5-value i 0) hc2 ∙ t5_eq c2 hlt2 in
+    let hv4 : known.element-value-4.value ≡ t_spec 4 c3 =
+        grind only (with_elements, elements, lengths, known.element-value-4.is)
+        ∙ ap (λ i. get_or crc32-CRC32C_T4-value i 0) hc3 ∙ t4_eq c3 hlt3 in
+    let hv3 : known.element-value-5.value ≡ t_spec 3 b4 =
+        grind only (with_elements, elements, lengths, known.element-value-5.is)
+        ∙ t3_eq b4 (grind (auto, with_powers, known.ranges.b4)) in
+    let hv2 : known.element-value-6.value ≡ t_spec 2 b5 =
+        grind only (with_elements, elements, lengths, known.element-value-6.is)
+        ∙ t2_eq b5 (grind (auto, with_powers, known.ranges.b5)) in
+    let hv1 : known.element-value-7.value ≡ t_spec 1 b6 =
+        grind only (with_elements, elements, lengths, known.element-value-7.is)
+        ∙ t1_eq b6 (grind (auto, with_powers, known.ranges.b6)) in
+    let hv0 : known.element-value-8.value ≡ t_spec 0 b7 =
+        grind only (with_elements, elements, lengths, known.element-value-8.is)
+        ∙ t0_eq b7 (grind (auto, with_powers, known.ranges.b7)) in
+    let h_rhs : crc32_update p c [ b0, b1, b2, b3, b4, b5, b6, b7 ]
+        ≡ bit_xor (bit_xor (bit_xor (bit_xor (bit_xor (bit_xor (bit_xor
+            (t_spec 7 c0) (t_spec 6 c1)) (t_spec 5 c2)) (t_spec 4 c3))
+            (t_spec 3 b4)) (t_spec 2 b5)) (t_spec 1 b6)) (t_spec 0 b7) =
+        step8_algebra c b0 b1 b2 b3 b4 b5 b6 b7 known.ranges.crc in
+    grind only (hv7, hv6, hv5, hv4, hv3, hv2, hv1, hv0, h_rhs)

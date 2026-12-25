@@ -1,0 +1,61 @@
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+pub from Rattle.common.specs.Claims use Deflated, Deflates, Inflates, deflate_bound
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.endgate_formats.types use compress_error-CompressionError as CompressionError
+pub from Rattle.format.specs.Deflate use inflate
+from RattleGenerated.Prelude use Err, Ok, Result
+from native.Bool use eqb
+from native.List use length, lengths
+from std.Bool use cond
+from std.List use List, [], append-nil
+from std.Option use Option, none, some
+from std.Path use ap, sym, ◌∙◌, ◌≡◌
+
+abbrev pub raw_inflate_full : List ℕ → Option (List ℕ)
+raw_inflate_full input =
+    elim (inflate input) [
+      | none ↦ none
+      | some p ↦ cond (eqb (length p.1) 0) (some p.0) none
+    ]
+
+abbrev pub RawInflateSpec :
+    (input : List ℕ) (max_decompressed : ℕ) → Result (List ℕ) CompressionError → Type 0
+RawInflateSpec input max_decompressed (Ok out) =
+    (length out ≤ max_decompressed)
+    × (inflate input ≡ some (out, []))
+    × (raw_inflate_full input ≡ some out)
+RawInflateSpec input max_decompressed (Err CompressionError.TooLarge) =
+    (all : List ℕ × List ℕ) → inflate input ≡ some all → max_decompressed < length all.0
+RawInflateSpec input _ (Err CompressionError.Corrupt) =
+    raw_inflate_full input ≡ none
+RawInflateSpec _ _ (Err CompressionError.TooManyFrames) = ⊥
+RawInflateSpec _ _ (Err CompressionError.UnsupportedAlgorithm) = ⊥
+
+pub deflate_stream_inflates :
+    (content stream : List ℕ) → Deflates content stream → inflate stream ≡ some (content, [])
+deflate_stream_inflates content stream h =
+    ap inflate (sym (append-nil stream)) ∙ h []
+
+pub deflate_stream_full :
+    (content stream : List ℕ) → Deflates content stream → raw_inflate_full stream ≡ some content
+deflate_stream_full content stream h =
+    let inf = deflate_stream_inflates content stream h in
+    grind (auto, lengths)
+
+pub raw_inflate_of_deflates :
+    (content stream : List ℕ) (max_decompressed : ℕ) (res : Result (List ℕ) CompressionError)
+    → length content ≤ max_decompressed
+    → Deflates content stream
+    → RawInflateSpec stream max_decompressed res
+    → res ≡ Ok content
+raw_inflate_of_deflates content stream max_decompressed (Ok out) _ h spec =
+    let inf = deflate_stream_inflates content stream h in
+    grind only (inf, spec)
+raw_inflate_of_deflates content stream max_decompressed (Err CompressionError.TooLarge) fits h spec =
+    let too_big = spec (content, []) (deflate_stream_inflates content stream h) in
+    absurd omega
+raw_inflate_of_deflates content stream _ (Err CompressionError.Corrupt) _ h spec =
+    let full = deflate_stream_full content stream h in
+    absurd (grind only (full, spec))
+raw_inflate_of_deflates _ _ _ (Err CompressionError.TooManyFrames) _ _ spec = absurd spec
+raw_inflate_of_deflates _ _ _ (Err CompressionError.UnsupportedAlgorithm) _ _ spec = absurd spec

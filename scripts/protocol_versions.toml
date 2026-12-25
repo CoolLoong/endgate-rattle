@@ -1,0 +1,19 @@
+[[version]]
+protocol = 2168
+names = ["1.26.40"]
+
+[[version]]
+protocol = 2169
+names = ["1.26.45"]
+
+[[version]]
+protocol = 2193
+names = ["1.26.50"]
+
+[[version]]
+protocol = 2225
+names = ["1.26.60"]
+
+[[version]]
+protocol = 2259
+names = ["1.26.70", "1.26.71"]

@@ -1,0 +1,658 @@
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.endgate_formats.crate.proofs.Lemmas use list_append_assoc
+use Rattle.endgate_formats.specs as specs
+from Rattle.endgate_formats.types use time-UtcDateTime as UtcDateTime
+from native.Bool use eqb, leb, ltb
+from native.List use length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use Path, ap, refl, sym, ◌∙◌, ◌≡◌
+
+pair2_eq :
+    {A B : Type 0} {a x : A} {b y : B}
+    → a ≡ x → b ≡ y → Path (A × B) (a, b) (x, y)
+pair2_eq p q = λ i. (p i, q i)
+
+pair3_eq :
+    {A B C : Type 0} {a x : A} {b y : B} {c z : C}
+    → a ≡ x → b ≡ y → c ≡ z → Path (A × (B × C)) (a, (b, c)) (x, (y, z))
+pair3_eq p q r = λ i. (p i, (q i, r i))
+
+cond_true : {A : Type 0} (b : Bool) (t e : A) → b ≡ true → cond b t e ≡ t
+cond_true _ t e h = ap (λ x. cond x t e) h
+
+cond_false : {A : Type 0} (b : Bool) (t e : A) → b ≡ false → cond b t e ≡ e
+cond_false _ t e h = ap (λ x. cond x t e) h
+
+opt_bind_some :
+    {A B : Type 0} {x : A} (mx : Option A) (f : A → Option B)
+    → mx ≡ some x → specs.opt_bind mx f ≡ f x
+opt_bind_some _ f h = ap (λ m. specs.opt_bind m f) h
+
+utc_mk_eq :
+    (dt : UtcDateTime) (yr mo da hh mm ss : ℕ)
+    → yr ≡ dt.year → mo ≡ dt.month → da ≡ dt.day
+    → hh ≡ dt.hour → mm ≡ dt.minute → ss ≡ dt.second
+    → record { year = yr; month = mo; day = da; hour = hh; minute = mm; second = ss } ≡ dt
+utc_mk_eq _ _ _ _ _ _ _ p1 p2 p3 p4 p5 p6 =
+    λ i. record {
+      year = p1 i;
+      month = p2 i;
+      day = p3 i;
+      hour = p4 i;
+      minute = p5 i;
+      second = p6 i;
+    }
+
+abbrev civil_y : ℕ → ℕ → ℕ
+civil_y year month = cond (leb month 2) (cond (ltb 0 year) (year - 1) 0) year
+
+abbrev civil_mp : ℕ → ℕ
+civil_mp month =
+    cond (leb 3 month && leb month 12) (month - 3)
+      (cond (eqb month 1) 10 (cond (eqb month 2) 11 0))
+
+abbrev civil_doy : ℕ → ℕ → ℕ
+civil_doy month day = (153 * civil_mp month + 2) / 5 + cond (leb 1 day) (day - 1) 0
+
+abbrev encode_y_doy : ℕ → ℕ → ℕ
+encode_y_doy y doy =
+    let era = y / 400 in
+    let yoe = y % 400 in
+    let c = yoe / 100 in
+    let q = (yoe % 100) / 4 in
+    let r = yoe % 4 in
+    let doe = c * 36524 + q * 1461 + r * 365 + doy in
+    era * 146097 + doe
+
+abbrev decode_z_y_doy : ℕ → ℕ × ℕ
+decode_z_y_doy z =
+    let era = z / 146097 in
+    let doe = z % 146097 in
+    let c = cond (leb 109572 doe) 3 (doe / 36524) in
+    let doc = doe - c * 36524 in
+    let q = doc / 1461 in
+    let doq = doc % 1461 in
+    let r = cond (leb 1095 doq) 3 (doq / 365) in
+    let doy = doq - r * 365 in
+    let yoe = c * 100 + q * 4 + r in
+    let y = era * 400 + yoe in
+    (y, doy)
+
+abbrev decode_y_doy : ℕ × ℕ → ℕ × (ℕ × ℕ)
+decode_y_doy yd =
+    let mp = (5 * yd.1 + 2) / 153 in
+    let day = yd.1 - (153 * mp + 2) / 5 + 1 in
+    let month = cond (ltb mp 10) (mp + 3) (mp - 9) in
+    let year = cond (leb month 2) (yd.0 + 1) yd.0 in
+    (year, (month, day))
+
+abbrev MonthDayFacts : ℕ → ℕ → ℕ → Type 0
+MonthDayFacts year month day =
+    let y = civil_y year month in
+    let doy = civil_doy month day in
+    (decode_y_doy (y, doy) ≡ (year, (month, day)))
+    × (doy ≤ 365)
+    × (y % 4 < 3 → doy < 365)
+    × ((y % 400) / 100 < 3 → ((y % 400) % 100) / 4 ≡ 24 → doy < 365)
+    × (719468 ≤ encode_y_doy y doy)
+    × (encode_y_doy y doy ≤ 3652364)
+
+z_bounds_jan_feb :
+    (y doy : ℕ) → 1969 ≤ y → y ≤ 9998 → 306 ≤ doy → doy ≤ 365 →
+    (719468 ≤ encode_y_doy y doy) × (encode_y_doy y doy ≤ 3652364)
+z_bounds_jan_feb _ _ h1 h2 h3 h4 = (omega only (h1, h2, h3, h4), omega only (h1, h2, h3, h4))
+
+z_bounds_mar_dec :
+    (y doy : ℕ) → 1970 ≤ y → y ≤ 9999 → doy ≤ 305 →
+    (719468 ≤ encode_y_doy y doy) × (encode_y_doy y doy ≤ 3652364)
+z_bounds_mar_dec _ _ h1 h2 h3 = (omega only (h1, h2, h3), omega only (h1, h2, h3))
+
+feb_not_leap_r :
+    (year : ℕ) → 1970 ≤ year → (year - 1) % 4 < 3 → specs.is_leap_year year ≡ false
+feb_not_leap_r year hy hr =
+    let ne4 : eqb (year % 4) 0 ≡ false = grind_qf only (hy, hr) in
+    let ne400 : eqb (year % 400) 0 ≡ false = grind_qf only (hy, hr) in
+    grind_qf only (ne4, ne400)
+
+feb_not_leap_cq :
+    (year : ℕ) → 1970 ≤ year
+    → ((year - 1) % 400) / 100 < 3
+    → (((year - 1) % 400) % 100) / 4 ≡ 24
+    → specs.is_leap_year year ≡ false
+feb_not_leap_cq year hy hc hq =
+    elim (ltb ((year - 1) % 4) 3) as (λ b. ltb ((year - 1) % 4) 3 ≡ b → specs.is_leap_year year ≡ false) [
+      | true ↦ λ lt3. feb_not_leap_r year hy (grind_qf only lt3)
+      | false ↦ λ ge3.
+          let eq100 : eqb (year % 100) 0 ≡ true = grind_qf only (hy, hc, hq, ge3) in
+          let ne400 : eqb (year % 400) 0 ≡ false = grind_qf only (hy, hc, hq, ge3) in
+          grind_qf only (eq100, ne400)
+    ] refl
+
+month_day_facts :
+    (year month day : ℕ)
+    → 1970 ≤ year → year ≤ 9999
+    → 1 ≤ month → month ≤ 12
+    → 1 ≤ day → day ≤ specs.days_in_month year month
+    → MonthDayFacts year month day
+month_day_facts _ zero _ _ _ hm1 _ _ _ = absurd (omega only hm1)
+month_day_facts year (suc zero) day hy1 hy2 _ _ hd1 hd2 =
+    let zb = z_bounds_jan_feb (civil_y year 1) (civil_doy 1 day)
+        (grind_qf only hy1) (grind_qf only (hy1, hy2))
+        (grind_qf only (hd1, hd2)) (grind_qf only (hd1, hd2)) in
+    (pair3_eq
+      (grind_qf only (hy1, hy2, hd1, hd2))
+      (grind_qf only (hy1, hy2, hd1, hd2))
+      (grind_qf only (hy1, hy2, hd1, hd2)),
+      grind_qf only (hd1, hd2),
+      λ _. grind_qf only (hd1, hd2),
+      λ _ _. grind_qf only (hd1, hd2),
+      zb.0,
+      zb.1)
+month_day_facts year (suc (suc zero)) day hy1 hy2 _ _ hd1 hd2 =
+    let hd29 : day ≤ 29 = grind_qf only hd2 in
+    let ey : civil_y year 2 ≡ year - 1 = grind_qf only hy1 in
+    let zb = z_bounds_jan_feb (civil_y year 2) (civil_doy 2 day)
+        (grind_qf only hy1) (grind_qf only (hy1, hy2))
+        (grind_qf only (hd1, hd29)) (grind_qf only (hd1, hd29)) in
+    let hr : civil_y year 2 % 4 < 3 → civil_doy 2 day < 365 = λ hlt.
+        let nl = feb_not_leap_r year hy1 (grind_qf only (ey, hlt)) in
+        let hd28 : day ≤ 28 = grind_qf only (hd2, nl) in
+        grind_qf only (hd1, hd28) in
+    let hcq : (civil_y year 2 % 400) / 100 < 3 → ((civil_y year 2 % 400) % 100) / 4 ≡ 24 → civil_doy 2 day < 365 = λ hc hq.
+        let nl = feb_not_leap_cq year hy1 (grind_qf only (ey, hc)) (grind_qf only (ey, hq)) in
+        let hd28 : day ≤ 28 = grind_qf only (hd2, nl) in
+        grind_qf only (hd1, hd28) in
+    (pair3_eq
+      (grind_qf only (hy1, hy2, hd1, hd29))
+      (grind_qf only (hy1, hy2, hd1, hd29))
+      (grind_qf only (hy1, hy2, hd1, hd29)),
+      grind_qf only (hd1, hd29),
+      hr,
+      hcq,
+      zb.0,
+      zb.1)
+month_day_facts year (suc (suc (suc zero))) day hy1 hy2 _ _ hd1 hd2 =
+    let zb = z_bounds_mar_dec year (civil_doy 3 day) hy1 hy2 (grind_qf only (hd1, hd2)) in
+    (pair3_eq (grind_qf only (hy1, hd1, hd2)) (grind_qf only (hd1, hd2)) (grind_qf only (hd1, hd2)),
+      grind_qf only (hd1, hd2), λ _. grind_qf only (hd1, hd2), λ _ _. grind_qf only (hd1, hd2), zb.0, zb.1)
+month_day_facts year (suc (suc (suc (suc zero)))) day hy1 hy2 _ _ hd1 hd2 =
+    let zb = z_bounds_mar_dec year (civil_doy 4 day) hy1 hy2 (grind_qf only (hd1, hd2)) in
+    (pair3_eq (grind_qf only (hy1, hd1, hd2)) (grind_qf only (hd1, hd2)) (grind_qf only (hd1, hd2)),
+      grind_qf only (hd1, hd2), λ _. grind_qf only (hd1, hd2), λ _ _. grind_qf only (hd1, hd2), zb.0, zb.1)
+month_day_facts year (suc (suc (suc (suc (suc zero))))) day hy1 hy2 _ _ hd1 hd2 =
+    let zb = z_bounds_mar_dec year (civil_doy 5 day) hy1 hy2 (grind_qf only (hd1, hd2)) in
+    (pair3_eq (grind_qf only (hy1, hd1, hd2)) (grind_qf only (hd1, hd2)) (grind_qf only (hd1, hd2)),
+      grind_qf only (hd1, hd2), λ _. grind_qf only (hd1, hd2), λ _ _. grind_qf only (hd1, hd2), zb.0, zb.1)
+month_day_facts year (suc (suc (suc (suc (suc (suc zero)))))) day hy1 hy2 _ _ hd1 hd2 =
+    let zb = z_bounds_mar_dec year (civil_doy 6 day) hy1 hy2 (grind_qf only (hd1, hd2)) in
+    (pair3_eq (grind_qf only (hy1, hd1, hd2)) (grind_qf only (hd1, hd2)) (grind_qf only (hd1, hd2)),
+      grind_qf only (hd1, hd2), λ _. grind_qf only (hd1, hd2), λ _ _. grind_qf only (hd1, hd2), zb.0, zb.1)
+month_day_facts year (suc (suc (suc (suc (suc (suc (suc zero))))))) day hy1 hy2 _ _ hd1 hd2 =
+    let zb = z_bounds_mar_dec year (civil_doy 7 day) hy1 hy2 (grind_qf only (hd1, hd2)) in
+    (pair3_eq (grind_qf only (hy1, hd1, hd2)) (grind_qf only (hd1, hd2)) (grind_qf only (hd1, hd2)),
+      grind_qf only (hd1, hd2), λ _. grind_qf only (hd1, hd2), λ _ _. grind_qf only (hd1, hd2), zb.0, zb.1)
+month_day_facts year (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))) day hy1 hy2 _ _ hd1 hd2 =
+    let zb = z_bounds_mar_dec year (civil_doy 8 day) hy1 hy2 (grind_qf only (hd1, hd2)) in
+    (pair3_eq (grind_qf only (hy1, hd1, hd2)) (grind_qf only (hd1, hd2)) (grind_qf only (hd1, hd2)),
+      grind_qf only (hd1, hd2), λ _. grind_qf only (hd1, hd2), λ _ _. grind_qf only (hd1, hd2), zb.0, zb.1)
+month_day_facts year (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))) day hy1 hy2 _ _ hd1 hd2 =
+    let zb = z_bounds_mar_dec year (civil_doy 9 day) hy1 hy2 (grind_qf only (hd1, hd2)) in
+    (pair3_eq (grind_qf only (hy1, hd1, hd2)) (grind_qf only (hd1, hd2)) (grind_qf only (hd1, hd2)),
+      grind_qf only (hd1, hd2), λ _. grind_qf only (hd1, hd2), λ _ _. grind_qf only (hd1, hd2), zb.0, zb.1)
+month_day_facts year (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))) day hy1 hy2 _ _ hd1 hd2 =
+    let zb = z_bounds_mar_dec year (civil_doy 10 day) hy1 hy2 (grind_qf only (hd1, hd2)) in
+    (pair3_eq (grind_qf only (hy1, hd1, hd2)) (grind_qf only (hd1, hd2)) (grind_qf only (hd1, hd2)),
+      grind_qf only (hd1, hd2), λ _. grind_qf only (hd1, hd2), λ _ _. grind_qf only (hd1, hd2), zb.0, zb.1)
+month_day_facts year (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))))) day hy1 hy2 _ _ hd1 hd2 =
+    let zb = z_bounds_mar_dec year (civil_doy 11 day) hy1 hy2 (grind_qf only (hd1, hd2)) in
+    (pair3_eq (grind_qf only (hy1, hd1, hd2)) (grind_qf only (hd1, hd2)) (grind_qf only (hd1, hd2)),
+      grind_qf only (hd1, hd2), λ _. grind_qf only (hd1, hd2), λ _ _. grind_qf only (hd1, hd2), zb.0, zb.1)
+month_day_facts year (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))))) day hy1 hy2 _ _ hd1 hd2 =
+    let zb = z_bounds_mar_dec year (civil_doy 12 day) hy1 hy2 (grind_qf only (hd1, hd2)) in
+    (pair3_eq (grind_qf only (hy1, hd1, hd2)) (grind_qf only (hd1, hd2)) (grind_qf only (hd1, hd2)),
+      grind_qf only (hd1, hd2), λ _. grind_qf only (hd1, hd2), λ _ _. grind_qf only (hd1, hd2), zb.0, zb.1)
+month_day_facts _ (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc _))))))))))))) _ _ _ _ hm2 _ _ =
+    absurd (omega only hm2)
+
+doq_roundtrip :
+    (r doy : ℕ) → r ≤ 3 → doy ≤ 365 → (r < 3 → doy < 365) →
+    let doq = r * 365 + doy in
+    (doq < 1461)
+    × (cond (leb 1095 doq) 3 (doq / 365) ≡ r)
+    × (doq - cond (leb 1095 doq) 3 (doq / 365) * 365 ≡ doy)
+doq_roundtrip r doy hr hdoy hleap =
+    elim (ltb r 3) as (λ b. ltb r 3 ≡ b →
+        let doq = r * 365 + doy in
+        (doq < 1461)
+        × (cond (leb 1095 doq) 3 (doq / 365) ≡ r)
+        × (doq - cond (leb 1095 doq) 3 (doq / 365) * 365 ≡ doy)) [
+      | true ↦ λ lt3.
+          let hd364 : doy < 365 = hleap (grind_qf only lt3) in
+          (grind_qf only (lt3, hd364), grind_qf only (lt3, hd364), grind_qf only (lt3, hd364))
+      | false ↦ λ ge3.
+          (grind_qf only (hr, ge3, hdoy), grind_qf only (hr, ge3, hdoy), grind_qf only (hr, ge3, hdoy))
+    ] refl
+
+doc_roundtrip :
+    (c q doq : ℕ) → c ≤ 3 → q ≤ 24 → doq < 1461 → (c < 3 → q ≡ 24 → doq < 1460) →
+    let doe = c * 36524 + q * 1461 + doq in
+    let c_out = cond (leb 109572 doe) 3 (doe / 36524) in
+    let doc_out = doe - c_out * 36524 in
+    (doe < 146097)
+    × (c_out ≡ c)
+    × (doc_out / 1461 ≡ q)
+    × (doc_out % 1461 ≡ doq)
+doc_roundtrip c q doq hc hq hdoq hleap =
+    elim (ltb c 3) as (λ b. ltb c 3 ≡ b →
+        let doe = c * 36524 + q * 1461 + doq in
+        let c_out = cond (leb 109572 doe) 3 (doe / 36524) in
+        let doc_out = doe - c_out * 36524 in
+        (doe < 146097) × (c_out ≡ c) × (doc_out / 1461 ≡ q) × (doc_out % 1461 ≡ doq)) [
+      | true ↦ λ lt3.
+          let hdoc_lt : q * 1461 + doq < 36524 =
+              elim (eqb q 24) as (λ bq. eqb q 24 ≡ bq → q * 1461 + doq < 36524) [
+                | true ↦ λ eq24.
+                    let h1460 = hleap (grind_qf only lt3) (grind_qf only eq24) in
+                    grind_qf only (eq24, h1460)
+                | false ↦ λ ne24. grind_qf only (hq, ne24, hdoq)
+              ] refl in
+          (grind_qf only (lt3, hdoc_lt),
+            grind_qf only (lt3, hdoc_lt),
+            grind_qf only (lt3, hdoc_lt, hdoq),
+            grind_qf only (lt3, hdoc_lt, hdoq))
+      | false ↦ λ ge3.
+          (grind_qf only (hc, ge3, hq, hdoq),
+            grind_qf only (hc, ge3, hq, hdoq),
+            grind_qf only (hc, ge3, hq, hdoq),
+            grind_qf only (hc, ge3, hq, hdoq))
+    ] refl
+
+era_doe_roundtrip :
+    (y doy : ℕ)
+    → doy ≤ 365
+    → (y % 4 < 3 → doy < 365)
+    → ((y % 400) / 100 < 3 → ((y % 400) % 100) / 4 ≡ 24 → doy < 365)
+    → decode_z_y_doy (encode_y_doy y doy) ≡ (y, doy)
+era_doe_roundtrip y doy hdoy hr hcq =
+    let era = y / 400 in
+    let yoe = y % 400 in
+    let c = yoe / 100 in
+    let q = (yoe % 100) / 4 in
+    let r = yoe % 4 in
+    let hc : c ≤ 3 = omega in
+    let hq : q ≤ 24 = omega in
+    let hr3 : r ≤ 3 = omega in
+    let hr_eq : r ≡ y % 4 = omega in
+    let hy_sum : era * 400 + (c * 100 + q * 4 + r) ≡ y = omega in
+    let rt_doq = doq_roundtrip r doy hr3 hdoy (λ hlt. hr (grind_qf only (hr_eq, hlt))) in
+    let doq = r * 365 + doy in
+    let hdoq_leap : c < 3 → q ≡ 24 → doq < 1460 = λ hc_lt hq_eq.
+        let hd364 = hcq hc_lt hq_eq in
+        omega only (hr3, hd364) in
+    let assoc_doe : c * 36524 + q * 1461 + r * 365 + doy ≡ c * 36524 + q * 1461 + doq = omega in
+    let rt_doc = doc_roundtrip c q doq hc hq rt_doq.0 hdoq_leap in
+    let doe = c * 36524 + q * 1461 + r * 365 + doy in
+    let hdoe : doe < 146097 = omega only (assoc_doe, rt_doc.0) in
+    let z = era * 146097 + doe in
+    let ez_div : z / 146097 ≡ era = omega only hdoe in
+    let ez_mod : z % 146097 ≡ doe = omega only hdoe in
+    let e_y : (decode_z_y_doy z).0 ≡ y =
+        grind_qf only (ez_div, ez_mod, assoc_doe, rt_doc.1, rt_doc.2, rt_doc.3, rt_doq.1, hy_sum) in
+    let e_doy : (decode_z_y_doy z).1 ≡ doy =
+        grind_qf only (ez_mod, assoc_doe, rt_doc.3, rt_doq.2) in
+    pair2_eq e_y e_doy
+
+pub to_unix_secs_roundtrip :
+    (dt : UtcDateTime) → specs.ValidDt dt →
+    (specs.to_unix_secs dt ≤ 253402300799)
+    × (specs.from_unix_secs (specs.to_unix_secs dt) ≡ some dt)
+to_unix_secs_roundtrip dt v =
+    let hy1 = v.0 in
+    let hy2 = v.1 in
+    let hm1 = v.2 in
+    let hm2 = v.3 in
+    let hd1 = v.4 in
+    let hd2 = v.5 in
+    let hh = v.6 in
+    let hmi = v.7 in
+    let hs = v.8 in
+    let mdf = month_day_facts dt.year dt.month dt.day hy1 hy2 hm1 hm2 hd1 hd2 in
+    let y = civil_y dt.year dt.month in
+    let doy = civil_doy dt.month dt.day in
+    let z = specs.civil_z_days dt.year dt.month dt.day in
+    let hz_lo : 719468 ≤ z = mdf.4 in
+    let hz_hi : z ≤ 3652364 = mdf.5 in
+    let days = specs.days_since_epoch dt in
+    let edays : days ≡ z - 719468 = grind_qf only hz_lo in
+    let secs = specs.to_unix_secs dt in
+    let hsecs : secs ≤ 253402300799 = omega only (edays, hz_lo, hz_hi, hh, hmi, hs) in
+    let eltb : ltb 253402300799 secs ≡ false = grind_qf only hsecs in
+    let ez_back : secs / 86400 + 719468 ≡ z = omega only (edays, hz_lo, hh, hmi, hs) in
+    let e_hh : (secs % 86400) / 3600 ≡ dt.hour = omega only (hh, hmi, hs) in
+    let e_mi : ((secs % 86400) % 3600) / 60 ≡ dt.minute = omega only (hh, hmi, hs) in
+    let e_ss : ((secs % 86400) % 3600) % 60 ≡ dt.second = omega only (hh, hmi, hs) in
+    let edec_z : decode_z_y_doy (secs / 86400 + 719468) ≡ (y, doy) =
+        ap decode_z_y_doy ez_back
+        ∙ era_doe_roundtrip y doy mdf.1 mdf.2 mdf.3 in
+    let eymd : decode_y_doy (decode_z_y_doy (secs / 86400 + 719468)) ≡ (dt.year, (dt.month, dt.day)) =
+        ap decode_y_doy edec_z ∙ mdf.0 in
+    let eyr : (decode_y_doy (decode_z_y_doy (secs / 86400 + 719468))).0 ≡ dt.year =
+        ap (λ p. p.0) eymd in
+    let emo : (decode_y_doy (decode_z_y_doy (secs / 86400 + 719468))).1.0 ≡ dt.month =
+        ap (λ p. p.1.0) eymd in
+    let eda : (decode_y_doy (decode_z_y_doy (secs / 86400 + 719468))).1.1 ≡ dt.day =
+        ap (λ p. p.1.1) eymd in
+    let erec = utc_mk_eq dt _ _ _ _ _ _ eyr emo eda e_hh e_mi e_ss in
+    let efrom : specs.from_unix_secs secs ≡ some dt =
+        cond_false (ltb 253402300799 secs) none _ eltb
+        ∙ ap some erec in
+    (hsecs, efrom)
+
+abbrev rfc_after_month : UtcDateTime → List ℕ
+rfc_after_month dt =
+    [ 32
+    , specs.digit_byte (dt.year / 1000)
+    , specs.digit_byte (dt.year / 100)
+    , specs.digit_byte (dt.year / 10)
+    , specs.digit_byte dt.year
+    , 32
+    ]
+    ++ (specs.format_hms dt ++ [ 32, 43, 48, 48, 48, 48 ])
+
+digit_not_hspace :
+    (n : ℕ) → (eqb (specs.digit_byte n) 32 || eqb (specs.digit_byte n) 9) ≡ false
+digit_not_hspace n = grind_qf
+
+skip_hspace_digit :
+    (n : ℕ) (rest : List ℕ) → specs.skip_hspace (specs.digit_byte n ∷ rest) ≡ specs.digit_byte n ∷ rest
+skip_hspace_digit n rest =
+    cond_false
+      (eqb (specs.digit_byte n) 32 || eqb (specs.digit_byte n) 9)
+      (specs.skip_hspace rest)
+      (specs.digit_byte n ∷ rest)
+      (digit_not_hspace n)
+
+require_hspace_digit :
+    (n : ℕ) (rest : List ℕ) →
+    specs.require_hspace (32 ∷ specs.digit_byte n ∷ rest) ≡ some (specs.digit_byte n ∷ rest)
+require_hspace_digit n rest = ap some (skip_hspace_digit n rest)
+
+parse_digit_byte : (n : ℕ) → specs.parse_digit (specs.digit_byte n) ≡ some (n % 10)
+parse_digit_byte n =
+    let hcond : (leb 48 (specs.digit_byte n) && leb (specs.digit_byte n) 57) ≡ true = grind_qf in
+    let hsub : specs.digit_byte n - 48 ≡ n % 10 = omega in
+    cond_true _ (some (specs.digit_byte n - 48)) none hcond ∙ ap some hsub
+
+step_wd :
+    (wd n : ℕ) (tail : List ℕ) → wd < 7 →
+    let inp = specs.weekday_bytes wd ++ (44 ∷ 32 ∷ specs.digit_byte n ∷ tail) in
+    (specs.skip_hspace inp ≡ inp)
+    × (specs.parse_opt_weekday inp ≡ some (some wd, specs.digit_byte n ∷ tail))
+step_wd zero n tail _ = (refl, ap (λ r. some (some 0, r)) (skip_hspace_digit n tail))
+step_wd (suc zero) n tail _ = (refl, ap (λ r. some (some 1, r)) (skip_hspace_digit n tail))
+step_wd (suc (suc zero)) n tail _ = (refl, ap (λ r. some (some 2, r)) (skip_hspace_digit n tail))
+step_wd (suc (suc (suc zero))) n tail _ = (refl, ap (λ r. some (some 3, r)) (skip_hspace_digit n tail))
+step_wd (suc (suc (suc (suc zero)))) n tail _ = (refl, ap (λ r. some (some 4, r)) (skip_hspace_digit n tail))
+step_wd (suc (suc (suc (suc (suc zero))))) n tail _ = (refl, ap (λ r. some (some 5, r)) (skip_hspace_digit n tail))
+step_wd (suc (suc (suc (suc (suc (suc zero)))))) n tail _ = (refl, ap (λ r. some (some 6, r)) (skip_hspace_digit n tail))
+step_wd (suc (suc (suc (suc (suc (suc (suc _))))))) _ _ h = absurd (omega only h)
+
+step_day :
+    (day : ℕ) (tail : List ℕ) → day < 100 →
+    specs.parse_day_tok (specs.digit_byte (day / 10) ∷ specs.digit_byte day ∷ tail) ≡ some (day, tail)
+step_day day tail hlt =
+    opt_bind_some (specs.parse_digit (specs.digit_byte (day / 10))) _ (parse_digit_byte (day / 10))
+    ∙ ap (λ m1. specs.match_day_d1 m1 ((day / 10) % 10) (specs.digit_byte day ∷ tail) tail)
+        (parse_digit_byte day)
+    ∙ ap (λ d. some (d, tail)) (omega only hlt)
+
+step_month :
+    (month : ℕ) (tail : List ℕ) → 1 ≤ month → month ≤ 12 →
+    (specs.skip_hspace (specs.month_bytes month ++ tail) ≡ specs.month_bytes month ++ tail)
+    × (specs.parse_month_tok (specs.month_bytes month ++ tail) ≡ some (month, tail))
+step_month zero _ h1 _ = absurd (omega only h1)
+step_month (suc zero) _ _ _ = (refl, refl)
+step_month (suc (suc zero)) _ _ _ = (refl, refl)
+step_month (suc (suc (suc zero))) _ _ _ = (refl, refl)
+step_month (suc (suc (suc (suc zero)))) _ _ _ = (refl, refl)
+step_month (suc (suc (suc (suc (suc zero))))) _ _ _ = (refl, refl)
+step_month (suc (suc (suc (suc (suc (suc zero)))))) _ _ _ = (refl, refl)
+step_month (suc (suc (suc (suc (suc (suc (suc zero))))))) _ _ _ = (refl, refl)
+step_month (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))) _ _ _ = (refl, refl)
+step_month (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))) _ _ _ = (refl, refl)
+step_month (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))) _ _ _ = (refl, refl)
+step_month (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))))) _ _ _ = (refl, refl)
+step_month (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))))) _ _ _ = (refl, refl)
+step_month (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc _))))))))))))) _ _ h2 =
+    absurd (omega only h2)
+
+step_year :
+    (year : ℕ) (tail : List ℕ) → year ≤ 9999 →
+    specs.parse_year_tok
+      (specs.digit_byte (year / 1000)
+       ∷ specs.digit_byte (year / 100)
+       ∷ specs.digit_byte (year / 10)
+       ∷ specs.digit_byte year
+       ∷ tail)
+    ≡ some (year, tail)
+step_year year tail hy =
+    opt_bind_some _ _ (parse_digit_byte (year / 1000))
+    ∙ opt_bind_some _ _ (parse_digit_byte (year / 100))
+    ∙ opt_bind_some _ _ (parse_digit_byte (year / 10))
+    ∙ opt_bind_some _ _ (parse_digit_byte year)
+    ∙ ap (λ u. some (u, tail)) (omega only hy)
+
+step_hms :
+    (hh mm ss : ℕ) (tail : List ℕ) → hh ≤ 23 → mm ≤ 59 → ss ≤ 59 →
+    specs.parse_hms_tok
+      (specs.digit_byte (hh / 10)
+       ∷ specs.digit_byte hh
+       ∷ 58
+       ∷ specs.digit_byte (mm / 10)
+       ∷ specs.digit_byte mm
+       ∷ 58
+       ∷ specs.digit_byte (ss / 10)
+       ∷ specs.digit_byte ss
+       ∷ tail)
+    ≡ some ((hh, (mm, ss)), tail)
+step_hms hh mm ss tail h_hh h_mm h_ss =
+    opt_bind_some _ _ (parse_digit_byte (hh / 10))
+    ∙ opt_bind_some _ _ (parse_digit_byte hh)
+    ∙ opt_bind_some _ _ (parse_digit_byte (mm / 10))
+    ∙ opt_bind_some _ _ (parse_digit_byte mm)
+    ∙ opt_bind_some _ _ (parse_digit_byte (ss / 10))
+    ∙ opt_bind_some _ _ (parse_digit_byte ss)
+    ∙ (let e_h : ((hh / 10) % 10) * 10 + (hh % 10) ≡ hh = omega only h_hh in
+       let e_m : ((mm / 10) % 10) * 10 + (mm % 10) ≡ mm = omega only h_mm in
+       let e_s : ((ss / 10) % 10) * 10 + (ss % 10) ≡ ss = omega only h_ss in
+       let h_ok : (ltb 23 (((hh / 10) % 10) * 10 + (hh % 10))
+                   || ltb 59 (((mm / 10) % 10) * 10 + (mm % 10))
+                   || ltb 59 (((ss / 10) % 10) * 10 + (ss % 10))) ≡ false =
+           grind_qf only (e_h, e_m, e_s, h_hh, h_mm, h_ss) in
+       cond_false _ none _ h_ok
+       ∙ ap (λ t. some (t, tail)) (pair3_eq e_h e_m e_s))
+
+step_finish :
+    (dt : UtcDateTime) → specs.ValidDt dt →
+    specs.finish_rfc2822
+      (some (specs.weekday_from_days (specs.days_since_epoch dt)))
+      dt.year dt.month dt.day dt.hour dt.minute dt.second false 0
+    ≡ some dt
+step_finish dt v =
+    let hy1 = v.0 in
+    let hy2 = v.1 in
+    let hm1 = v.2 in
+    let hm2 = v.3 in
+    let hd1 = v.4 in
+    let hd2 = v.5 in
+    let hh = v.6 in
+    let hmi = v.7 in
+    let hs = v.8 in
+    let mdf = month_day_facts dt.year dt.month dt.day hy1 hy2 hm1 hm2 hd1 hd2 in
+    let z = specs.civil_z_days dt.year dt.month dt.day in
+    let hz_lo : 719468 ≤ z = mdf.4 in
+    let g_yr : (ltb dt.year 1969 || ltb 10000 dt.year) ≡ false = grind_qf only (hy1, hy2) in
+    let max_d = specs.days_in_month dt.year dt.month in
+    let g_day : (eqb max_d 0 || ltb dt.day 1 || ltb max_d dt.day) ≡ false = grind_qf only (hd1, hd2) in
+    let edays : specs.days_since_epoch dt ≡ z - 719468 = grind_qf only hz_lo in
+    let wd = specs.weekday_from_days (specs.days_since_epoch dt) in
+    let ewd : wd ≡ ((z % 7) + 3) % 7 = omega only (edays, hz_lo) in
+    let g_wd : not (specs.check_opt_wd (some wd) z) ≡ false = grind_qf only ewd in
+    let local_z = z * 86400 + dt.hour * 3600 + dt.minute * 60 + dt.second in
+    let g_off : ltb local_z 0 ≡ false = grind_qf in
+    let g_ep : ltb (local_z - 0) 62162035200 ≡ false = grind_qf only hz_lo in
+    let esecs : (local_z - 0) - 62162035200 ≡ specs.to_unix_secs dt =
+        omega only (edays, hz_lo, hh, hmi, hs) in
+    let rt = to_unix_secs_roundtrip dt v in
+    cond_false _ none _ g_yr
+    ∙ cond_false _ none _ g_day
+    ∙ cond_false _ none _ g_wd
+    ∙ cond_false _ none _ g_off
+    ∙ cond_false _ none _ g_ep
+    ∙ ap specs.from_unix_secs esecs
+    ∙ rt.1
+
+rfc_reassoc :
+    (w d m y h t : List ℕ) →
+    ((((w ++ d) ++ m) ++ y) ++ h) ++ t ≡ w ++ (d ++ (m ++ (y ++ (h ++ t))))
+rfc_reassoc w d m y h t =
+    list_append_assoc (((w ++ d) ++ m) ++ y) h t
+    ∙ list_append_assoc ((w ++ d) ++ m) y (h ++ t)
+    ∙ list_append_assoc (w ++ d) m (y ++ (h ++ t))
+    ∙ list_append_assoc w d (m ++ (y ++ (h ++ t)))
+
+pub format_rfc2822_roundtrip :
+    (dt : UtcDateTime) → specs.ValidDt dt →
+    specs.parse_rfc2822 (specs.format_rfc2822 dt) ≡ some dt
+format_rfc2822_roundtrip dt v =
+    let hy1 = v.0 in
+    let hy2 = v.1 in
+    let hm1 = v.2 in
+    let hm2 = v.3 in
+    let hd1 = v.4 in
+    let hd2 = v.5 in
+    let hh = v.6 in
+    let hmi = v.7 in
+    let hs = v.8 in
+    let wd = specs.weekday_from_days (specs.days_since_epoch dt) in
+    let hwd : wd < 7 = omega in
+    let hd_lt100 : dt.day < 100 =
+        let hmax31 : specs.days_in_month dt.year dt.month ≤ 31 = grind_qf in
+        omega only (hd2, hmax31) in
+    let tail_m = specs.month_bytes dt.month ++ rfc_after_month dt in
+    let tail_d = specs.digit_byte dt.day ∷ 32 ∷ tail_m in
+    let eshape : specs.format_rfc2822 dt ≡ specs.weekday_bytes wd ++ (44 ∷ 32 ∷ specs.digit_byte (dt.day / 10) ∷ tail_d) =
+        rfc_reassoc
+          (specs.weekday_bytes wd)
+          [ 44, 32, specs.digit_byte (dt.day / 10), specs.digit_byte dt.day, 32 ]
+          (specs.month_bytes dt.month)
+          [ 32
+          , specs.digit_byte (dt.year / 1000)
+          , specs.digit_byte (dt.year / 100)
+          , specs.digit_byte (dt.year / 10)
+          , specs.digit_byte dt.year
+          , 32
+          ]
+          (specs.format_hms dt)
+          [ 32, 43, 48, 48, 48, 48 ] in
+    let swd = step_wd wd (dt.day / 10) tail_d hwd in
+    let sday = step_day dt.day (32 ∷ tail_m) hd_lt100 in
+    let smon = step_month dt.month (rfc_after_month dt) hm1 hm2 in
+    let tail_tz = [ 32, 43, 48, 48, 48, 48 ] in
+    let hms_tok_list =
+        specs.digit_byte (dt.hour / 10)
+        ∷ specs.digit_byte dt.hour
+        ∷ 58
+        ∷ specs.digit_byte (dt.minute / 10)
+        ∷ specs.digit_byte dt.minute
+        ∷ 58
+        ∷ specs.digit_byte (dt.second / 10)
+        ∷ specs.digit_byte dt.second
+        ∷ tail_tz in
+    let tail_hms = 32 ∷ hms_tok_list in
+    let yr_tok_list =
+        specs.digit_byte (dt.year / 1000)
+        ∷ specs.digit_byte (dt.year / 100)
+        ∷ specs.digit_byte (dt.year / 10)
+        ∷ specs.digit_byte dt.year
+        ∷ tail_hms in
+    let syr = step_year dt.year tail_hms hy2 in
+    let shms = step_hms dt.hour dt.minute dt.second tail_tz hh hmi hs in
+    let k_after_hms : ((ℕ × (ℕ × ℕ)) × List ℕ) → Option UtcDateTime =
+        λ hms_after.
+          specs.opt_bind (specs.require_hspace hms_after.1) λ s5.
+            specs.opt_bind (specs.parse_tz_tok s5) λ tz_after.
+              let trailing = specs.skip_hspace tz_after.1 in
+              cond (not (eqb (length trailing) 0)) none
+                (specs.finish_rfc2822 (some wd) dt.year dt.month dt.day
+                  hms_after.0.0 hms_after.0.1.0 hms_after.0.1.1 tz_after.0.0 tz_after.0.1) in
+    let k_s4 : List ℕ → Option UtcDateTime =
+        λ s4. specs.opt_bind (specs.parse_hms_tok s4) k_after_hms in
+    let k_after_yr : (ℕ × List ℕ) → Option UtcDateTime =
+        λ y_after.
+          specs.opt_bind (specs.require_hspace y_after.1) λ s4.
+            specs.opt_bind (specs.parse_hms_tok s4) λ hms_after.
+              specs.opt_bind (specs.require_hspace hms_after.1) λ s5.
+                specs.opt_bind (specs.parse_tz_tok s5) λ tz_after.
+                  let trailing = specs.skip_hspace tz_after.1 in
+                  cond (not (eqb (length trailing) 0)) none
+                    (specs.finish_rfc2822 (some wd) y_after.0 dt.month dt.day
+                      hms_after.0.0 hms_after.0.1.0 hms_after.0.1.1 tz_after.0.0 tz_after.0.1) in
+    let k_s3 : List ℕ → Option UtcDateTime =
+        λ s3. specs.opt_bind (specs.parse_year_tok s3) k_after_yr in
+    let k_after_mon : (ℕ × List ℕ) → Option UtcDateTime =
+        λ m_after.
+          specs.opt_bind (specs.require_hspace m_after.1) λ s3.
+            specs.opt_bind (specs.parse_year_tok s3) λ y_after.
+              specs.opt_bind (specs.require_hspace y_after.1) λ s4.
+                specs.opt_bind (specs.parse_hms_tok s4) λ hms_after.
+                  specs.opt_bind (specs.require_hspace hms_after.1) λ s5.
+                    specs.opt_bind (specs.parse_tz_tok s5) λ tz_after.
+                      let trailing = specs.skip_hspace tz_after.1 in
+                      cond (not (eqb (length trailing) 0)) none
+                        (specs.finish_rfc2822 (some wd) y_after.0 m_after.0 dt.day
+                          hms_after.0.0 hms_after.0.1.0 hms_after.0.1.1 tz_after.0.0 tz_after.0.1) in
+    let k_s2 : List ℕ → Option UtcDateTime =
+        λ s2. specs.opt_bind (specs.parse_month_tok s2) k_after_mon in
+    let k_after_day : (ℕ × List ℕ) → Option UtcDateTime =
+        λ d_after.
+          specs.opt_bind (specs.require_hspace d_after.1) λ s2.
+            specs.opt_bind (specs.parse_month_tok s2) λ m_after.
+              specs.opt_bind (specs.require_hspace m_after.1) λ s3.
+                specs.opt_bind (specs.parse_year_tok s3) λ y_after.
+                  specs.opt_bind (specs.require_hspace y_after.1) λ s4.
+                    specs.opt_bind (specs.parse_hms_tok s4) λ hms_after.
+                      specs.opt_bind (specs.require_hspace hms_after.1) λ s5.
+                        specs.opt_bind (specs.parse_tz_tok s5) λ tz_after.
+                          let trailing = specs.skip_hspace tz_after.1 in
+                          cond (not (eqb (length trailing) 0)) none
+                            (specs.finish_rfc2822 (some wd) y_after.0 m_after.0 d_after.0
+                              hms_after.0.0 hms_after.0.1.0 hms_after.0.1.1 tz_after.0.0 tz_after.0.1) in
+    let k_after_wd : (Option ℕ × List ℕ) → Option UtcDateTime =
+        λ wd_s1.
+          specs.opt_bind (specs.parse_day_tok wd_s1.1) λ d_after.
+            specs.opt_bind (specs.require_hspace d_after.1) λ s2.
+              specs.opt_bind (specs.parse_month_tok s2) λ m_after.
+                specs.opt_bind (specs.require_hspace m_after.1) λ s3.
+                  specs.opt_bind (specs.parse_year_tok s3) λ y_after.
+                    specs.opt_bind (specs.require_hspace y_after.1) λ s4.
+                      specs.opt_bind (specs.parse_hms_tok s4) λ hms_after.
+                        specs.opt_bind (specs.require_hspace hms_after.1) λ s5.
+                          specs.opt_bind (specs.parse_tz_tok s5) λ tz_after.
+                            let trailing = specs.skip_hspace tz_after.1 in
+                            cond (not (eqb (length trailing) 0)) none
+                              (specs.finish_rfc2822 wd_s1.0 y_after.0 m_after.0 d_after.0
+                                hms_after.0.0 hms_after.0.1.0 hms_after.0.1.1 tz_after.0.0 tz_after.0.1) in
+    ap specs.parse_rfc2822 eshape
+    ∙ ap (λ s0. specs.opt_bind (specs.parse_opt_weekday s0) k_after_wd) swd.0
+    ∙ opt_bind_some _ k_after_wd swd.1
+    ∙ opt_bind_some _ k_after_day sday
+    ∙ ap k_s2 smon.0
+    ∙ opt_bind_some _ k_after_mon smon.1
+    ∙ ap k_s3 (skip_hspace_digit (dt.year / 1000) _)
+    ∙ opt_bind_some _ k_after_yr syr
+    ∙ ap k_s4 (skip_hspace_digit (dt.hour / 10) _)
+    ∙ opt_bind_some _ k_after_hms shms
+    ∙ step_finish dt v

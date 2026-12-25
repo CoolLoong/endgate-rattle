@@ -1,0 +1,492 @@
+use crate::domain::{BlockPos, CameraFade, CompressionAlgo, ContainerRef, NetworkSettings, Vec3f};
+use crate::raw::RawPacket;
+use endgate_protocol_gen::encode as g;
+use endgate_protocol_gen::{PacketView, ProtocolVersion, consts, ids, read_view};
+use endgate_wire::{ActorRuntimeID, ActorUniqueID, BStr, Bytes, Uuid};
+
+pub fn encode_request_network_settings(v: ProtocolVersion, protocol: i32) -> Bytes {
+    g::encode_request_network_settings(v, protocol)
+}
+
+pub fn encode_login(v: ProtocolVersion, protocol: i32, request: &Bytes) -> Bytes {
+    g::encode_login(v, protocol, request)
+}
+
+pub fn encode_client_to_server_handshake(v: ProtocolVersion) -> Bytes {
+    g::encode_client_to_server_handshake(v)
+}
+
+pub fn encode_network_settings(v: ProtocolVersion, ns: NetworkSettings) -> Bytes {
+    let algo = match ns.algorithm {
+        CompressionAlgo::Zlib => consts::compression_zlib(v),
+        CompressionAlgo::Snappy => consts::compression_snappy(v),
+        CompressionAlgo::None => consts::compression_none(v),
+    };
+    g::encode_network_settings(v, ns.threshold, algo)
+}
+
+pub fn encode_server_to_client_handshake(v: ProtocolVersion, token: &str) -> Bytes {
+    let t = BStr::from_str(token);
+    g::encode_server_to_client_handshake(v, &t)
+}
+
+pub fn encode_play_status(v: ProtocolVersion, status: i32) -> Bytes {
+    g::encode_play_status(v, status)
+}
+
+pub fn encode_disconnect(v: ProtocolVersion, reason: i32, message: &str) -> Bytes {
+    let m = BStr::from_str(message);
+    g::encode_disconnect(v, reason, &m)
+}
+
+pub fn encode_text(v: ProtocolVersion, message: &str) -> Bytes {
+    let m = BStr::from_str(message);
+    g::encode_text_raw(v, &m)
+}
+
+pub fn encode_rp_downloading_finished(v: ProtocolVersion) -> Bytes {
+    g::encode_rp_downloading_finished(v)
+}
+
+pub fn encode_rp_stack_finished(v: ProtocolVersion) -> Bytes {
+    g::encode_rp_stack_finished(v)
+}
+
+pub fn encode_loading_screen_start(v: ProtocolVersion) -> Bytes {
+    g::encode_loading_screen_start(v)
+}
+
+pub fn encode_loading_screen_end(v: ProtocolVersion) -> Bytes {
+    g::encode_loading_screen_end(v)
+}
+
+pub fn encode_set_local_player_as_initialized(
+    v: ProtocolVersion,
+    runtime: ActorRuntimeID,
+) -> Bytes {
+    g::encode_set_local_player_as_initialized(v, runtime.0)
+}
+
+pub fn encode_actor_event_spawn_alive(v: ProtocolVersion, runtime: ActorRuntimeID) -> Bytes {
+    g::encode_actor_event_spawn_alive(v, runtime.0)
+}
+
+pub fn encode_respawn_ready(
+    v: ProtocolVersion,
+    pos: Vec3f,
+    runtime: ActorRuntimeID,
+) -> Bytes {
+    g::encode_respawn_ready(v, (pos.x, pos.y, pos.z), runtime.0)
+}
+
+pub fn encode_change_dimension(v: ProtocolVersion, dimension: i32, pos: Vec3f) -> Bytes {
+    g::encode_change_dimension(v, dimension, (pos.x, pos.y, pos.z))
+}
+
+pub fn encode_server_store_info(v: ProtocolVersion, raw: Option<&Bytes>) -> Bytes {
+    g::encode_server_store_info(v, raw)
+}
+
+pub fn encode_client_cache_status(v: ProtocolVersion, enabled: bool) -> Bytes {
+    g::encode_client_cache_status(v, enabled)
+}
+
+pub fn encode_request_chunk_radius(v: ProtocolVersion, radius: i32, max: u8) -> Bytes {
+    g::encode_request_chunk_radius(v, radius, max)
+}
+
+pub fn encode_fade(v: ProtocolVersion, fade: CameraFade) -> Bytes {
+    g::encode_camera_fade(v, fade.fade_in, fade.hold, fade.fade_out)
+}
+
+pub fn encode_camera_clear(v: ProtocolVersion) -> Bytes {
+    g::encode_camera_clear(v)
+}
+
+pub fn encode_actor_link_remove(
+    v: ProtocolVersion,
+    a: ActorUniqueID,
+    b: ActorUniqueID,
+) -> Bytes {
+    g::encode_actor_link_remove(v, a.0, b.0)
+}
+
+pub fn encode_remove_actor(v: ProtocolVersion, unique: ActorUniqueID) -> Bytes {
+    g::encode_remove_actor(v, unique.0)
+}
+
+pub fn encode_boss_event_remove(v: ProtocolVersion, boss: ActorUniqueID) -> Bytes {
+    g::encode_boss_event_remove(v, boss.0)
+}
+
+pub fn encode_set_score_remove(v: ProtocolVersion, entries: &[(i64, BStr)]) -> Bytes {
+    g::encode_set_score_remove(v, entries)
+}
+
+pub fn encode_remove_objective(v: ProtocolVersion, name: &BStr) -> Bytes {
+    g::encode_remove_objective(v, name)
+}
+
+pub fn encode_mob_effect_remove(
+    v: ProtocolVersion,
+    runtime: ActorRuntimeID,
+    effect_id: i32,
+) -> Bytes {
+    g::encode_mob_effect_remove(v, runtime.0, effect_id)
+}
+
+pub fn encode_update_client_input_locks(v: ProtocolVersion, locks: u32) -> Bytes {
+    g::encode_update_client_input_locks(v, locks)
+}
+
+pub fn encode_container_close(v: ProtocolVersion, c: ContainerRef) -> Bytes {
+    g::encode_container_close(v, c.container_id, c.container_type)
+}
+
+pub fn encode_set_actor_data_i64(
+    v: ProtocolVersion,
+    runtime: ActorRuntimeID,
+    entries: &[(u32, i64)],
+) -> Bytes {
+    g::encode_set_actor_data_i64(v, runtime.0, entries)
+}
+
+pub fn encode_primitive_shapes_remove(v: ProtocolVersion, ids: &[u64]) -> Bytes {
+    g::encode_primitive_shapes_remove(v, ids)
+}
+
+pub fn encode_close_form(v: ProtocolVersion) -> Bytes {
+    g::encode_close_form(v)
+}
+
+pub fn encode_stop_all_sounds(v: ProtocolVersion) -> Bytes {
+    g::encode_stop_all_sounds(v)
+}
+
+pub fn encode_set_hud_hide(v: ProtocolVersion, elements: &[i32]) -> Bytes {
+    g::encode_set_hud_hide(v, elements)
+}
+
+pub fn encode_set_hud_reset(v: ProtocolVersion, elements: &[i32]) -> Bytes {
+    g::encode_set_hud_reset(v, elements)
+}
+
+pub fn encode_player_fog_clear(v: ProtocolVersion) -> Bytes {
+    g::encode_player_fog_clear(v)
+}
+
+pub fn encode_title_clear(v: ProtocolVersion) -> Bytes {
+    g::encode_title_clear(v)
+}
+
+pub fn encode_title_reset(v: ProtocolVersion) -> Bytes {
+    g::encode_title_reset(v)
+}
+
+pub fn encode_set_title(
+    v: ProtocolVersion,
+    action: i32,
+    text: &str,
+    fade_in: i32,
+    stay: i32,
+    fade_out: i32,
+) -> Bytes {
+    let t = BStr::from_str(text);
+    g::encode_set_title(v, action, &t, fade_in, stay, fade_out)
+}
+
+pub fn encode_title_times(v: ProtocolVersion, fade_in: i32, stay: i32, fade_out: i32) -> Bytes {
+    encode_set_title(v, 5, "", fade_in, stay, fade_out)
+}
+
+pub fn encode_title_text(v: ProtocolVersion, title: &str) -> Bytes {
+    encode_set_title(v, 2, title, 0, 0, 0)
+}
+
+pub fn encode_subtitle_text(v: ProtocolVersion, subtitle: &str) -> Bytes {
+    encode_set_title(v, 3, subtitle, 0, 0, 0)
+}
+
+pub fn encode_action_bar(v: ProtocolVersion, text: &str) -> Bytes {
+    encode_set_title(v, 4, text, 0, 0, 0)
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct PackInfoEntry {
+    pub uuid: Uuid,
+    pub version: String,
+    pub size: u64,
+    pub content_key: String,
+    pub subpack_name: String,
+    pub content_identity: String,
+    pub raytracing: bool,
+    pub cdn_url: String,
+}
+
+pub fn encode_transfer(v: ProtocolVersion, host: &str, port: u16, reload_world: bool) -> Bytes {
+    let h = BStr::from_str(host);
+    g::encode_transfer(v, &h, port, reload_world)
+}
+
+pub fn encode_resource_packs_info(
+    v: ProtocolVersion,
+    required: bool,
+    force_disable_vibrant_visuals: bool,
+    packs: &[PackInfoEntry],
+) -> Bytes {
+    let count: usize = if packs.len() > 65535 {
+        65535
+    } else {
+        packs.len()
+    };
+    let mut wire: Vec<g::PackInfoWire> = Vec::with_capacity(count);
+    let mut sent: usize = 0;
+    for p in packs {
+        if sent >= count {
+            break;
+        }
+        wire.push(g::PackInfoWire {
+            uuid: p.uuid,
+            version: BStr::from_str(p.version.as_str()),
+            size: p.size,
+            content_key: BStr::from_str(p.content_key.as_str()),
+            subpack_name: BStr::from_str(p.subpack_name.as_str()),
+            content_identity: BStr::from_str(p.content_identity.as_str()),
+            raytracing: p.raytracing,
+            cdn_url: BStr::from_str(p.cdn_url.as_str()),
+        });
+        sent = sent.saturating_add(1);
+    }
+    g::encode_resource_packs_info(v, required, force_disable_vibrant_visuals, wire.as_slice())
+}
+
+pub fn encode_rp_data_info(
+    v: ProtocolVersion,
+    resource_name: &str,
+    chunk_size: u32,
+    nb_chunks: i32,
+    file_size: u64,
+    file_hash: &[u8],
+    is_premium: bool,
+) -> Bytes {
+    let rn = BStr::from_str(resource_name);
+    let fh = Bytes::copy_from_slice(file_hash);
+    g::encode_rp_data_info(v, &rn, chunk_size, nb_chunks, file_size, &fh, is_premium)
+}
+
+pub fn encode_rp_chunk_data(
+    v: ProtocolVersion,
+    resource_name: &str,
+    chunk_id: i32,
+    byte_offset: u64,
+    data: &[u8],
+) -> Bytes {
+    let rn = BStr::from_str(resource_name);
+    let db = Bytes::copy_from_slice(data);
+    g::encode_rp_chunk_data(v, &rn, chunk_id, byte_offset, &db)
+}
+
+pub fn splice_resource_pack_stack(
+    v: ProtocolVersion,
+    header: u32,
+    body: &Bytes,
+    packs_span: (usize, usize),
+    required: bool,
+    packs: &[(String, String, String)],
+) -> Option<Bytes> {
+    let blen = body.len();
+    if packs_span.0 > blen || packs_span.1 > blen - packs_span.0 {
+        return None;
+    }
+    let tail_start = packs_span.0 + packs_span.1;
+    let tail = &body.as_slice()[tail_start..blen];
+    let count: usize = if packs.len() > 65535 {
+        65535
+    } else {
+        packs.len()
+    };
+    let mut wire: Vec<g::PackInstanceWire> = Vec::with_capacity(count);
+    let mut sent: usize = 0;
+    for p in packs {
+        if sent >= count {
+            break;
+        }
+        wire.push(g::PackInstanceWire {
+            pack_id: BStr::from_str(p.0.as_str()),
+            version: BStr::from_str(p.1.as_str()),
+            subpack_name: BStr::from_str(p.2.as_str()),
+        });
+        sent = sent.saturating_add(1);
+    }
+    Some(g::encode_rp_stack_prefix(v, header, required, wire.as_slice(), tail))
+}
+
+fn exp_str_lt(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let min_len = if ab.len() < bb.len() {
+        ab.len()
+    } else {
+        bb.len()
+    };
+    let mut i: usize = 0;
+    'esl: while i < min_len {
+        if ab[i] != bb[i] {
+            return ab[i] < bb[i];
+        }
+        i += 1;
+    }
+    ab.len() < bb.len()
+}
+
+fn exp_contains(list: &[String], needle: &str) -> bool {
+    let mut i: usize = 0;
+    'ec_l: while i < list.len() {
+        if list[i].as_str() == needle {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+pub fn normalize_experiments_enabled(toggles: &[(BStr, bool)]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut i: usize = 0;
+    'exp_rd: while i < toggles.len() {
+        if toggles[i].1 {
+            if let Ok(s) = core::str::from_utf8(toggles[i].0.as_bytes()) {
+                if !exp_contains(out.as_slice(), s) {
+                    out.push(String::from(s));
+                }
+            }
+        }
+        i += 1;
+    }
+    let mut a: usize = 0;
+    'exp_so: while a < out.len() {
+        let mut best = a;
+        let mut b = a + 1;
+        'exp_si: while b < out.len() {
+            if exp_str_lt(out[b].as_str(), out[best].as_str()) {
+                best = b;
+            }
+            b += 1;
+        }
+        if best != a {
+            let tmp = out[a].clone();
+            out[a] = out[best].clone();
+            out[best] = tmp;
+        }
+        a += 1;
+    }
+    out
+}
+
+pub fn parse_client_chat_text(v: ProtocolVersion, body: &Bytes) -> Option<(String, String)> {
+    let Some(Ok(PacketView::Text(t))) = read_view(v, ids::TEXT_PACKET, body) else {
+        return None;
+    };
+    if t.body != 1 || t.body_AuthorAndMessage_type != Some(consts::text_type_chat(v)) {
+        return None;
+    }
+    let Some(src) = t.body_AuthorAndMessage_author else {
+        return None;
+    };
+    let Some(msg) = t.body_AuthorAndMessage_message else {
+        return None;
+    };
+    let Ok(src_s) = core::str::from_utf8(src.as_bytes()) else {
+        return None;
+    };
+    let Ok(msg_s) = core::str::from_utf8(msg.as_bytes()) else {
+        return None;
+    };
+    Some((String::from(src_s), String::from(msg_s)))
+}
+
+pub fn splice_command_request(
+    v: ProtocolVersion,
+    raw_frame: &[u8],
+    new_command: &str,
+) -> Option<Bytes> {
+    let Ok(pkt) = RawPacket::parse(v, Bytes::copy_from_slice(raw_frame)) else {
+        return None;
+    };
+    if pkt.id() != ids::COMMAND_REQUEST_PACKET {
+        return None;
+    }
+    let Some(Ok(PacketView::CommandRequest(cr))) =
+        read_view(v, ids::COMMAND_REQUEST_PACKET, pkt.body())
+    else {
+        return None;
+    };
+    let span = cr.command.1;
+    let body = pkt.body().as_slice();
+    if span.0 > body.len() || span.1 > body.len() - span.0 {
+        return None;
+    }
+    let tail_start = span.0 + span.1;
+    let tail = &body[tail_start..body.len()];
+    let mut full_cmd = String::with_capacity(new_command.len().saturating_add(1));
+    if !new_command.as_bytes().is_empty() && new_command.as_bytes()[0] == 47 {
+        full_cmd.push_str(new_command);
+    } else {
+        full_cmd.push_str("/");
+        full_cmd.push_str(new_command);
+    }
+    let cmd_b = BStr::from_str(full_cmd.as_str());
+    Some(g::encode_command_request_prefix(v, pkt.header(), &cmd_b, tail))
+}
+
+pub fn encode_client_chat_text(v: ProtocolVersion, sender: &str, message: &str) -> Bytes {
+    let s = BStr::from_str(sender);
+    let m = BStr::from_str(message);
+    g::encode_text_chat(v, &s, &m)
+}
+
+pub fn encode_player_list_remove(v: ProtocolVersion, uuids: &[Uuid]) -> Bytes {
+    g::encode_player_list_remove(v, uuids)
+}
+
+pub fn encode_level_chunk_empty(
+    v: ProtocolVersion,
+    x: i32,
+    z: i32,
+    dimension: i32,
+    biomes: &Bytes,
+) -> Bytes {
+    g::encode_level_chunk_empty(v, x, z, dimension, biomes)
+}
+
+pub fn encode_set_default_game_type(v: ProtocolVersion, game_type: i32) -> Bytes {
+    g::encode_set_default_game_type(v, game_type)
+}
+
+pub fn encode_set_player_game_type(v: ProtocolVersion, game_type: i32) -> Bytes {
+    g::encode_set_player_game_type(v, game_type)
+}
+
+pub fn encode_set_difficulty(v: ProtocolVersion, difficulty: i32) -> Bytes {
+    g::encode_set_difficulty(v, difficulty)
+}
+
+pub fn encode_game_rules_changed(v: ProtocolVersion, raw: &Bytes) -> Bytes {
+    g::encode_game_rules_changed(v, raw)
+}
+
+pub fn encode_set_commands_enabled(v: ProtocolVersion, enabled: bool) -> Bytes {
+    g::encode_set_commands_enabled(v, enabled)
+}
+
+pub fn encode_set_time(v: ProtocolVersion, time: i32) -> Bytes {
+    g::encode_set_time(v, time)
+}
+
+pub fn encode_set_spawn_world(v: ProtocolVersion, pos: BlockPos, dimension: i32) -> Bytes {
+    g::encode_set_spawn_world(v, (pos.x, pos.y, pos.z), dimension)
+}
+
+pub fn encode_level_event(v: ProtocolVersion, event_id: i32, data: i32) -> Bytes {
+    g::encode_level_event(v, event_id, data)
+}

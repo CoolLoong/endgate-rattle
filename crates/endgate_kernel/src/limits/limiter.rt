@@ -1,0 +1,192 @@
+use crate::limits::counter::IntervalledCounter;
+use core::marker::Model;
+
+#[derive(Drop)]
+pub struct SimpleBytesPerSecondLimiter {
+    packets_counter: Option<IntervalledCounter>,
+    bytes_counter: Option<IntervalledCounter>,
+    packets_limit: u32,
+    bytes_limit: u32,
+}
+
+impl Model for SimpleBytesPerSecondLimiter {
+    ghost Value = { specs.LimiterModel };
+    ghost SimpleBytesPerSecondLimiter = {
+        λ packets_counter bytes_counter packets_limit bytes_limit. record {
+            packets_counter = packets_counter;
+            bytes_counter = bytes_counter;
+            packets_limit = packets_limit;
+            bytes_limit = bytes_limit;
+        }
+    };
+}
+
+impl SimpleBytesPerSecondLimiter {
+    pub fn new(
+        packets_per_second: i32,
+        bytes_per_second: i32,
+        window_seconds: i32,
+    ) -> SimpleBytesPerSecondLimiter
+        ensures {
+            result ≡ specs.limiter_new packets_per_second bytes_per_second window_seconds
+        }
+    {
+        let win_ms: u64 = if window_seconds > 0 {
+            (window_seconds as u64) * 1000
+        } else {
+            0
+        };
+        let packets_limit: u32 = if packets_per_second > 0 {
+            packets_per_second as u32
+        } else {
+            0
+        };
+        let bytes_limit: u32 = if bytes_per_second > 0 {
+            bytes_per_second as u32
+        } else {
+            0
+        };
+        let packets_counter = if win_ms > 0 && packets_limit > 0 {
+            Some(IntervalledCounter::new(win_ms))
+        } else {
+            None
+        };
+        let bytes_counter = if win_ms > 0 && bytes_limit > 0 {
+            Some(IntervalledCounter::new(win_ms))
+        } else {
+            None
+        };
+        SimpleBytesPerSecondLimiter {
+            packets_counter,
+            bytes_counter,
+            packets_limit,
+            bytes_limit,
+        }
+    }
+
+    pub fn account_at(&mut self, packets: u64, bytes: u64, now_ms: u64) -> bool
+        ensures { (self.new, result) ≡ specs.limiter_account self.old packets bytes now_ms }
+    {
+        let packets_ok = match self.packets_counter.take() {
+            None => true,
+            Some(mut pc) => {
+                pc.update_and_add(packets, now_ms);
+                let exceeded = pc.exceeds_rate_per_sec(self.packets_limit);
+                self.packets_counter = Some(pc);
+                !exceeded
+            }
+        };
+        if !packets_ok {
+            return false;
+        }
+        match self.bytes_counter.take() {
+            None => true,
+            Some(mut bc) => {
+                bc.update_and_add(bytes, now_ms);
+                let exceeded = bc.exceeds_rate_per_sec(self.bytes_limit);
+                self.bytes_counter = Some(bc);
+                !exceeded
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PacketLimiterConfig {
+    pub interval: i32,
+    pub pps: i32,
+    pub bytes: i32,
+    pub bytes_after_decompression: i32,
+}
+
+#[derive(Drop)]
+pub struct PacketLimits {
+    wire: Option<SimpleBytesPerSecondLimiter>,
+    decompressed: Option<SimpleBytesPerSecondLimiter>,
+}
+
+impl Model for PacketLimits {
+    ghost Value = { specs.PacketLimitsModel };
+    ghost PacketLimits = {
+        λ wire decompressed. record {
+            wire = wire;
+            decompressed = decompressed;
+        }
+    };
+}
+
+impl PacketLimits {
+    pub fn from_config(config: PacketLimiterConfig) -> Option<PacketLimits>
+        ensures exact {
+            result ≡ specs.packet_limits_from_config
+                config.interval config.pps config.bytes config.bytes_after_decompression
+        }
+        ensures none_iff {
+            (result ≡ None)
+            ↔ ((config.interval ≤ℤ pos 0)
+               ⊎ ((config.pps ≤ℤ pos 0)
+                  × (config.bytes ≤ℤ pos 0)
+                  × (config.bytes_after_decompression ≤ℤ pos 0)))
+        }
+    {
+        if config.interval <= 0 {
+            return None;
+        }
+        if config.pps <= 0 && config.bytes <= 0 && config.bytes_after_decompression <= 0 {
+            return None;
+        }
+        let wire = if config.pps > 0 || config.bytes > 0 {
+            Some(SimpleBytesPerSecondLimiter::new(
+                config.pps,
+                config.bytes,
+                config.interval,
+            ))
+        } else {
+            None
+        };
+        let decompressed = if config.bytes_after_decompression > 0 {
+            Some(SimpleBytesPerSecondLimiter::new(
+                -1,
+                config.bytes_after_decompression,
+                config.interval,
+            ))
+        } else {
+            None
+        };
+        Some(PacketLimits { wire, decompressed })
+    }
+
+    pub fn account_at(
+        &mut self,
+        wire_batch_len: usize,
+        frame_count: usize,
+        decompressed_total_len: usize,
+        now_ms: u64,
+    ) -> bool
+        ensures {
+            (self.new, result)
+            ≡ specs.packet_limits_account
+                self.old wire_batch_len frame_count decompressed_total_len now_ms
+        }
+    {
+        let wire_ok = match self.wire.take() {
+            None => true,
+            Some(mut w) => {
+                let ok = w.account_at(frame_count as u64, wire_batch_len as u64, now_ms);
+                self.wire = Some(w);
+                ok
+            }
+        };
+        if !wire_ok {
+            return false;
+        }
+        match self.decompressed.take() {
+            None => true,
+            Some(mut d) => {
+                let ok = d.account_at(0, decompressed_total_len as u64, now_ms);
+                self.decompressed = Some(d);
+                ok
+            }
+        }
+    }
+}

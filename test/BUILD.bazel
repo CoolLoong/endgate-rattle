@@ -1,0 +1,8 @@
+test_suite(
+    name = "all_tests",
+    tests = [
+        "//test/cases/e2e:e2e_tests_test",
+        "//test/cases/replay:replay_tests_test",
+    ],
+    visibility = ["//visibility:public"],
+)

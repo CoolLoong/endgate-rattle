@@ -1,0 +1,285 @@
+use crate::jwt::{DEFAULT_MAX_JWT_SIZE, ES384, JsonWebToken, encode_subject_public_key_info};
+use core::str;
+use endgate_crypto::{P384SigningKey, encode_standard};
+use endgate_formats::{JsonValue, parse_json};
+use std::string::StrExt;
+
+pub const AUTH_FULL: i64 = 0;
+pub const AUTH_SELF_SIGNED: i64 = 2;
+pub const MAX_CLIENT_DATA_SIZE: usize = 10 * 1024 * 1024;
+
+fn is_ascii_ws(b: u8) -> bool
+    ensures { result ≡ specs.is_ws_byte b }
+{
+    b == 32 || b == 9 || b == 10 || b == 13 || b == 12
+}
+
+fn find_byte(bytes: &[u8], target: u8) -> Option<usize>
+    ensures exact { result ≡ specs.find_byte_in bytes.now target 0 }
+    ensures found {
+        (idx : ℕ) → result ≡ Some idx →
+        (idx < length bytes.now) × (specs.byte_at bytes.now idx ≡ target)
+    }
+{
+    let mut i: usize = 0;
+    'find_b: while i < bytes.len() {
+        if bytes[i] == target {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn rfind_byte(bytes: &[u8], target: u8) -> Option<usize>
+    ensures exact { result ≡ specs.rfind_byte_prefix bytes.now target (length bytes.now) }
+    ensures found {
+        (idx : ℕ) → result ≡ Some idx →
+        (idx < length bytes.now) × (specs.byte_at bytes.now idx ≡ target)
+    }
+{
+    let mut i: usize = bytes.len();
+    'rfind_b: while i > 0 {
+        i -= 1;
+        if bytes[i] == target {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn all_ascii_digits(bytes: &[u8]) -> bool
+    ensures { result ≡ specs.all_digits_from bytes.now 0 (length bytes.now) }
+{
+    let mut i: usize = 0;
+    'dig_scan: while i < bytes.len() {
+        if bytes[i] < 48 || bytes[i] > 57 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn split_at_ascii<'a>(s: &'a str, idx: usize) -> (&'a str, &'a str)
+    requires {
+        (idx < length s.now)
+        × (specs.byte_at s.now idx < 0x80)
+    }
+    ensures {
+        (result.0.now ≡ take idx s.now)
+        × (result.1.now ≡ drop (idx + 1) s.now)
+    }
+{
+    let (front, tail) = s.split_at(idx);
+    let _ = tail.is_char_boundary(0);
+    let (_, rest) = tail.split_at(1);
+    (front, rest)
+}
+
+fn trim_ascii<'a>(s: &'a str) -> &'a str
+    ensures { result.now ≡ specs.trim_ws s.now }
+{
+    let _ = s.is_char_boundary(0);
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let mut start: usize = 0;
+    'trim_l: while start < len && is_ascii_ws(bytes[start]) {
+        start += 1;
+    }
+    let mut end: usize = len;
+    'trim_r: while end > start && is_ascii_ws(bytes[end - 1]) {
+        end -= 1;
+    }
+    let (prefix, _) = s.split_at(end);
+    let _ = prefix.is_char_boundary(0);
+    let (_, trimmed) = prefix.split_at(start);
+    trimmed
+}
+
+pub fn clean_vhost(address: &str) -> String
+    ensures { result ≡ specs.clean_vhost_spec address.now }
+{
+    let before_nul = match find_byte(address.as_bytes(), 0) {
+        Some(idx) => {
+            let (front, _) = address.split_at(idx);
+            front
+        }
+        None => address,
+    };
+    let trimmed = trim_ascii(before_nul);
+    let trimmed_bytes = trimmed.as_bytes();
+    let host = if !trimmed_bytes.is_empty() && trimmed_bytes[0] == 91 {
+        let _ = trimmed.is_char_boundary(0);
+        let (_, bracketed) = trimmed.split_at(1);
+        match find_byte(bracketed.as_bytes(), 93) {
+            Some(close_idx) => {
+                let (h, _) = bracketed.split_at(close_idx);
+                h
+            }
+            None => bracketed,
+        }
+    } else {
+        match rfind_byte(trimmed_bytes, 58) {
+            Some(colon_idx) => {
+                let (h, p) = split_at_ascii(trimmed, colon_idx);
+                if find_byte(h.as_bytes(), 58).is_none() && all_ascii_digits(p.as_bytes()) {
+                    h
+                } else {
+                    trimmed
+                }
+            }
+            None => trimmed,
+        }
+    };
+    let host_bytes = host.as_bytes();
+    let no_dot = if !host_bytes.is_empty() && host_bytes[host_bytes.len() - 1] == 46 {
+        let (h, _) = host.split_at(host_bytes.len() - 1);
+        h
+    } else {
+        host
+    };
+    no_dot.to_ascii_lowercase()
+}
+
+pub fn read_long_string(bytes: &[u8]) -> Option<(&[u8], &[u8])>
+    ensures {
+        elim result [
+          | Some pair ↦ specs.read_long_string_spec bytes.now ≡ Some (pair.0.now, pair.1.now)
+          | None ↦ specs.read_long_string_spec bytes.now ≡ None
+        ]
+    }
+{
+    if bytes.len() < 4 {
+        return None;
+    }
+    let raw_len = i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    if raw_len < 0 {
+        return None;
+    }
+    let len = raw_len as usize;
+    let rest = &bytes[4..bytes.len()];
+    if len > rest.len() {
+        return None;
+    }
+    Some(rest.split_at(len))
+}
+
+pub fn encode_long_string(out: &mut Vec<u8>, data: &[u8])
+    requires { length data.now ≤ 2147483647 }
+    ensures { out.new ≡ (out.old ++ specs.little_endian 4 (length data.now)) ++ data.now }
+{
+    let len_bytes = (data.len() as u32).to_le_bytes();
+    out.extend_from_copies(&len_bytes);
+    out.extend_from_copies(data);
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct ConnectionRequest {
+    pub authentication_type: i64,
+    pub token: Option<JsonWebToken>,
+    pub client_data: JsonWebToken,
+}
+
+impl ConnectionRequest {
+    pub fn from_bytes(request: &[u8]) -> Option<ConnectionRequest>
+        ensures rejects_bad_frame {
+            elim (specs.read_long_string_spec request.now) [
+              | None ↦ result ≡ None
+              | Some p1 ↦
+                  elim (specs.read_long_string_spec p1.1) [
+                    | None ↦ result ≡ None
+                    | Some _ ↦ ⊤
+                  ]
+            ]
+        }
+    {
+        let Some((info_bytes, rest)) = read_long_string(request) else {
+            return None;
+        };
+        let Some((data_bytes, _)) = read_long_string(rest) else {
+            return None;
+        };
+        let Ok(info_str) = str::from_utf8(info_bytes) else {
+            return None;
+        };
+        let Ok(info_val) = parse_json(info_str) else {
+            return None;
+        };
+        let auth_type = match info_val.get("AuthenticationType") {
+            Some(v) => match v.as_i64() {
+                Some(n) => n,
+                None => -1,
+            },
+            None => -1,
+        };
+        let token_str = match info_val.get("Token") {
+            Some(v) => match v.as_str() {
+                Some(s) => s,
+                None => "",
+            },
+            None => "",
+        };
+        let token = if token_str.is_empty() {
+            None
+        } else {
+            let Some(jwt) = JsonWebToken::decode(token_str, DEFAULT_MAX_JWT_SIZE) else {
+                return None;
+            };
+            Some(jwt)
+        };
+        let Ok(data_str) = str::from_utf8(data_bytes) else {
+            return None;
+        };
+        let Some(client_data) = JsonWebToken::decode(data_str, MAX_CLIENT_DATA_SIZE) else {
+            return None;
+        };
+        Some(ConnectionRequest {
+            authentication_type: auth_type,
+            token,
+            client_data,
+        })
+    }
+}
+
+pub fn build_server_handshake_jwt(
+    key: &P384SigningKey,
+    salt: &[u8; 16],
+) -> Option<String>
+    ensures { result ≡ specs.build_server_handshake_spec key.now.secret salt.now }
+{
+    let Some(vk) = key.verifying_key() else {
+        return None;
+    };
+    let x5u = encode_subject_public_key_info(&vk);
+    let mut hdr_entries: Vec<(String, JsonValue)> = Vec::with_capacity(2);
+    hdr_entries.push((String::from("alg"), JsonValue::Str(String::from(ES384))));
+    hdr_entries.push((String::from("x5u"), JsonValue::Str(x5u)));
+    let header = JsonValue::Object(hdr_entries);
+
+    let mut clm_entries: Vec<(String, JsonValue)> = Vec::with_capacity(1);
+    clm_entries.push((String::from("salt"), JsonValue::Str(encode_standard(salt))));
+    let claims = JsonValue::Object(clm_entries);
+
+    JsonWebToken::sign(key, &header, &claims)
+}
+
+pub fn clone_client_data_object(val: &JsonValue) -> Vec<(String, JsonValue)>
+    ensures {
+        elim (specs.json_as_object val.now) [
+          | Some entries ↦ result ≡ entries
+          | None ↦ result ≡ []
+        ]
+    }
+{
+    let Some(entries) = val.as_object() else {
+        return Vec::new();
+    };
+    let mut out: Vec<(String, JsonValue)> = Vec::with_capacity(entries.len());
+    let mut i: usize = 0;
+    'clone_cd: while i < entries.len() {
+        out.push((entries[i].0.clone(), entries[i].1.clone()));
+        i += 1;
+    }
+    out
+}

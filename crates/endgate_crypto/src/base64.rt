@@ -1,0 +1,230 @@
+#[inline]
+fn push_b64_sextet(out: &mut String, url_safe: bool, v: u8)
+    requires { v < 64 }
+    ensures { out.new ≡ out.old ++ [ specs.b64_encode_sextet url_safe v ] }
+{
+    let code: u8 = if v < 26 {
+        65 + v
+    } else if v < 52 {
+        71 + v
+    } else if v < 62 {
+        v - 4
+    } else if v == 62 {
+        if url_safe { 45 } else { 43 }
+    } else {
+        if url_safe { 95 } else { 47 }
+    };
+    out.push(code as char);
+}
+
+#[inline]
+fn decode_b64_sextet(url_safe: bool, ch: u8) -> Option<u8>
+    ensures exact { result ≡ specs.b64_decode_sextet url_safe ch }
+    ensures bound { (v : ℕ) → result ≡ Some v → v < 64 }
+{
+    if ch >= 65 && ch <= 90 {
+        Some(ch - 65)
+    } else if ch >= 97 && ch <= 122 {
+        Some(ch - 97 + 26)
+    } else if ch >= 48 && ch <= 57 {
+        Some(ch - 48 + 52)
+    } else if url_safe {
+        if ch == 45 {
+            Some(62)
+        } else if ch == 95 {
+            Some(63)
+        } else {
+            None
+        }
+    } else {
+        if ch == 43 {
+            Some(62)
+        } else if ch == 47 {
+            Some(63)
+        } else {
+            None
+        }
+    }
+}
+
+fn encode_unpadded(input: &[u8], url_safe: bool) -> String
+    ensures { result ≡ specs.b64_encode_unpadded url_safe input.now }
+{
+    let mut out = String::new();
+    let mut idx: usize = 0;
+    'chunks: while idx + 3 <= input.len() {
+        let b0 = input[idx];
+        let b1 = input[idx + 1];
+        let b2 = input[idx + 2];
+        push_b64_sextet(&mut out, url_safe, b0 >> 2);
+        push_b64_sextet(&mut out, url_safe, ((b0 & 0x03) * 16) + (b1 >> 4));
+        push_b64_sextet(&mut out, url_safe, ((b1 & 0x0f) * 4) + (b2 >> 6));
+        push_b64_sextet(&mut out, url_safe, b2 & 0x3f);
+        idx += 3;
+    }
+    let rem = input.len() - idx;
+    if rem == 1 {
+        let b0 = input[idx];
+        push_b64_sextet(&mut out, url_safe, b0 >> 2);
+        push_b64_sextet(&mut out, url_safe, (b0 & 0x03) * 16);
+    } else if rem == 2 {
+        let b0 = input[idx];
+        let b1 = input[idx + 1];
+        push_b64_sextet(&mut out, url_safe, b0 >> 2);
+        push_b64_sextet(&mut out, url_safe, ((b0 & 0x03) * 16) + (b1 >> 4));
+        push_b64_sextet(&mut out, url_safe, (b1 & 0x0f) * 4);
+    }
+    out
+}
+
+fn decode_unpadded_slice(chars: &[u8], url_safe: bool) -> Option<Vec<u8>>
+    ensures { result ≡ specs.b64_decode_unpadded url_safe chars.now }
+{
+    let mut out: Vec<u8> = Vec::new();
+    let mut idx: usize = 0;
+    'quads: while idx + 4 <= chars.len() {
+        let Some(v0) = decode_b64_sextet(url_safe, chars[idx]) else {
+            return None;
+        };
+        let Some(v1) = decode_b64_sextet(url_safe, chars[idx + 1]) else {
+            return None;
+        };
+        let Some(v2) = decode_b64_sextet(url_safe, chars[idx + 2]) else {
+            return None;
+        };
+        let Some(v3) = decode_b64_sextet(url_safe, chars[idx + 3]) else {
+            return None;
+        };
+        out.push(v0 * 4 + (v1 >> 4));
+        out.push((v1 & 0x0f) * 16 + (v2 >> 2));
+        out.push((v2 & 0x03) * 64 + v3);
+        idx += 4;
+    }
+    let rem = chars.len() - idx;
+    if rem == 0 {
+        Some(out)
+    } else if rem == 1 {
+        None
+    } else if rem == 2 {
+        let Some(v0) = decode_b64_sextet(url_safe, chars[idx]) else {
+            return None;
+        };
+        let Some(v1) = decode_b64_sextet(url_safe, chars[idx + 1]) else {
+            return None;
+        };
+        if (v1 % 16) == 0 {
+            out.push(v0 * 4 + (v1 >> 4));
+            Some(out)
+        } else {
+            None
+        }
+    } else {
+        let Some(v0) = decode_b64_sextet(url_safe, chars[idx]) else {
+            return None;
+        };
+        let Some(v1) = decode_b64_sextet(url_safe, chars[idx + 1]) else {
+            return None;
+        };
+        let Some(v2) = decode_b64_sextet(url_safe, chars[idx + 2]) else {
+            return None;
+        };
+        if (v2 % 4) == 0 {
+            out.push(v0 * 4 + (v1 >> 4));
+            out.push((v1 & 0x0f) * 16 + (v2 >> 2));
+            Some(out)
+        } else {
+            None
+        }
+    }
+}
+
+fn strip_padded_slice(chars: &[u8]) -> &[u8]
+    requires { length chars.now % 4 ≡ 0 }
+    ensures { result.now ≡ specs.strip_padded_block chars.now }
+{
+    let len = chars.len();
+    if len > 0 && chars[len - 1] == 61 {
+        if chars[len - 2] == 61 {
+            &chars[0..len - 2]
+        } else {
+            &chars[0..len - 1]
+        }
+    } else {
+        chars
+    }
+}
+
+fn encode_standard_raw(input: &[u8]) -> String
+    ensures { result ≡ specs.encode_standard input.now }
+{
+    let mut out = encode_unpadded(input, false);
+    let r = input.len() % 3;
+    if r == 1 {
+        out.push('=');
+        out.push('=');
+    } else if r == 2 {
+        out.push('=');
+    }
+    out
+}
+
+pub fn encode_standard(input: &[u8]) -> String
+    ensures exact { result ≡ specs.encode_standard input.now }
+    ensures roundtrip { specs.decode_standard result ≡ Some input.now }
+{
+    encode_standard_raw(input)
+}
+
+fn decode_standard_raw(input: &str) -> Option<Vec<u8>>
+    ensures { result ≡ specs.decode_standard input.now }
+{
+    let bytes = input.as_bytes();
+    if (bytes.len() % 4) == 0 {
+        let stripped = strip_padded_slice(bytes);
+        decode_unpadded_slice(stripped, false)
+    } else {
+        None
+    }
+}
+
+pub fn decode_standard(input: &str) -> Option<Vec<u8>>
+    ensures exact { result ≡ specs.decode_standard input.now }
+    ensures roundtrip {
+        (raw : List ℕ) → specs.EachByte raw → input.now ≡ specs.encode_standard raw → result ≡ Some raw
+    }
+{
+    decode_standard_raw(input)
+}
+
+pub fn encode_url_safe_no_pad(input: &[u8]) -> String
+    ensures exact { result ≡ specs.encode_url_safe_no_pad input.now }
+    ensures roundtrip { specs.decode_url_safe result ≡ Some input.now }
+{
+    encode_unpadded(input, true)
+}
+
+fn decode_url_safe_raw(input: &str) -> Option<Vec<u8>>
+    ensures { result ≡ specs.decode_url_safe input.now }
+{
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    if len > 0 && bytes[len - 1] == 61 {
+        if (len % 4) == 0 {
+            let stripped = strip_padded_slice(bytes);
+            decode_unpadded_slice(stripped, true)
+        } else {
+            None
+        }
+    } else {
+        decode_unpadded_slice(bytes, true)
+    }
+}
+
+pub fn decode_url_safe(input: &str) -> Option<Vec<u8>>
+    ensures exact { result ≡ specs.decode_url_safe input.now }
+    ensures roundtrip {
+        (raw : List ℕ) → specs.EachByte raw → input.now ≡ specs.encode_url_safe_no_pad raw → result ≡ Some raw
+    }
+{
+    decode_url_safe_raw(input)
+}

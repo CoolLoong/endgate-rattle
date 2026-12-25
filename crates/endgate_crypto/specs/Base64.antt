@@ -1,0 +1,135 @@
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌
+from RattleGenerated.Logic.Shown use Each
+from native.Bool use eqb, leb, ltb
+from native.List use get_or, length, take
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none as None, some as Some
+
+abbrev pub EachByte : List ℕ → Type 0
+EachByte bytes = Each (λ x. x < 256) bytes
+
+abbrev pub b64_encode_sextet : Bool → ℕ → ℕ
+b64_encode_sextet url_safe v =
+    cond (ltb v 26)
+      (65 + v)
+      (cond (ltb v 52)
+        (71 + v)
+        (cond (ltb v 62)
+          (v - 4)
+          (cond (eqb v 62)
+            (cond url_safe 45 43)
+            (cond url_safe 95 47))))
+
+abbrev pub b64_decode_sextet : Bool → ℕ → Option ℕ
+b64_decode_sextet url_safe ch =
+    cond (leb 65 ch && leb ch 90)
+      (Some (ch - 65))
+      (cond (leb 97 ch && leb ch 122)
+        (Some (ch - 97 + 26))
+        (cond (leb 48 ch && leb ch 57)
+          (Some (ch - 48 + 52))
+          (cond url_safe
+            (cond (eqb ch 45) (Some 62) (cond (eqb ch 95) (Some 63) None))
+            (cond (eqb ch 43) (Some 62) (cond (eqb ch 47) (Some 63) None)))))
+
+abbrev pub b64_encode_unpadded : Bool → List ℕ → List ℕ
+b64_encode_unpadded _ [] = []
+b64_encode_unpadded u [ b0 ] = [
+  b64_encode_sextet u (b0 / 4),
+  b64_encode_sextet u ((b0 % 4) * 16)
+]
+b64_encode_unpadded u [ b0, b1 ] = [
+  b64_encode_sextet u (b0 / 4),
+  b64_encode_sextet u ((b0 % 4) * 16 + b1 / 16),
+  b64_encode_sextet u ((b1 % 16) * 4)
+]
+b64_encode_unpadded u (b0 ∷ b1 ∷ b2 ∷ rest) =
+    b64_encode_sextet u (b0 / 4)
+    ∷ b64_encode_sextet u ((b0 % 4) * 16 + b1 / 16)
+    ∷ b64_encode_sextet u ((b1 % 16) * 4 + b2 / 64)
+    ∷ b64_encode_sextet u (b2 % 64)
+    ∷ b64_encode_unpadded u rest
+
+abbrev pub b64_prepend_opt : List ℕ → Option (List ℕ) → Option (List ℕ)
+b64_prepend_opt _ None = None
+b64_prepend_opt prefix (Some tail) = Some (prefix ++ tail)
+
+abbrev pub b64_decode_unpadded : Bool → List ℕ → Option (List ℕ)
+b64_decode_unpadded _ [] = Some []
+b64_decode_unpadded _ [ _ ] = None
+b64_decode_unpadded u [ c0, c1 ] =
+    elim (b64_decode_sextet u c0) [
+      | None ↦ None
+      | Some v0 ↦ elim (b64_decode_sextet u c1) [
+        | None ↦ None
+        | Some v1 ↦ cond (eqb (v1 % 16) 0) (Some [ v0 * 4 + v1 / 16 ]) None
+      ]
+    ]
+b64_decode_unpadded u [ c0, c1, c2 ] =
+    elim (b64_decode_sextet u c0) [
+      | None ↦ None
+      | Some v0 ↦ elim (b64_decode_sextet u c1) [
+        | None ↦ None
+        | Some v1 ↦ elim (b64_decode_sextet u c2) [
+          | None ↦ None
+          | Some v2 ↦ cond (eqb (v2 % 4) 0)
+              (Some [ v0 * 4 + v1 / 16, (v1 % 16) * 16 + v2 / 4 ])
+              None
+        ]
+      ]
+    ]
+b64_decode_unpadded u (c0 ∷ c1 ∷ c2 ∷ c3 ∷ rest) =
+    elim (b64_decode_sextet u c0) [
+      | None ↦ None
+      | Some v0 ↦ elim (b64_decode_sextet u c1) [
+        | None ↦ None
+        | Some v1 ↦ elim (b64_decode_sextet u c2) [
+          | None ↦ None
+          | Some v2 ↦ elim (b64_decode_sextet u c3) [
+            | None ↦ None
+            | Some v3 ↦ elim (b64_decode_unpadded u rest) [
+              | None ↦ None
+              | Some tail ↦ Some (
+                  (v0 * 4 + v1 / 16)
+                  ∷ ((v1 % 16) * 16 + v2 / 4)
+                  ∷ ((v2 % 4) * 64 + v3)
+                  ∷ tail)
+            ]
+          ]
+        ]
+      ]
+    ]
+
+abbrev pub encode_standard : List ℕ → List ℕ
+encode_standard bytes =
+    let raw = b64_encode_unpadded false bytes in
+    let r = length bytes % 3 in
+    cond (eqb r 1) (raw ++ [ 61, 61 ]) (cond (eqb r 2) (raw ++ [ 61 ]) raw)
+
+abbrev pub encode_url_safe_no_pad : List ℕ → List ℕ
+encode_url_safe_no_pad bytes = b64_encode_unpadded true bytes
+
+abbrev pub strip_padded_block : List ℕ → List ℕ
+strip_padded_block chars =
+    let len = length chars in
+    cond (ltb 0 len && eqb (get_or chars (len - 1) 0) 61)
+      (cond (eqb (get_or chars (len - 2) 0) 61)
+        (take (len - 2) chars)
+        (take (len - 1) chars))
+      chars
+
+abbrev pub decode_standard : List ℕ → Option (List ℕ)
+decode_standard chars =
+    cond (eqb (length chars % 4) 0)
+      (b64_decode_unpadded false (strip_padded_block chars))
+      None
+
+abbrev pub decode_url_safe : List ℕ → Option (List ℕ)
+decode_url_safe chars =
+    let len = length chars in
+    cond (ltb 0 len && eqb (get_or chars (len - 1) 0) 61)
+      (cond (eqb (len % 4) 0)
+        (b64_decode_unpadded true (strip_padded_block chars))
+        None)
+      (b64_decode_unpadded true chars)

@@ -1,0 +1,642 @@
+use crate::os::is_terminal_fd;
+use endgate_formats::{
+    Level, Levels, MAX_GZIP_DECOMPRESSED, UtcDateTime, archive_filename, console_line_colored,
+    file_line, from_unix_secs, gzip_compress, next_utc_midnight_secs, parent_dir,
+    render_mc_formatting,
+};
+use std::env;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::os::linux;
+use std::sync::Mutex;
+use std::time::UNIX_EPOCH;
+
+#[derive(Drop)]
+pub(crate) struct LocalTimezone {
+    transitions: Vec<(i64, i32)>,
+    default_offset: i32,
+}
+
+#[partial]
+fn read_u32_be(data: &[u8], off: usize) -> Option<u32> {
+    let b0 = *data.get(off)?;
+    let b1 = *data.get(off.checked_add(1)?)?;
+    let b2 = *data.get(off.checked_add(2)?)?;
+    let b3 = *data.get(off.checked_add(3)?)?;
+    Some(u32::from_be_bytes([b0, b1, b2, b3]))
+}
+
+#[partial]
+fn read_i32_be(data: &[u8], off: usize) -> Option<i32> {
+    let b0 = *data.get(off)?;
+    let b1 = *data.get(off.checked_add(1)?)?;
+    let b2 = *data.get(off.checked_add(2)?)?;
+    let b3 = *data.get(off.checked_add(3)?)?;
+    Some(i32::from_be_bytes([b0, b1, b2, b3]))
+}
+
+#[partial]
+fn read_i64_be(data: &[u8], off: usize) -> Option<i64> {
+    let b0 = *data.get(off)?;
+    let b1 = *data.get(off.checked_add(1)?)?;
+    let b2 = *data.get(off.checked_add(2)?)?;
+    let b3 = *data.get(off.checked_add(3)?)?;
+    let b4 = *data.get(off.checked_add(4)?)?;
+    let b5 = *data.get(off.checked_add(5)?)?;
+    let b6 = *data.get(off.checked_add(6)?)?;
+    let b7 = *data.get(off.checked_add(7)?)?;
+    Some(i64::from_be_bytes([b0, b1, b2, b3, b4, b5, b6, b7]))
+}
+
+#[partial]
+fn is_tzif_magic(data: &[u8], off: usize) -> bool {
+    match (
+        data.get(off),
+        off.checked_add(1).and_then(|k| data.get(k)),
+        off.checked_add(2).and_then(|k| data.get(k)),
+        off.checked_add(3).and_then(|k| data.get(k)),
+    ) {
+        (Some(b0), Some(b1), Some(b2), Some(b3)) => {
+            *b0 == b'T' && *b1 == b'Z' && *b2 == b'i' && *b3 == b'f'
+        }
+        _ => false,
+    }
+}
+
+#[partial]
+fn parse_tzif_block(data: &[u8], hdr_off: usize, is_64: bool) -> Option<LocalTimezone> {
+    if !is_tzif_magic(data, hdr_off) {
+        return None;
+    }
+    let timecnt = read_u32_be(data, hdr_off.checked_add(32)?)? as usize;
+    let typecnt = read_u32_be(data, hdr_off.checked_add(36)?)? as usize;
+    if typecnt == 0 || typecnt > 256 || timecnt > 4096 {
+        return None;
+    }
+    let time_size: usize = if is_64 { 8 } else { 4 };
+    let times_off = hdr_off.checked_add(44)?;
+    let tidx_off = times_off.checked_add(timecnt.checked_mul(time_size)?)?;
+    let ttinfo_off = tidx_off.checked_add(timecnt)?;
+
+    let mut offsets: Vec<i32> = Vec::with_capacity(typecnt);
+    let mut default_offset: Option<i32> = None;
+    let mut ti: usize = 0;
+    while ti < typecnt {
+        let entry_off = ttinfo_off.checked_add(ti.checked_mul(6)?)?;
+        let utoff = read_i32_be(data, entry_off)?;
+        let isdst = *data.get(entry_off.checked_add(4)?)?;
+        offsets.push(utoff);
+        if default_offset.is_none() && isdst == 0 {
+            default_offset = Some(utoff);
+        }
+        ti += 1;
+    }
+    let fallback_off = match default_offset {
+        Some(v) => v,
+        None => *offsets.get(0)?,
+    };
+
+    let mut transitions: Vec<(i64, i32)> = Vec::with_capacity(timecnt);
+    let mut i: usize = 0;
+    while i < timecnt {
+        let toff = times_off.checked_add(i.checked_mul(time_size)?)?;
+        let t = if is_64 {
+            read_i64_be(data, toff)?
+        } else {
+            read_i32_be(data, toff)? as i64
+        };
+        let idx = (*data.get(tidx_off.checked_add(i)?)?) as usize;
+        let utoff = *offsets.get(idx)?;
+        transitions.push((t, utoff));
+        i += 1;
+    }
+    Some(LocalTimezone {
+        transitions,
+        default_offset: fallback_off,
+    })
+}
+
+#[partial]
+fn parse_tzif(data: &[u8]) -> Option<LocalTimezone> {
+    if !is_tzif_magic(data, 0) {
+        return None;
+    }
+    let ver = *data.get(4)?;
+    if ver == b'2' || ver == b'3' {
+        let isutcnt = read_u32_be(data, 20)? as usize;
+        let isstdcnt = read_u32_be(data, 24)? as usize;
+        let leapcnt = read_u32_be(data, 28)? as usize;
+        let timecnt = read_u32_be(data, 32)? as usize;
+        let typecnt = read_u32_be(data, 36)? as usize;
+        let charcnt = read_u32_be(data, 40)? as usize;
+        let v2_off = 44usize
+            .checked_add(timecnt.checked_mul(5)?)?
+            .checked_add(typecnt.checked_mul(6)?)?
+            .checked_add(charcnt)?
+            .checked_add(leapcnt.checked_mul(8)?)?
+            .checked_add(isstdcnt)?
+            .checked_add(isutcnt)?;
+        if let Some(tz) = parse_tzif_block(data, v2_off, true) {
+            return Some(tz);
+        }
+    }
+    parse_tzif_block(data, 0, false)
+}
+
+#[partial]
+fn parse_ascii_uint(b: &[u8], pos: &mut usize) -> Option<u32> {
+    let start = *pos;
+    let mut val: u32 = 0;
+    while *pos < b.len() {
+        let ch = b[*pos];
+        if ch < b'0' || ch > b'9' {
+            break;
+        }
+        val = val.saturating_mul(10).saturating_add((ch - b'0') as u32);
+        *pos += 1;
+    }
+    if *pos == start {
+        None
+    } else {
+        Some(val)
+    }
+}
+
+#[partial]
+fn parse_posix_tz(s: &str) -> Option<i32> {
+    let b = s.as_bytes();
+    let mut pos: usize = 0;
+    if pos < b.len() && b[pos] == b'<' {
+        pos += 1;
+        while pos < b.len() && b[pos] != b'>' {
+            pos += 1;
+        }
+        if pos >= b.len() {
+            return None;
+        }
+        pos += 1;
+    } else {
+        let start = pos;
+        while pos < b.len()
+            && ((b[pos] >= b'A' && b[pos] <= b'Z') || (b[pos] >= b'a' && b[pos] <= b'z'))
+        {
+            pos += 1;
+        }
+        if pos == start {
+            return None;
+        }
+    }
+    if pos >= b.len() {
+        return Some(0);
+    }
+    let mut east = false;
+    if b[pos] == b'-' {
+        east = true;
+        pos += 1;
+    } else if b[pos] == b'+' {
+        pos += 1;
+    }
+    let hours = parse_ascii_uint(b, &mut pos)?;
+    let mut mins: u32 = 0;
+    let mut secs: u32 = 0;
+    if pos < b.len() && b[pos] == b':' {
+        pos += 1;
+        mins = parse_ascii_uint(b, &mut pos)?;
+        if pos < b.len() && b[pos] == b':' {
+            pos += 1;
+            secs = parse_ascii_uint(b, &mut pos)?;
+        }
+    }
+    let total = hours
+        .saturating_mul(3600)
+        .saturating_add(mins.saturating_mul(60))
+        .saturating_add(secs);
+    let clamped = if total > 86400 { 86400i32 } else { total as i32 };
+    Some(if east { clamped } else { 0i32.saturating_sub(clamped) })
+}
+
+impl LocalTimezone {
+    #[partial]
+    #[unconfined]
+    pub(crate) fn load() -> LocalTimezone {
+        if let Some(tz_val) = env_nonempty("TZ") {
+            let raw = tz_val.as_str();
+            let trimmed = if raw.as_bytes().get(0) == Some(&b':') && raw.is_char_boundary(1) {
+                let (_, rest) = raw.split_at(1);
+                rest
+            } else {
+                raw
+            };
+            if let Some(first_b) = trimmed.as_bytes().get(0) {
+                if *first_b == b'/' {
+                    if let Ok(bytes) = fs::read(trimmed) {
+                        if let Some(tz) = parse_tzif(bytes.as_slice()) {
+                            return tz;
+                        }
+                    }
+                } else {
+                    let mut path = String::from("/usr/share/zoneinfo/");
+                    path.push_str(trimmed);
+                    if let Ok(bytes) = fs::read(path.as_str()) {
+                        if let Some(tz) = parse_tzif(bytes.as_slice()) {
+                            return tz;
+                        }
+                    }
+                    if let Some(off) = parse_posix_tz(trimmed) {
+                        return LocalTimezone {
+                            transitions: Vec::new(),
+                            default_offset: off,
+                        };
+                    }
+                }
+            }
+        }
+        if let Ok(bytes) = fs::read("/etc/localtime") {
+            if let Some(tz) = parse_tzif(bytes.as_slice()) {
+                return tz;
+            }
+        }
+        LocalTimezone {
+            transitions: Vec::new(),
+            default_offset: 0,
+        }
+    }
+
+    #[partial]
+    pub(crate) fn offset_at(&self, unix_secs: u64) -> i32 {
+        let ts: i64 = if unix_secs > (i64::MAX as u64) {
+            i64::MAX
+        } else {
+            unix_secs as i64
+        };
+        let mut off = self.default_offset;
+        let mut i: usize = 0;
+        while i < self.transitions.len() {
+            if self.transitions[i].0 <= ts {
+                off = self.transitions[i].1;
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        off
+    }
+
+    #[partial]
+    fn local_secs(&self, unix_secs: u64) -> (u64, i32) {
+        let off = self.offset_at(unix_secs);
+        let off64 = off as i64;
+        let local = if off64 >= 0 {
+            unix_secs.saturating_add(off64 as u64)
+        } else {
+            unix_secs.saturating_sub((0i64.saturating_sub(off64)) as u64)
+        };
+        (local, off)
+    }
+
+    #[partial]
+    pub(crate) fn datetime_from_unix(&self, unix_secs: u64) -> UtcDateTime {
+        let (local, _) = self.local_secs(unix_secs);
+        utc_from_secs_or_epoch(local)
+    }
+
+    #[partial]
+    fn next_midnight_secs(&self, unix_secs: u64) -> u64 {
+        let (local, off) = self.local_secs(unix_secs);
+        let next_local = next_utc_midnight_secs(local);
+        let off64 = off as i64;
+        if off64 >= 0 {
+            next_local.saturating_sub(off64 as u64)
+        } else {
+            next_local.saturating_add((0i64.saturating_sub(off64)) as u64)
+        }
+    }
+}
+
+#[unconfined]
+#[partial]
+fn current_unix_secs() -> u64 {
+    match UNIX_EPOCH.try_elapsed() {
+        Ok(d) => d.as_secs(),
+        Err(_) => 0,
+    }
+}
+
+#[total]
+fn utc_from_secs_or_epoch(secs: u64) -> UtcDateTime {
+    match from_unix_secs(secs) {
+        Some(dt) => dt,
+        None => UtcDateTime {
+            year: 1970,
+            month: 1,
+            day: 1,
+            hour: 0,
+            minute: 0,
+            second: 0,
+        },
+    }
+}
+
+#[partial]
+#[unconfined]
+fn env_nonempty(name: &str) -> Option<String> {
+    match env::var(name) {
+        Ok(val) if !val.is_empty() => Some(val),
+        _ => None,
+    }
+}
+
+#[partial]
+#[unconfined]
+fn detect_terminal_colors() -> bool {
+    if env_nonempty("NO_COLOR").is_some() {
+        return false;
+    }
+    if let Some(v) = env_nonempty("FORCE_COLOR") {
+        return v.as_str() != "0";
+    }
+    if let Some(v) = env_nonempty("CLICOLOR_FORCE") {
+        return v.as_str() != "0";
+    }
+    if let Some(v) = env_nonempty("CLICOLOR") {
+        if v.as_str() == "0" {
+            return false;
+        }
+    }
+    if !is_terminal_fd(1) {
+        return false;
+    }
+    match env_nonempty("TERM") {
+        Some(term) => term.as_str() != "dumb",
+        None => false,
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct TerminalConsoleAppender {
+    colors: bool,
+}
+
+impl TerminalConsoleAppender {
+    #[total]
+    pub const fn new_with_colors(colors: bool) -> TerminalConsoleAppender {
+        TerminalConsoleAppender { colors }
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn new() -> TerminalConsoleAppender {
+        TerminalConsoleAppender {
+            colors: detect_terminal_colors(),
+        }
+    }
+
+    #[total]
+    pub const fn uses_colors(&self) -> bool {
+        self.colors
+    }
+
+    #[unconfined]
+    #[partial]
+    pub fn append(&self, time: &UtcDateTime, level: Level, message: &str) {
+        let formatted = render_mc_formatting(message, self.colors);
+        let mut rendered = console_line_colored(time, level, formatted.as_str(), self.colors);
+        rendered.push_str("\n");
+        let _ = linux::write(1, rendered.as_bytes());
+    }
+}
+
+struct OpenFile {
+    file: Option<File>,
+    rotation_secs: u64,
+}
+
+impl Drop for OpenFile {
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn drop(&mut self) {}
+}
+
+pub struct RollingRandomAccessFileAppender {
+    file_name: String,
+    max_files: u16,
+    tz: LocalTimezone,
+    current: Mutex<OpenFile>,
+}
+
+impl Drop for RollingRandomAccessFileAppender {
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn drop(&mut self) {}
+}
+
+#[unconfined]
+#[partial]
+fn open_append(path: &str) -> io::Result<File> {
+    OpenOptions::new().create(true).append(true).open(path)
+}
+
+#[unconfined]
+#[partial]
+fn rename_replace(source: &str, target: &str) -> io::Result<()> {
+    let _ = fs::remove_file(target);
+    fs::rename(source, target)
+}
+
+#[unconfined]
+#[partial]
+fn compress_file(source: &str, target: &str) -> io::Result<()> {
+    let _ = fs::remove_file(target);
+    let data = fs::read(source)?;
+    if data.len() > MAX_GZIP_DECOMPRESSED {
+        return Err(io::Error::from_raw_os_error(27));
+    }
+    let gz = gzip_compress(data.as_slice(), 6);
+    fs::write(target, gz.as_slice())?;
+    fs::remove_file(source)
+}
+
+impl RollingRandomAccessFileAppender {
+    #[unconfined]
+    #[partial]
+    pub fn new(file_name: &str, max_files: u16) -> io::Result<RollingRandomAccessFileAppender> {
+        let now_secs = current_unix_secs();
+        RollingRandomAccessFileAppender::new_at(file_name, max_files, now_secs)
+    }
+
+    #[unconfined]
+    #[partial]
+    pub fn new_at(
+        file_name: &str,
+        max_files: u16,
+        now_secs: u64,
+    ) -> io::Result<RollingRandomAccessFileAppender> {
+        let dir = parent_dir(file_name);
+        if !dir.is_empty() {
+            fs::create_dir_all(dir)?;
+        }
+        let should_rotate = match fs::exists(file_name) {
+            Ok(b) => b,
+            Err(_) => false,
+        };
+        let file = open_append(file_name)?;
+        let tz = LocalTimezone::load();
+        let rotation_secs = tz.next_midnight_secs(now_secs);
+        let appender = RollingRandomAccessFileAppender {
+            file_name: String::from(file_name),
+            max_files,
+            tz,
+            current: Mutex::new(OpenFile {
+                file: Some(file),
+                rotation_secs,
+            }),
+        };
+        if should_rotate {
+            let mut guard = appender.current.lock();
+            appender.rotate_at(&mut *guard, now_secs)?;
+        }
+        Ok(appender)
+    }
+
+    #[unconfined]
+    #[partial]
+    pub fn append_at(&self, unix_secs: u64, level: Level, line: &str) {
+        let mut guard = self.current.lock();
+        if unix_secs >= guard.rotation_secs {
+            let _ = self.rotate_at(&mut *guard, unix_secs);
+            guard.rotation_secs = self.tz.next_midnight_secs(unix_secs);
+        }
+        if let Some(ref mut file) = guard.file {
+            let _ = file.write_all(line.as_bytes());
+            if level == Level::Error {
+                let _ = file.flush();
+            }
+        }
+    }
+
+    #[unconfined]
+    #[partial]
+    pub fn append(&self, level: Level, line: &str) {
+        self.append_at(current_unix_secs(), level, line);
+    }
+
+    #[unconfined]
+    #[partial]
+    pub fn flush(&self) {
+        let mut guard = self.current.lock();
+        if let Some(ref mut file) = guard.file {
+            let _ = file.flush();
+        }
+    }
+
+    #[unconfined]
+    #[partial]
+    fn rotate_at(&self, current: &mut OpenFile, unix_secs: u64) -> io::Result<()> {
+        if let Some(mut file) = current.file.take() {
+            file.flush()?;
+        }
+        let size = match fs::metadata(self.file_name.as_str()) {
+            Ok(meta) => meta.len(),
+            Err(_) => 0,
+        };
+        if size > 0 {
+            let dt = self.tz.datetime_from_unix(unix_secs);
+            let mut idx: u16 = self.max_files;
+            while idx >= 1 {
+                let src = archive_filename(self.file_name.as_str(), &dt, idx - 1);
+                let src_exists = match fs::exists(src.as_str()) {
+                    Ok(b) => b,
+                    Err(_) => false,
+                };
+                if src_exists {
+                    let dst = archive_filename(self.file_name.as_str(), &dt, idx);
+                    let res = if idx == 1 {
+                        compress_file(src.as_str(), dst.as_str())
+                    } else {
+                        rename_replace(src.as_str(), dst.as_str())
+                    };
+                    if res.is_err() {
+                        break;
+                    }
+                }
+                idx -= 1;
+            }
+        }
+        current.file = Some(open_append(self.file_name.as_str())?);
+        Ok(())
+    }
+}
+
+pub struct Logger {
+    levels: Levels,
+    console: TerminalConsoleAppender,
+    file: Option<RollingRandomAccessFileAppender>,
+    tz: LocalTimezone,
+}
+
+impl Drop for Logger {
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn drop(&mut self) {}
+}
+
+impl Logger {
+    #[partial]
+    #[unconfined]
+    pub fn new(
+        levels: Levels,
+        console: TerminalConsoleAppender,
+        file: Option<RollingRandomAccessFileAppender>,
+    ) -> Logger {
+        Logger {
+            levels,
+            console,
+            file,
+            tz: LocalTimezone::load(),
+        }
+    }
+
+    #[total]
+    pub fn allows(&self, logger: &str, level: Level) -> bool {
+        self.levels.allows(logger, level)
+    }
+
+    #[unconfined]
+    #[partial]
+    pub fn log_at(
+        &self,
+        unix_secs: u64,
+        thread: &str,
+        level: Level,
+        logger: &str,
+        message: &str,
+    ) {
+        if !self.levels.allows(logger, level) {
+            return;
+        }
+        let dt = self.tz.datetime_from_unix(unix_secs);
+        self.console.append(&dt, level, message);
+        if let Some(ref file) = self.file {
+            let plain = render_mc_formatting(message, false);
+            let line = file_line(&dt, thread, level, logger, plain.as_str());
+            file.append_at(unix_secs, level, line.as_str());
+        }
+    }
+
+    #[unconfined]
+    #[partial]
+    pub fn log_now(&self, thread: &str, level: Level, logger: &str, message: &str) {
+        self.log_at(current_unix_secs(), thread, level, logger, message);
+    }
+
+    #[unconfined]
+    #[partial]
+    pub fn flush(&self) {
+        if let Some(ref file) = self.file {
+            file.flush();
+        }
+    }
+}

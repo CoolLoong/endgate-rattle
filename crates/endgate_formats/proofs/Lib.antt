@@ -1,0 +1,659 @@
+from RattleGenerated.Prelude use Err, None, Ok, Some, ThisTarget, inl, inr, length, take, ◌+◌, ◌-◌, ◌≡◌, ◌≤◌, ◌⊎◌
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub mod Lemmas
+pub mod TimeProofs
+pub mod Crc32Proofs
+
+pub from Rattle.endgate_formats.crate.proofs.Crc32Proofs use
+    crc32-crc32c_step1-returns,
+    crc32-crc32c_step8-returns
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌<◌, ◌^◌
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_exact_clones, with_lists, with_powers
+from Rattle.core.specs.Lemmas.Text.Str use after_ascii, before_ascii, before_suffix, between, boundary_in_front
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_take, drop_next, is_nil, take_next
+from Rattle.core.specs.Numbers.Bits use little_endian, of_little_endian
+from Rattle.core.specs.Text.Str use IsBoundary
+from Rattle.endgate_formats.crate.needs use
+    batch-encode-returns-goal,
+    gzip-find_zero_in-nul_scan-preserved-goal,
+    gzip-find_zero_in-returns-then-bytes-eq0-clause-exact-goal,
+    gzip-gzip_roundtrip-returns-goal,
+    gzip-parse_gzip_header-returns-clause-bounds-goal,
+    levels-contains_double_colon-dc_scan-preserved-goal,
+    levels-contains_double_colon-returns-then-bytes-eq58-goal,
+    levels-find_byte_from-find_b-preserved-goal,
+    levels-find_byte_from-returns-then-bytes-target-clause-exact-goal,
+    levels-impl-Levels-allows-returns-goal,
+    levels-impl-Levels-allows-rfind_logger-preserved-goal,
+    levels-impl-Levels-parse-parse_items-preserved-goal,
+    levels-impl-Levels-parse-returns-goal,
+    levels-trim_ascii_str-returns-goal,
+    levels-trim_ascii_str-split_at-trimmed-allowed-goal,
+    levels-trim_ascii_str-trim_l-init-goal,
+    levels-trim_ascii_str-trim_l-preserved-goal,
+    levels-trim_ascii_str-trim_r-init-goal,
+    levels-trim_ascii_str-trim_r-preserved-goal,
+    snappy-snappy_compress_append-lz_loop-preserved-goal,
+    snappy-snappy_compress_append-returns-goal,
+    snappy-snappy_compress-returns-goal,
+    snappy-snappy_compress_framed-returns-goal
+from Rattle.endgate_formats.crate.proofs.Lemmas use
+    count_newlines_append,
+    encode_int_neg,
+    encode_int_nonneg,
+    encode_json_list_back,
+    encode_json_nonempty,
+    encode_json_obj_slice_snoc,
+    encode_json_pairs_back,
+    encode_json_slice_snoc,
+    encode_nat_fuel_nonempty,
+    encode_nat_fuel_pos,
+    escape_json_bytes_append,
+    escape_utf8_ge32,
+    join_comma_snoc,
+    json_elem_smaller,
+    json_list_depth_back,
+    json_list_eq_back,
+    json_obj_slice_depth_snoc,
+    json_obj_slice_eq_diff_len,
+    json_pair_smaller,
+    json_pairs_depth_back,
+    json_pairs_eq_back,
+    json_slice_depth_snoc,
+    json_slice_eq_diff_len,
+    key_absent_pairs_back,
+    list_append_assoc,
+    list_append_nil,
+    toml_array_wf_eq_slice,
+    toml_elem_smaller,
+    toml_list_eq_back,
+    toml_pair_smaller,
+    toml_pairs_eq_back,
+    toml_slice_eq_diff_len,
+    toml_table_wf_eq_slice,
+    toml_tbl_slice_eq_diff_len,
+    utf8_encode_lt128
+from Rattle.endgate_formats.crate.proofs.TimeProofs use
+    format_rfc2822_roundtrip,
+    to_unix_secs_roundtrip
+use Rattle.endgate_formats.specs as specs
+from Rattle.endgate_formats.specs use
+    SnappyDecodesTo, copy_back_step, copy_back_zero, decode_uvarint32_shrinks, deflate_stream_full,
+    deflate_stream_inflates, raw_inflate_of_deflates, snappy_append_copy_slice,
+    snappy_append_literal_slice, snappy_append_tail_literal, snappy_decode, snappy_decode_body_len,
+    snappy_decode_body_nil, snappy_decode_body_step_err, snappy_decode_body_step_ok,
+    snappy_decode_fuel_irrel, snappy_decompress_of_decode, snappy_empty_decodes, snappy_finish,
+    snappy_single_literal, spec_join_frames_nil, spec_join_frames_step, spec_join_frames_too_big,
+    spec_split_rem_bad_varint, spec_split_rem_full, spec_split_rem_nil, spec_split_rem_step,
+    spec_split_rem_too_big, spec_split_rem_trunc, split_join_roundtrip
+from Rattle.endgate_formats.specs.Levels use parse_levels_fuel
+from Rattle.endgate_formats.types use
+    gzip-GzipError as GzipError,
+    json-JsonValue-Object-pair-list-view-back,
+    json-JsonValue-list-view-back,
+    levels-Levels as LevelsType,
+    toml-TomlValue-Table-pair-list-view-back,
+    toml-TomlValue-list-view-back
+from native.Bits use bit_laws
+from native.List use
+    drop, drop-length, drop-take, drop_of_length-le, elements, ext_get_or, get_elem?, get_or,
+    lengths, take-length, take_of_length-le
+from native.Nat use mod-eq_of_lt
+from std.Bool use true
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+pub get_or_of_some : (l : List ℕ) (i v : ℕ) → get_elem? l i ≡ Some v → get_or l i 0 ≡ v
+get_or_of_some [] _ _ h = absurd (grind only h)
+get_or_of_some (_ ∷ _) zero _ h = grind only h
+get_or_of_some (_ ∷ xs) (suc i) v h = get_or_of_some xs i v h
+
+pub ruleset default_tactic = (
+    auto, with_elements, with_exact_clones, with_lists, with_powers, bit_laws, elements, lengths,
+    at_take, take_next, drop_next, take-length, take_of_length-le, drop-length, drop_of_length-le,
+    drop-take, is_nil, append_assoc, list_append_nil, list_append_assoc,
+    before_ascii, after_ascii, get_or_of_some, mod-eq_of_lt,
+    json-JsonValue-list-view-back, json-JsonValue-Object-pair-list-view-back,
+    toml-TomlValue-list-view-back, toml-TomlValue-Table-pair-list-view-back,
+    json_elem_smaller, json_pair_smaller, toml_elem_smaller, toml_pair_smaller,
+    count_newlines_append,
+    encode_nat_fuel_pos, encode_int_nonneg, encode_int_neg,
+    encode_nat_fuel_nonempty, encode_json_nonempty,
+    escape_json_bytes_append, utf8_encode_lt128, escape_utf8_ge32,
+    join_comma_snoc, encode_json_slice_snoc, encode_json_list_back,
+    encode_json_obj_slice_snoc, encode_json_pairs_back,
+    json_slice_depth_snoc, json_list_depth_back,
+    json_obj_slice_depth_snoc, json_pairs_depth_back,
+    key_absent_pairs_back, toml_array_wf_eq_slice, toml_table_wf_eq_slice,
+    json_list_eq_back, json_slice_eq_diff_len, json_pairs_eq_back, json_obj_slice_eq_diff_len,
+    toml_list_eq_back, toml_slice_eq_diff_len, toml_pairs_eq_back, toml_tbl_slice_eq_diff_len,
+    to_unix_secs_roundtrip, format_rfc2822_roundtrip,
+    deflate_stream_inflates, deflate_stream_full, raw_inflate_of_deflates,
+    snappy_decompress_of_decode, split_join_roundtrip, decode_uvarint32_shrinks,
+    snappy_decode_body_len, snappy_decode_body_nil, snappy_decode_body_step_ok,
+    snappy_decode_body_step_err, copy_back_zero, copy_back_step,
+    spec_join_frames_nil, spec_join_frames_too_big, spec_join_frames_step,
+    spec_split_rem_nil, spec_split_rem_full, spec_split_rem_bad_varint,
+    spec_split_rem_too_big, spec_split_rem_trunc, spec_split_rem_step,
+    snappy_empty_decodes, snappy_single_literal, snappy_finish)
+
+ruleset comp_tactic = (
+    auto, with_elements, with_exact_clones, with_lists, elements, lengths,
+    at_take, take_next, drop_next, take-length, is_nil,
+    deflate_stream_inflates, deflate_stream_full, raw_inflate_of_deflates,
+    snappy_decompress_of_decode, split_join_roundtrip, decode_uvarint32_shrinks,
+    snappy_decode_body_len, snappy_decode_body_nil, snappy_decode_body_step_ok,
+    snappy_decode_body_step_err, copy_back_zero, copy_back_step,
+    spec_join_frames_nil, spec_join_frames_too_big, spec_join_frames_step,
+    spec_split_rem_nil, spec_split_rem_full, spec_split_rem_bad_varint,
+    spec_split_rem_too_big, spec_split_rem_trunc, spec_split_rem_step,
+    snappy_empty_decodes, snappy_single_literal, snappy_finish, append_assoc)
+
+ruleset log_tactic = (
+    auto, with_elements, with_exact_clones, with_lists, elements, lengths,
+    at_take, take_next, drop_next, take-length, drop-take, is_nil, append_assoc,
+    before_ascii, after_ascii, deflate_stream_inflates, deflate_stream_full)
+
+pub batch-encode-returns {𝓁} : batch-encode-returns-goal {𝓁}
+batch-encode-returns known = grind comp_tactic
+
+pub gzip-parse_gzip_header-returns-clause-bounds {𝓁} : gzip-parse_gzip_header-returns-clause-bounds-goal {𝓁}
+gzip-parse_gzip_header-returns-clause-bounds known = grind log_tactic
+
+pub levels-impl-Levels-allows-rfind_logger-preserved {𝓁} : levels-impl-Levels-allows-rfind_logger-preserved-goal {𝓁}
+levels-impl-Levels-allows-rfind_logger-preserved known = grind log_tactic
+
+pub levels-impl-Levels-allows-returns {𝓁} : levels-impl-Levels-allows-returns-goal {𝓁}
+levels-impl-Levels-allows-returns known = grind log_tactic
+
+take_append_ge : (n : ℕ) (xs ys : List ℕ) → n ≤ length xs → take n (xs ++ ys) ≡ take n xs
+take_append_ge n xs ys h =
+    ext_get_or 0 _ _ (grind (auto, lengths, h)) λ i p. grind (auto, elements, lengths, h, p)
+
+drop_append_ge : (n : ℕ) (xs ys : List ℕ) → n ≤ length xs → drop n (xs ++ ys) ≡ drop n xs ++ ys
+drop_append_ge n xs ys h =
+    ext_get_or 0 _ _ (grind (auto, lengths, h)) λ i p. grind (auto, elements, lengths, h, p)
+
+split_take_drop : (n : ℕ) (xs : List ℕ) → n ≤ length xs → take n xs ++ drop n xs ≡ xs
+split_take_drop n xs h =
+    ext_get_or 0 _ _ (grind (auto, lengths, h)) λ i p. grind (auto, elements, lengths, h, p)
+
+pub snappy-snappy_compress_append-lz_loop-preserved {𝓁} : snappy-snappy_compress_append-lz_loop-preserved-goal {𝓁}
+snappy-snappy_compress_append-lz_loop-preserved known =
+    let inp = known.args.input.now in
+    let pfx = known.args.out.old in
+    let k = length pfx in
+    let inv = known.lz_loop.invariant in
+    let n_eq : known.len-n.result ≡ length inp = known.len-n.ensures.value in
+    let dec_inv : SnappyDecodesTo (length inp) (drop k known.lz_loop.out) (take known.lz_loop.lit_start inp) =
+        grind only (inv, n_eq) in
+    let tbl_len : length known.borrow-as_mut_slice.new ≡ 4096 = grind default_tactic in
+    elim known.if-match_len-ge4.branch [
+      | inr mshort ↦
+          let p1 : known.if-match_len-ge4.lit_start ≤ known.if-match_len-ge4.pos =
+              omega (inv, mshort.lit_start-is, mshort.pos-is, mshort.pos.is) in
+          let p2 : known.if-match_len-ge4.pos ≤ known.len-n.result = grind (default_tactic, mshort) in
+          let p3 : k ≤ length known.if-match_len-ge4.out = grind only (inv, mshort.out-is) in
+          let p4 : take k known.if-match_len-ge4.out ≡ pfx = grind only (inv, mshort.out-is) in
+          let d1 : SnappyDecodesTo known.len-n.result (drop k known.if-match_len-ge4.out) (take known.if-match_len-ge4.lit_start inp) =
+              grind only (inv, mshort.out-is, mshort.lit_start-is) in
+          grind only (tbl_len, p1, p2, p3, p4, d1)
+      | inl mhit ↦
+          elim known.if-cand-pos.branch [
+            | inr cbad ↦ absurd (omega (mhit.if-match_len-ge4.is, cbad.match_len-is))
+            | inl cok ↦
+                let fens = cok.find_match_len-match_len.ensures.value in
+                let mlen = known.if-cand-pos.match_len in
+                let len_at_pos : k ≤ length mhit.if-lit_start-pos.out =
+                    elim mhit.if-lit_start-pos.branch [
+                      | inl llt ↦ grind (default_tactic, inv, llt.out-is, llt.emit_literal.ensures.value)
+                      | inr lge ↦ grind only (inv, lge.out-is)
+                    ] in
+                let pfx_at_pos : take k mhit.if-lit_start-pos.out ≡ pfx =
+                    elim mhit.if-lit_start-pos.branch [
+                      | inl llt ↦
+                          let eq_o : mhit.if-lit_start-pos.out ≡ known.lz_loop.out ++ Rattle.endgate_formats.specs.encode_literal llt.split_at-lit_slice.result.1.now =
+                              grind only (llt.out-is, llt.emit_literal.ensures.value) in
+                          ap (take k) eq_o ∙ take_append_ge k known.lz_loop.out _ inv.3 ∙ inv.4
+                      | inr lge ↦ grind only (inv, lge.out-is)
+                    ] in
+                let dec_at_pos : SnappyDecodesTo (length inp) (drop k mhit.if-lit_start-pos.out) (take known.lz_loop.pos inp) =
+                    elim mhit.if-lit_start-pos.branch [
+                      | inl llt ↦
+                          let step_lit =
+                              snappy_append_literal_slice inp (drop k known.lz_loop.out)
+                                known.lz_loop.lit_start known.lz_loop.pos
+                                known.requires llt.if-lit_start-pos.is (omega (inv, n_eq)) dec_inv in
+                          let eq_o : mhit.if-lit_start-pos.out
+                              ≡ known.lz_loop.out
+                                ++ Rattle.endgate_formats.specs.encode_literal
+                                    (RattleGenerated.Prelude.drop known.lz_loop.lit_start (take known.lz_loop.pos inp)) =
+                              grind only (
+                                llt.out-is,
+                                llt.emit_literal.ensures.value,
+                                llt.split_at-lit_slice.ensures.rest,
+                                llt.split_at-before_pos.ensures.front) in
+                          let body_lit_eq :
+                              drop k mhit.if-lit_start-pos.out
+                              ≡ drop k known.lz_loop.out
+                                ++ Rattle.endgate_formats.specs.encode_literal
+                                    (RattleGenerated.Prelude.drop known.lz_loop.lit_start (take known.lz_loop.pos inp)) =
+                              ap (drop k) eq_o ∙ drop_append_ge k known.lz_loop.out _ inv.3 in
+                          λ r. ap (λ b. Rattle.endgate_formats.specs.snappy_decode_stream (length inp) (b ++ r) []) body_lit_eq ∙ step_lit r
+                      | inr lge ↦
+                          let eq_ls : known.lz_loop.lit_start ≡ known.lz_loop.pos = omega (inv, lge.if-lit_start-pos.is) in
+                          λ r. ap (λ b. Rattle.endgate_formats.specs.snappy_decode_stream (length inp) (drop k b ++ r) []) lge.out-is
+                            ∙ dec_inv r
+                            ∙ ap (Rattle.endgate_formats.specs.snappy_decode_stream (length inp) r) (ap (λ m. take m inp) eq_ls)
+                    ] in
+                let off = mhit.offset.result in
+                let step_cp =
+                    snappy_append_copy_slice inp (drop k mhit.if-lit_start-pos.out)
+                      known.lz_loop.pos off mlen known.requires
+                      (omega (mhit.if-match_len-ge4.is))
+                      (omega (cok.match_len-is, fens))
+                      (omega (cok.if-cand-pos.is, mhit.offset.is))
+                      (omega (mhit.offset.is))
+                      (omega (cok.match_len-is, fens))
+                      (λ idx klo khi.
+                        let fn_match :
+                            (j : RattleGenerated.Prelude.ℕ)
+                            → known.lz_loop.pos ≤ j
+                            → RattleGenerated.Prelude.◌<◌ j (known.lz_loop.pos + cok.find_match_len-match_len.result)
+                            → native.List.get_or inp j 0 ≡ native.List.get_or inp (j - (known.lz_loop.pos - known.cand.result)) 0 =
+                            grind only fens in
+                        let hit_k = fn_match idx klo (omega (khi, cok.match_len-is)) in
+                        let idx_eq : idx - off ≡ idx - (known.lz_loop.pos - known.cand.result) =
+                            ap (λ d. idx - d) mhit.offset.is in
+                        hit_k ∙ sym (ap (λ j. native.List.get_or inp j 0) idx_eq))
+                      dec_at_pos in
+                let eq_cp :
+                    known.if-match_len-ge4.out
+                    ≡ mhit.if-lit_start-pos.out ++ Rattle.endgate_formats.specs.encode_copy off mlen =
+                    grind only (mhit.out-is, mhit.emit_copy.ensures.value) in
+                let body_cp_eq :
+                    drop k known.if-match_len-ge4.out
+                    ≡ drop k mhit.if-lit_start-pos.out ++ Rattle.endgate_formats.specs.encode_copy off mlen =
+                    ap (drop k) eq_cp ∙ drop_append_ge k mhit.if-lit_start-pos.out _ len_at_pos in
+                let p3 : k ≤ length known.if-match_len-ge4.out =
+                    grind (default_tactic, eq_cp, len_at_pos) in
+                let p4 : take k known.if-match_len-ge4.out ≡ pfx =
+                    ap (take k) eq_cp ∙ take_append_ge k mhit.if-lit_start-pos.out _ len_at_pos ∙ pfx_at_pos in
+                let ls_eq : known.if-match_len-ge4.lit_start ≡ known.lz_loop.pos + mlen =
+                    grind only (mhit.lit_start-is, mhit.pos.is) in
+                let p1 : known.if-match_len-ge4.lit_start ≤ known.if-match_len-ge4.pos =
+                    omega (mhit.lit_start-is, mhit.pos-is) in
+                let p2 : known.if-match_len-ge4.pos ≤ known.len-n.result =
+                    omega (mhit.pos-is, mhit.pos.is, cok.match_len-is, fens, n_eq) in
+                let d_final :
+                    SnappyDecodesTo known.len-n.result (drop k known.if-match_len-ge4.out)
+                      (take known.if-match_len-ge4.lit_start inp) =
+                    λ r.
+                      ap (λ d. Rattle.endgate_formats.specs.snappy_decode_stream d (drop k known.if-match_len-ge4.out ++ r) []) n_eq
+                      ∙ ap (λ b. Rattle.endgate_formats.specs.snappy_decode_stream (length inp) (b ++ r) []) body_cp_eq
+                      ∙ step_cp r
+                      ∙ sym (ap (λ d. Rattle.endgate_formats.specs.snappy_decode_stream d r (take (known.lz_loop.pos + mlen) inp)) n_eq)
+                      ∙ sym (ap (λ m. Rattle.endgate_formats.specs.snappy_decode_stream known.len-n.result r (take m inp)) ls_eq) in
+                grind only (tbl_len, p1, p2, p3, p4, d_final)
+          ]
+    ]
+
+pub snappy-snappy_compress_append-returns {𝓁} : snappy-snappy_compress_append-returns-goal {𝓁}
+snappy-snappy_compress_append-returns known =
+    let inp = known.args.input.now in
+    let pfx = known.args.out.old in
+    let k = length pfx in
+    let n_eq : known.len-n.result ≡ length inp = known.len-n.ensures.value in
+    let out_fin = known.args.out.new in
+    let body = drop k out_fin in
+    let out_eq : out_fin ≡ pfx ++ body =
+        elim known.if-n-ge4.branch [
+          | inl bge4 ↦
+              let inv = bge4.lz_loop.invariant in
+              elim bge4.if-lit_start-n.branch [
+                | inl tlt ↦
+                    let eq_o : out_fin ≡ bge4.lz_loop.out ++ Rattle.endgate_formats.specs.encode_literal tlt.split_at-tail_lit.result.1.now =
+                        grind only (tlt.emit_literal-then-lit_start-n.ensures.value) in
+                    let len_o : k ≤ length out_fin = grind (default_tactic, inv, eq_o) in
+                    let tk_o : take k out_fin ≡ pfx =
+                        ap (take k) eq_o ∙ take_append_ge k bge4.lz_loop.out _ inv.3 ∙ inv.4 in
+                    sym (split_take_drop k out_fin len_o) ∙ ap (λ x. x ++ body) tk_o
+                | inr tge ↦
+                    let eq_o : out_fin ≡ bge4.lz_loop.out = grind only (tge.end-out) in
+                    let len_o : k ≤ length out_fin = grind only (inv, eq_o) in
+                    let tk_o : take k out_fin ≡ pfx = ap (take k) eq_o ∙ inv.4 in
+                    sym (split_take_drop k out_fin len_o) ∙ ap (λ x. x ++ body) tk_o
+              ]
+          | inr blt4 ↦
+              elim blt4.if-n-gt0.branch [
+                | inl bgt0 ↦
+                    let eq_o : out_fin ≡ pfx ++ Rattle.endgate_formats.specs.encode_literal inp =
+                        grind only (bgt0.emit_literal-then-n-gt0.ensures.value) in
+                    let len_o : k ≤ length out_fin = grind (default_tactic, eq_o) in
+                    let tk_o : take k out_fin ≡ pfx =
+                        ap (take k) eq_o ∙ take_append_ge k pfx _ omega ∙ take-length pfx in
+                    sym (split_take_drop k out_fin len_o) ∙ ap (λ x. x ++ body) tk_o
+                | inr ble0 ↦
+                    let eq_o : out_fin ≡ pfx = grind only (ble0.end-out) in
+                    let dr_o : body ≡ [] = ap (drop k) eq_o ∙ drop_of_length-le pfx omega in
+                    eq_o ∙ sym (list_append_nil pfx) ∙ sym (ap (λ x. pfx ++ x) dr_o)
+              ]
+        ] in
+    let dec_all : SnappyDecodesTo (length inp) body inp =
+        elim known.if-n-ge4.branch [
+          | inl bge4 ↦
+              let inv = bge4.lz_loop.invariant in
+              let dec_inv : SnappyDecodesTo (length inp) (drop k bge4.lz_loop.out) (take bge4.lz_loop.lit_start inp) =
+                  grind only (inv, n_eq) in
+              elim bge4.if-lit_start-n.branch [
+                | inl tlt ↦
+                    let step_tail =
+                        snappy_append_tail_literal inp (drop k bge4.lz_loop.out) bge4.lz_loop.lit_start
+                          known.requires (omega (tlt.if-lit_start-n.is, n_eq)) dec_inv in
+                    let eq_o : out_fin
+                        ≡ bge4.lz_loop.out
+                          ++ Rattle.endgate_formats.specs.encode_literal
+                              (RattleGenerated.Prelude.drop bge4.lz_loop.lit_start inp) =
+                        grind only (
+                          tlt.emit_literal-then-lit_start-n.ensures.value,
+                          tlt.split_at-tail_lit.ensures.rest) in
+                    let beq :
+                        body
+                        ≡ drop k bge4.lz_loop.out
+                          ++ Rattle.endgate_formats.specs.encode_literal
+                              (RattleGenerated.Prelude.drop bge4.lz_loop.lit_start inp) =
+                        ap (drop k) eq_o ∙ drop_append_ge k bge4.lz_loop.out _ inv.3 in
+                    λ r. ap (λ b. Rattle.endgate_formats.specs.snappy_decode_stream (length inp) (b ++ r) []) beq ∙ step_tail r
+                | inr tge ↦
+                    let eq_ls : bge4.lz_loop.lit_start ≡ length inp = omega (inv, tge.if-lit_start-n.is, n_eq) in
+                    let tk_full : take bge4.lz_loop.lit_start inp ≡ inp =
+                        ap (λ m. take m inp) eq_ls ∙ take-length inp in
+                    let beq : body ≡ drop k bge4.lz_loop.out =
+                        ap (drop k) (grind only (tge.end-out)) in
+                    λ r. ap (λ b. Rattle.endgate_formats.specs.snappy_decode_stream (length inp) (b ++ r) []) beq
+                      ∙ dec_inv r
+                      ∙ ap (Rattle.endgate_formats.specs.snappy_decode_stream (length inp) r) tk_full
+              ]
+          | inr blt4 ↦
+              elim blt4.if-n-gt0.branch [
+                | inl bgt0 ↦
+                    let step_one = snappy_single_literal inp (omega (bgt0.if-n-gt0.is, n_eq)) known.requires in
+                    let eq_o : out_fin ≡ pfx ++ Rattle.endgate_formats.specs.encode_literal inp =
+                        grind only (bgt0.emit_literal-then-n-gt0.ensures.value) in
+                    let beq : body ≡ Rattle.endgate_formats.specs.encode_literal inp =
+                        ap (drop k) eq_o ∙ drop_append_ge k pfx _ omega ∙ ap (λ x. x ++ Rattle.endgate_formats.specs.encode_literal inp) (drop_of_length-le pfx omega) in
+                    λ r. ap (λ b. Rattle.endgate_formats.specs.snappy_decode_stream (length inp) (b ++ r) []) beq ∙ step_one r
+                | inr ble0 ↦
+                    let nil_inp : inp ≡ [] = is_nil inp (omega (ble0.if-n-gt0.is, n_eq)) in
+                    let beq : body ≡ [] =
+                        ap (drop k) (grind only (ble0.end-out)) ∙ drop_of_length-le pfx omega in
+                    λ r.
+                      ap (λ b. Rattle.endgate_formats.specs.snappy_decode_stream (length inp) (b ++ r) []) beq
+                      ∙ ap (λ x. Rattle.endgate_formats.specs.snappy_decode_stream (length x) ([] ++ r) []) nil_inp
+                      ∙ snappy_empty_decodes 0 r
+                      ∙ sym (ap (λ x. Rattle.endgate_formats.specs.snappy_decode_stream (length x) r x) nil_inp)
+              ]
+        ] in
+    (body, out_eq, dec_all)
+
+pub snappy-snappy_compress-returns {𝓁} : snappy-snappy_compress-returns-goal {𝓁}
+snappy-snappy_compress-returns known =
+    let inp = known.args.input.now in
+    let body = known.snappy_compress_append.ensures.value.0 in
+    let dec = known.snappy_compress_append.ensures.value.2 in
+    let res_eq :
+        known.borrow-snappy_compress_append.new
+        ≡ Rattle.endgate_formats.specs.encode_uvarint32 (length inp) ++ body =
+        grind (
+          default_tactic,
+          known.snappy_compress_append.ensures.value,
+          known.write_uvarint32.ensures.value,
+          known.with_capacity-out.ensures.value,
+          known.len-n.ensures.value) in
+    ap snappy_decode res_eq ∙ snappy_finish inp body known.requires dec
+
+pub snappy-snappy_compress_framed-returns {𝓁} : snappy-snappy_compress_framed-returns-goal {𝓁}
+snappy-snappy_compress_framed-returns known =
+    let inp = known.args.input.now in
+    let body = known.snappy_compress_append.ensures.value.0 in
+    let dec = known.snappy_compress_append.ensures.value.2 in
+    let c = Rattle.endgate_formats.specs.encode_uvarint32 (length inp) ++ body in
+    let res_eq : known.borrow-snappy_compress_append.new ≡ known.args.header ∷ c =
+        grind (
+          default_tactic,
+          known.snappy_compress_append.ensures.value,
+          known.write_uvarint32.ensures.value,
+          known.push.ensures.value,
+          known.with_capacity-out.ensures.value,
+          known.len-n.ensures.value) in
+    (c, res_eq, snappy_finish inp body known.requires dec)
+
+of_le_u32_rt : (x : ℕ) → x < 2 ^ 32 → of_little_endian (little_endian 4 x) ≡ x
+of_le_u32_rt _ h = omega only h
+
+parse_levels_fuel_step_none : (fuel : ℕ) (rest : List ℕ) (lv : LevelsType)
+    → specs.find_byte_in rest 44 0 ≡ None
+    → parse_levels_fuel fuel rest lv ≡ specs.apply_level_item rest lv
+unfolding parse_levels_fuel
+parse_levels_fuel_step_none zero _ _ _ = refl
+parse_levels_fuel_step_none (suc _) _ _ h = grind only h
+
+parse_levels_fuel_step_some : (k : ℕ) (rest : List ℕ) (lv : LevelsType) (idx : ℕ)
+    → specs.find_byte_in rest 44 0 ≡ Some idx
+    → parse_levels_fuel (suc k) rest lv
+      ≡ parse_levels_fuel k (drop (idx + 1) rest) (specs.apply_level_item (take idx rest) lv)
+unfolding parse_levels_fuel
+parse_levels_fuel_step_some _ _ _ _ h = grind only h
+
+parse_levels_fuel_irrel : (a b : ℕ) (rest : List ℕ) (lv : LevelsType)
+    → length rest ≤ a
+    → length rest ≤ b
+    → parse_levels_fuel a rest lv ≡ parse_levels_fuel b rest lv
+unfolding parse_levels_fuel
+parse_levels_fuel_irrel zero zero _ _ _ _ = refl
+parse_levels_fuel_irrel zero (suc _) rest lv ha _ =
+    let nil_r : rest ≡ [] = is_nil rest (omega only ha) in
+    grind only nil_r
+parse_levels_fuel_irrel (suc _) zero rest lv _ hb =
+    let nil_r : rest ≡ [] = is_nil rest (omega only hb) in
+    grind only nil_r
+parse_levels_fuel_irrel (suc a) (suc b) rest lv ha hb =
+    elim (specs.find_byte_in rest 44 0) as (λ o. specs.find_byte_in rest 44 0 ≡ o → parse_levels_fuel (suc a) rest lv ≡ parse_levels_fuel (suc b) rest lv) [
+      | None ↦ λ h. grind only h
+      | Some idx ↦ λ h.
+          let len_drop : length (drop (idx + 1) rest) ≤ a = grind (lengths, ha) in
+          let len_drop_b : length (drop (idx + 1) rest) ≤ b = grind (lengths, hb) in
+          let ih = parse_levels_fuel_irrel a b (drop (idx + 1) rest) (specs.apply_level_item (take idx rest) lv) len_drop len_drop_b in
+          grind only (h, ih)
+    ] refl
+
+pub gzip-find_zero_in-returns-then-bytes-eq0-clause-exact {𝓁} :
+    gzip-find_zero_in-returns-then-bytes-eq0-clause-exact-goal {𝓁}
+gzip-find_zero_in-returns-then-bytes-eq0-clause-exact known =
+    let step : known.args.end - known.nul_scan.i ≡ suc (known.args.end - (known.nul_scan.i + 1)) =
+        omega only known.nul_scan-test.is in
+    let h = ap (specs.find_zero_rem known.args.bytes.now known.nul_scan.i) step in
+    grind (default_tactic, h)
+
+pub gzip-find_zero_in-nul_scan-preserved {𝓁} : gzip-find_zero_in-nul_scan-preserved-goal {𝓁}
+gzip-find_zero_in-nul_scan-preserved known =
+    let step : known.args.end - known.nul_scan.i ≡ suc (known.args.end - (known.nul_scan.i + 1)) =
+        omega only known.nul_scan-test.is in
+    let h = ap (specs.find_zero_rem known.args.bytes.now known.nul_scan.i) step in
+    grind (default_tactic, h)
+
+pub gzip-gzip_roundtrip-returns {𝓁} : gzip-gzip_roundtrip-returns-goal {𝓁}
+gzip-gzip_roundtrip-returns known =
+    let plain = known.args.data.now in
+    let gz = known.gzip_compress-gz.result in
+    let body = known.gzip_compress-gz.ensures.value.0 in
+    let defl = known.gzip_compress-gz.ensures.value.1 in
+    let crc_lt = known.gzip_compress-gz.ensures.value.2 in
+    let gz_eq = known.gzip_compress-gz.ensures.value.3 in
+    let crc = Rattle.endgate_formats.specs.Crc32.crc32_ieee plain in
+    let sz = length plain % 2 ^ 32 in
+    let hdr_ok : specs.gzip_header_end gz ≡ Ok 10 = grind (default_tactic, gz_eq) in
+    let body_eq : take (length gz - 8 - 10) (drop 10 gz) ≡ body =
+        ext_get_or 0 _ _ (grind (default_tactic, gz_eq)) λ i p. grind (default_tactic, gz_eq) in
+    let crc_bytes_eq :
+        [ get_or gz (length gz - 8) 0, get_or gz (length gz - 8 + 1) 0,
+          get_or gz (length gz - 8 + 2) 0, get_or gz (length gz - 8 + 3) 0 ]
+        ≡ little_endian 4 crc =
+        ext_get_or 0 _ _ (grind (default_tactic, gz_eq)) λ i p. grind (default_tactic, gz_eq) in
+    let sz_bytes_eq :
+        [ get_or gz (length gz - 8 + 4) 0, get_or gz (length gz - 8 + 5) 0,
+          get_or gz (length gz - 8 + 6) 0, get_or gz (length gz - 8 + 7) 0 ]
+        ≡ little_endian 4 sz =
+        ext_get_or 0 _ _ (grind (default_tactic, gz_eq)) λ i p. grind (default_tactic, gz_eq) in
+    let sz_lt : sz < 2 ^ 32 = omega in
+    let crc_rt = ap of_little_endian crc_bytes_eq ∙ of_le_u32_rt crc crc_lt in
+    let sz_rt = ap of_little_endian sz_bytes_eq ∙ of_le_u32_rt sz sz_lt in
+    let inf_ok = deflate_stream_inflates plain body defl in
+    let full_ok = deflate_stream_full plain body defl in
+    let dec = subst
+        (λ s. specs.GzipDecompressSpec s known.args.max_decompressed known.gzip_decompress.result)
+        known.as_slice.ensures.value
+        known.gzip_decompress.ensures.value in
+    elim known.gzip_decompress.result as (λ r. known.gzip_decompress.result ≡ r → r ≡ Ok plain) [
+      | Ok out ↦ λ hr.
+          let dec_ok : specs.GzipDecompressSpec gz known.args.max_decompressed (Ok out) =
+              subst (specs.GzipDecompressSpec gz known.args.max_decompressed) hr dec in
+          let out_inf : Rattle.format.specs.Deflate.inflate body ≡ Some (out, []) =
+              grind only (hdr_ok, body_eq, dec_ok) in
+          grind only (out_inf, inf_ok)
+      | Err e ↦ λ hr.
+          elim e as (λ err. known.gzip_decompress.result ≡ Err err → Err err ≡ Ok plain) [
+            | GzipError.TooLarge ↦ λ he.
+                let too_big : (all : List ℕ × List ℕ) → Rattle.format.specs.Deflate.inflate body ≡ Some all → known.args.max_decompressed < length all.0 =
+                    grind only (he, hdr_ok, body_eq, dec) in
+                let gt = too_big (plain, []) inf_ok in
+                absurd (omega only (known.requires.0, gt))
+            | GzipError.CorruptStream ↦ λ he. absurd (grind only (he, hdr_ok, body_eq, full_ok, dec))
+            | GzipError.CrcMismatch ↦ λ he. absurd (grind only (he, hdr_ok, body_eq, inf_ok, crc_rt, dec))
+            | GzipError.SizeMismatch ↦ λ he. absurd (grind only (he, hdr_ok, body_eq, inf_ok, sz_rt, dec))
+            | GzipError.Truncated ↦ λ he. absurd (grind only (he, hdr_ok, dec))
+            | GzipError.BadHeader ↦ λ he. absurd (grind only (he, hdr_ok, dec))
+            | GzipError.UnsupportedCompression ↦ λ he. absurd (grind only (he, hdr_ok, dec))
+            | GzipError.UnsupportedFlags ↦ λ he. absurd (grind only (he, hdr_ok, dec))
+          ] hr
+    ] refl
+
+pub levels-trim_ascii_str-trim_l-init {𝓁} : levels-trim_ascii_str-trim_l-init-goal {𝓁}
+levels-trim_ascii_str-trim_l-init known =
+    let b0 : IsBoundary known.args.s.now 0 =
+        between [] known.args.s.now known.is_char_boundary.ensures.is_utf8 in
+    grind (default_tactic, b0)
+
+pub levels-trim_ascii_str-trim_l-preserved {𝓁} : levels-trim_ascii_str-trim_l-preserved-goal {𝓁}
+levels-trim_ascii_str-trim_l-preserved known =
+    let step : known.len-len.result - known.trim_l.start ≡ suc (known.len-len.result - (known.trim_l.start + 1)) =
+        omega only known.if-start-len.is in
+    let h = ap (specs.trim_left_idx known.args.s.now known.trim_l.start) step in
+    let b_next = after_ascii known.args.s.now known.trim_l.start known.element-bytes.value
+        known.is_char_boundary.ensures.is_utf8
+        (grind only (known.as_bytes-bytes.ensures.same, known.element-bytes.is))
+        (grind default_tactic) in
+    grind (default_tactic, h, b_next)
+
+pub levels-trim_ascii_str-trim_r-init {𝓁} : levels-trim_ascii_str-trim_r-init-goal {𝓁}
+levels-trim_ascii_str-trim_r-init known =
+    let drop_nil : drop known.len-len.result known.args.s.now ≡ [] =
+        is_nil (drop known.len-len.result known.args.s.now) (grind default_tactic) in
+    let b_end : IsBoundary known.args.s.now known.len-len.result =
+        before_suffix known.args.s.now known.len-len.result (grind default_tactic) (grind only drop_nil) in
+    grind (default_tactic, b_end)
+
+pub levels-trim_ascii_str-trim_r-preserved {𝓁} : levels-trim_ascii_str-trim_r-preserved-goal {𝓁}
+levels-trim_ascii_str-trim_r-preserved known =
+    let step : known.trim_r.end - known.trim_l.start ≡ suc (known.trim_r.end - 1 - known.trim_l.start) =
+        omega only known.if-end-start.is in
+    let h = ap (specs.trim_right_idx known.args.s.now known.trim_l.start) step in
+    let b_prev = before_ascii known.args.s.now (known.trim_r.end - 1) known.element-bytes.value
+        (grind only (known.as_bytes-bytes.ensures.same, known.element-bytes.is))
+        (grind default_tactic) in
+    grind (default_tactic, h, b_prev)
+
+pub levels-trim_ascii_str-split_at-trimmed-allowed {𝓁} :
+    levels-trim_ascii_str-split_at-trimmed-allowed-goal {𝓁}
+levels-trim_ascii_str-split_at-trimmed-allowed known not_b =
+    let b = boundary_in_front known.args.s.now known.trim_l.start known.trim_r.end
+        (known.trim_r.invariant.0, known.trim_l.invariant.1, known.trim_r.invariant.2) in
+    absurd (not_b (grind only (known.split_at-prefix.ensures.front, b)))
+
+pub levels-trim_ascii_str-returns {𝓁} : levels-trim_ascii_str-returns-goal {𝓁}
+levels-trim_ascii_str-returns known =
+    let s = known.args.s.now in
+    let n = known.len-len.result in
+    let st = known.trim_l.start in
+    let en = known.trim_r.end in
+    let st_eq : specs.trim_left_idx s 0 (length s) ≡ st =
+        elim known.not-then-start-len.branch [
+          | inl w ↦ grind (default_tactic, w.if-start-len.is)
+          | inr w ↦
+              let step : n - st ≡ suc (n - (st + 1)) = omega only w.if-start-len.is in
+              let h = ap (specs.trim_left_idx s st) step in
+              grind (default_tactic, h, w.if-start-len.is, w.element-bytes.is, w.is_ascii_ws.ensures.value, w.if-is_ascii_ws.is)
+        ] in
+    let en_eq : specs.trim_right_idx s st (length s - st) ≡ en =
+        elim known.not-then-end-start.branch [
+          | inl w ↦ grind (default_tactic, w.if-end-start.is)
+          | inr w ↦
+              let step : en - st ≡ suc (en - 1 - st) = omega only w.if-end-start.is in
+              let h = ap (specs.trim_right_idx s st) step in
+              grind (default_tactic, h, w.if-end-start.is, w.element-bytes.is, w.is_ascii_ws-then-end-start.ensures.value, w.if-is_ascii_ws-then-end-start.is)
+        ] in
+    grind only (st_eq, en_eq, known.split_at-prefix.ensures.front, known.split_at-trimmed.ensures.rest)
+
+pub levels-find_byte_from-returns-then-bytes-target-clause-exact {𝓁} :
+    levels-find_byte_from-returns-then-bytes-target-clause-exact-goal {𝓁}
+levels-find_byte_from-returns-then-bytes-target-clause-exact known =
+    let n = length known.args.bytes.now in
+    let i = known.find_b.i in
+    let step : n - i ≡ suc (n - (i + 1)) = grind default_tactic in
+    let h = ap (specs.find_byte_rem known.args.bytes.now known.args.target i) step in
+    grind (default_tactic, h)
+
+pub levels-find_byte_from-find_b-preserved {𝓁} : levels-find_byte_from-find_b-preserved-goal {𝓁}
+levels-find_byte_from-find_b-preserved known =
+    let n = length known.args.bytes.now in
+    let i = known.find_b.i in
+    let step : n - i ≡ suc (n - (i + 1)) = grind default_tactic in
+    let h = ap (specs.find_byte_rem known.args.bytes.now known.args.target i) step in
+    grind (default_tactic, h)
+
+pub levels-contains_double_colon-returns-then-bytes-eq58 {𝓁} :
+    levels-contains_double_colon-returns-then-bytes-eq58-goal {𝓁}
+levels-contains_double_colon-returns-then-bytes-eq58 known =
+    let step : known.limit.result - known.dc_scan.i ≡ suc (known.limit.result - (known.dc_scan.i + 1)) =
+        omega only known.dc_scan-test.is in
+    let h = ap (specs.has_double_colon_from known.args.bytes.now known.dc_scan.i) step in
+    grind (default_tactic, h)
+
+pub levels-contains_double_colon-dc_scan-preserved {𝓁} :
+    levels-contains_double_colon-dc_scan-preserved-goal {𝓁}
+levels-contains_double_colon-dc_scan-preserved known =
+    let step : known.limit.result - known.dc_scan.i ≡ suc (known.limit.result - (known.dc_scan.i + 1)) =
+        omega only known.dc_scan-test.is in
+    let h = ap (specs.has_double_colon_from known.args.bytes.now known.dc_scan.i) step in
+    grind (default_tactic, h)
+
+pub levels-impl-Levels-parse-parse_items-preserved {𝓁} :
+    levels-impl-Levels-parse-parse_items-preserved-goal {𝓁}
+levels-impl-Levels-parse-parse_items-preserved known =
+    let r = known.parse_items.rest.now in
+    let idx = known.in-Some.field-0 in
+    let len_pos : length r ≡ suc (length r - 1) = grind default_tactic in
+    let st = parse_levels_fuel_step_some (length r - 1) r known.parse_items.levels idx (grind default_tactic) in
+    let ir = parse_levels_fuel_irrel (length r - 1) (length (drop (idx + 1) r)) (drop (idx + 1) r)
+        (specs.apply_level_item (take idx r) known.parse_items.levels)
+        (grind default_tactic) omega in
+    grind (default_tactic, len_pos, st, ir)
+
+pub levels-impl-Levels-parse-returns {𝓁} : levels-impl-Levels-parse-returns-goal {𝓁}
+levels-impl-Levels-parse-returns known =
+    let st = parse_levels_fuel_step_none (length known.parse_items.rest.now) known.parse_items.rest.now
+        known.parse_items.levels (grind default_tactic) in
+    grind (default_tactic, st)

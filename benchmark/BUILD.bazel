@@ -1,0 +1,86 @@
+load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
+
+LINUX_AMD64 = [
+    "@platforms//os:linux",
+    "@platforms//cpu:x86_64",
+]
+
+BENCH_DATA = glob(["harness/*.go"]) + [
+    "harness/go.mod",
+    "harness/go.sum",
+    "baselines/manifest.json",
+    "baselines/patches/beacon-proxy-offline.patch",
+    "baselines/patches/endgate-cpp-proto-2259.patch",
+    "scripts/prepare_baselines.sh",
+    "//crates/endgate_bin:endgate.o3",
+]
+
+sh_binary(
+    name = "bench",
+    srcs = ["scripts/run.sh"],
+    data = BENCH_DATA,
+    tags = ["manual"],
+    target_compatible_with = LINUX_AMD64,
+    visibility = ["//visibility:public"],
+)
+
+sh_binary(
+    name = "endgate",
+    srcs = ["scripts/run.sh"],
+    args = ["-target", "endgate-rattle"],
+    data = BENCH_DATA,
+    tags = ["manual"],
+    target_compatible_with = LINUX_AMD64,
+    visibility = ["//visibility:public"],
+)
+
+sh_binary(
+    name = "endgate_cpp",
+    srcs = ["scripts/run.sh"],
+    args = ["-target", "endgate-cpp"],
+    data = BENCH_DATA,
+    tags = ["manual"],
+    target_compatible_with = LINUX_AMD64,
+    visibility = ["//visibility:public"],
+)
+
+sh_binary(
+    name = "waterdogpe",
+    srcs = ["scripts/run.sh"],
+    args = ["-target", "waterdogpe"],
+    data = BENCH_DATA,
+    tags = ["manual"],
+    target_compatible_with = LINUX_AMD64,
+    visibility = ["//visibility:public"],
+)
+
+sh_binary(
+    name = "beacon",
+    srcs = ["scripts/run.sh"],
+    args = ["-target", "beacon-proxy"],
+    data = BENCH_DATA,
+    tags = ["manual"],
+    target_compatible_with = LINUX_AMD64,
+    visibility = ["//visibility:public"],
+)
+
+sh_binary(
+    name = "prepare_baselines",
+    srcs = ["scripts/prepare_baselines.sh"],
+    data = [
+        "baselines/manifest.json",
+        "baselines/patches/beacon-proxy-offline.patch",
+        "baselines/patches/endgate-cpp-proto-2259.patch",
+    ],
+    tags = ["manual"],
+    target_compatible_with = LINUX_AMD64,
+    visibility = ["//visibility:public"],
+)
+
+sh_binary(
+    name = "plot",
+    srcs = ["scripts/plot.py"],
+    tags = ["manual"],
+    target_compatible_with = LINUX_AMD64,
+    visibility = ["//visibility:public"],
+)

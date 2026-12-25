@@ -1,0 +1,47 @@
+use endgate_protocol_gen::ID_MASK;
+use endgate_wire::{Bytes, Writer, read_uvarint32_at};
+
+pub const PLUGIN_MESSAGE_PACKET_ID: u32 = 1023;
+pub const PLUGIN_REGISTER_CHANNEL: &str = "endgate:register";
+pub const MAX_PLUGIN_CHANNEL_LEN: usize = 256;
+pub const MAX_PLUGIN_DATA_LEN: usize = 2 * 1024 * 1024;
+
+pub fn encode_plugin_message_frame(channel: &str, data: &[u8]) -> Bytes {
+    let ch = channel.as_bytes();
+    let mut w = Writer::with_capacity(ch.len().saturating_add(data.len()).saturating_add(10));
+    w.uvarint32(PLUGIN_MESSAGE_PACKET_ID);
+    w.str_raw(ch);
+    let mut out = w.into_bytes().into_vec();
+    out.extend_from_copies(data);
+    Bytes::from_vec(out)
+}
+
+pub fn decode_plugin_message_frame(frame: &[u8]) -> Option<(String, Vec<u8>)> {
+    let Ok((header, off0)) = read_uvarint32_at(frame, 0) else {
+        return None;
+    };
+    if (header & ID_MASK) != PLUGIN_MESSAGE_PACKET_ID {
+        return None;
+    }
+    let Ok((ch_len_u32, off1)) = read_uvarint32_at(frame, off0) else {
+        return None;
+    };
+    let ch_len = ch_len_u32 as usize;
+    if ch_len == 0 || ch_len > MAX_PLUGIN_CHANNEL_LEN {
+        return None;
+    }
+    if ch_len > frame.len() - off1 {
+        return None;
+    }
+    let ch_end = off1 + ch_len;
+    let Ok(ch_str) = core::str::from_utf8(&frame[off1..ch_end]) else {
+        return None;
+    };
+    let data_len = frame.len() - ch_end;
+    if data_len > MAX_PLUGIN_DATA_LEN {
+        return None;
+    }
+    let mut data = Vec::with_capacity(data_len);
+    data.extend_from_copies(&frame[ch_end..frame.len()]);
+    Some((String::from(ch_str), data))
+}

@@ -1,0 +1,141 @@
+#![targets("x86_64-linux")]
+#![total]
+
+pub mod auth;
+pub mod frame;
+pub mod msg;
+
+pub const EGCP_VERSION: u8 = 1;
+pub const FRAME_HEADER_LEN: usize = 16;
+pub const MAX_FRAME_PAYLOAD: usize = 4 * 1024 * 1024;
+pub const MAX_PLUGIN_MESSAGE_PAYLOAD: usize = 2 * 1024 * 1024;
+
+pub const FLAG_COMPRESSED: u8 = 0x01;
+pub const FLAG_ERROR: u8 = 0x02;
+
+pub const AUTH_METHOD_HMAC_SHA256: u8 = 1;
+pub const AUTH_METHOD_ECDSA_P384: u8 = 2;
+pub const AUTH_METHOD_LOCAL_PEER: u8 = 3;
+
+pub const ROLE_MANAGED_HOST: u8 = 1;
+pub const ROLE_EXTERNAL_PLUGIN: u8 = 2;
+
+pub const POST_ORDER_FIRST: u8 = 0;
+pub const POST_ORDER_EARLY: u8 = 1;
+pub const POST_ORDER_NORMAL: u8 = 2;
+pub const POST_ORDER_LATE: u8 = 3;
+pub const POST_ORDER_LAST: u8 = 4;
+
+pub const HOOK_PROXY_INIT: u64 = 1u64 << 0;
+pub const HOOK_PROXY_SHUTDOWN: u64 = 1u64 << 1;
+pub const HOOK_PROXY_RELOAD: u64 = 1u64 << 2;
+pub const HOOK_LISTENER_BOUND: u64 = 1u64 << 3;
+pub const HOOK_LISTENER_CLOSE: u64 = 1u64 << 4;
+pub const HOOK_SERVER_REGISTERED: u64 = 1u64 << 5;
+pub const HOOK_SERVER_UNREGISTERED: u64 = 1u64 << 6;
+pub const HOOK_PROXY_PING: u64 = 1u64 << 7;
+pub const HOOK_CONNECTION_HANDSHAKE: u64 = 1u64 << 8;
+pub const HOOK_PRE_LOGIN: u64 = 1u64 << 9;
+pub const HOOK_GAME_PROFILE_REQUEST: u64 = 1u64 << 10;
+pub const HOOK_PERMISSIONS_SETUP: u64 = 1u64 << 11;
+pub const HOOK_LOGIN: u64 = 1u64 << 12;
+pub const HOOK_POST_LOGIN: u64 = 1u64 << 13;
+pub const HOOK_DISCONNECT: u64 = 1u64 << 14;
+pub const HOOK_PLAYER_CHOOSE_INITIAL_SERVER: u64 = 1u64 << 15;
+pub const HOOK_SERVER_PRE_CONNECT: u64 = 1u64 << 16;
+pub const HOOK_SERVER_CONNECTED: u64 = 1u64 << 17;
+pub const HOOK_SERVER_POST_CONNECT: u64 = 1u64 << 18;
+pub const HOOK_KICKED_FROM_SERVER: u64 = 1u64 << 19;
+pub const HOOK_COMMAND_EXECUTE: u64 = 1u64 << 20;
+pub const HOOK_PLUGIN_MESSAGE: u64 = 1u64 << 21;
+pub const HOOK_PLAYER_CHAT: u64 = 1u64 << 22;
+pub const HOOK_PLAYER_SETTINGS_CHANGED: u64 = 1u64 << 23;
+pub const HOOK_PLAYER_TRANSFER: u64 = 1u64 << 24;
+pub const HOOK_PLAYER_RESOURCE_PACKS: u64 = 1u64 << 25;
+pub const HOOK_SERVER_SWITCH_INCOMPATIBLE: u64 = 1u64 << 26;
+
+pub const HOOK_POST_AUTH_MASK: u64 = HOOK_GAME_PROFILE_REQUEST
+    | HOOK_PERMISSIONS_SETUP
+    | HOOK_LOGIN
+    | HOOK_PLAYER_CHOOSE_INITIAL_SERVER;
+
+pub const INCOMPAT_RESOURCE_PACKS: u8 = 1u8 << 0;
+pub const INCOMPAT_EXPERIMENTS: u8 = 1u8 << 1;
+pub const INCOMPAT_BLOCKS: u8 = 1u8 << 2;
+pub const INCOMPAT_BLOCK_BREAKING: u8 = 1u8 << 3;
+pub const INCOMPAT_REGISTRIES: u8 = 1u8 << 4;
+
+pub const MSG_SERVER_HELLO: u16 = 0x0001;
+pub const MSG_CLIENT_AUTH: u16 = 0x0002;
+pub const MSG_AUTH_OK: u16 = 0x0003;
+pub const MSG_AUTH_ERR: u16 = 0x0004;
+pub const MSG_PING: u16 = 0x0005;
+pub const MSG_PONG: u16 = 0x0006;
+pub const MSG_GOODBYE: u16 = 0x0007;
+
+pub const MSG_PLUGIN_REGISTER: u16 = 0x0100;
+pub const MSG_PLUGIN_UNREGISTER: u16 = 0x0101;
+pub const MSG_SUBSCRIBE_EVENTS: u16 = 0x0102;
+pub const MSG_REGISTER_COMMAND: u16 = 0x0103;
+pub const MSG_UNREGISTER_COMMAND: u16 = 0x0104;
+pub const MSG_REGISTER_CHANNELS: u16 = 0x0105;
+pub const MSG_UNREGISTER_CHANNELS: u16 = 0x0106;
+
+pub const MSG_DISPATCH_EVENT: u16 = 0x0200;
+pub const MSG_EVENT_DECISION: u16 = 0x0201;
+pub const MSG_NOTIFY_EVENT: u16 = 0x0202;
+pub const MSG_DISPATCH_PING: u16 = 0x0203;
+pub const MSG_PING_DECISION: u16 = 0x0204;
+pub const MSG_DISPATCH_COMMAND: u16 = 0x0205;
+pub const MSG_COMMAND_DECISION: u16 = 0x0206;
+pub const MSG_DISPATCH_PLUGIN_MESSAGE: u16 = 0x0207;
+pub const MSG_PLUGIN_MESSAGE_DECISION: u16 = 0x0208;
+pub const MSG_DISPATCH_SHUTDOWN: u16 = 0x0209;
+pub const MSG_SHUTDOWN_ACK: u16 = 0x020A;
+
+pub const MSG_RPC_GET_PROXY_INFO: u16 = 0x0300;
+pub const MSG_RPC_GET_ALL_PLAYERS: u16 = 0x0301;
+pub const MSG_RPC_GET_PLAYER: u16 = 0x0302;
+pub const MSG_RPC_GET_ALL_SERVERS: u16 = 0x0303;
+pub const MSG_RPC_GET_SERVER: u16 = 0x0304;
+pub const MSG_RPC_REGISTER_SERVER: u16 = 0x0305;
+pub const MSG_RPC_UNREGISTER_SERVER: u16 = 0x0306;
+pub const MSG_RPC_PING_SERVER: u16 = 0x0307;
+pub const MSG_RPC_PLAYER_SEND_MESSAGE: u16 = 0x0308;
+pub const MSG_RPC_PLAYER_SEND_TITLE: u16 = 0x0309;
+pub const MSG_RPC_PLAYER_SEND_ACTION_BAR: u16 = 0x030A;
+pub const MSG_RPC_PLAYER_DISCONNECT: u16 = 0x030B;
+pub const MSG_RPC_PLAYER_CONNECT_SERVER: u16 = 0x030C;
+pub const MSG_RPC_PLAYER_TRANSFER_HOST: u16 = 0x030D;
+pub const MSG_RPC_EXECUTE_COMMAND: u16 = 0x030E;
+pub const MSG_RPC_SEND_PLUGIN_MESSAGE: u16 = 0x030F;
+pub const MSG_RPC_BROADCAST_MESSAGE: u16 = 0x0310;
+pub const MSG_RPC_SHUTDOWN_PROXY: u16 = 0x0311;
+pub const MSG_RPC_GET_PLUGINS: u16 = 0x0312;
+pub const MSG_RPC_GET_PACKS: u16 = 0x0313;
+pub const MSG_RPC_RELOAD_PACKS: u16 = 0x0314;
+pub const MSG_RPC_PLAYER_RECONNECT: u16 = 0x0315;
+pub const MSG_RPC_RESPONSE: u16 = 0x033F;
+
+pub use auth::{
+    AuthState, ClientRole, build_client_auth_transcript, build_server_auth_transcript,
+    compute_client_hmac, compute_server_hmac, ct_eq_32, is_business_msg, verify_client_hmac,
+    verify_client_p384, verify_server_hmac,
+};
+pub use frame::{
+    Frame, FrameError, FrameHeader, FrameReader, decode_frame_header, encode_frame,
+    encode_frame_header,
+};
+pub use msg::{
+    AuthErrMsg, AuthOkMsg, BroadcastMessageReq, ClientAuthMsg, CommandDecisionMsg,
+    CommandOverloadMsg, CommandParamMsg, DispatchCommandMsg, DispatchEventMsg, DispatchPingMsg,
+    DispatchPluginMessageMsg, ErrorPayloadMsg, EventDecisionMsg, EventSubscriptionMsg,
+    ExecuteCommandReq, ExecuteCommandResp, NotifyEventMsg, PackCatalogResp, PackEntryMsg,
+    PingDecisionMsg, PingServerReq, PlayerConnectServerReq, PlayerConnectServerResp,
+    PlayerDisconnectReq, PlayerLookupReq, PlayerReconnectReq, PlayerSendActionBarReq,
+    PlayerSendMessageReq, PlayerSendTitleReq, PlayerSnapshotMsg, PlayerTransferHostReq,
+    PluginMessageDecisionMsg, PluginMetaMsg, ProxyInfoMsg, RegisterChannelsMsg,
+    RegisterCommandMsg, RegisterServerReq, SendPluginMessageReq, ServerHelloMsg, ServerPingMsg,
+    ServerSnapshotMsg, ShutdownProxyReq, SubscribeEventsMsg, UnregisterCommandMsg,
+    UnregisterServerReq,
+};

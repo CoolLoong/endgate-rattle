@@ -1,0 +1,60 @@
+use core::marker::Model;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tristate {
+    True,
+    False,
+    Undefined,
+}
+
+impl Model for Tristate {
+    ghost Value = { specs.TristateModel };
+    ghost True = { specs.TrueState };
+    ghost False = { specs.FalseState };
+    ghost Undefined = { specs.UndefinedState };
+}
+
+impl Tristate {
+    pub const fn as_boolean(self) -> bool
+        ensures { result ≡ specs.tristate_as_bool self }
+    {
+        match self {
+            Tristate::True => true,
+            Tristate::False => false,
+            Tristate::Undefined => false,
+        }
+    }
+
+    pub const fn from_bool(value: bool) -> Tristate
+        ensures exact { result ≡ specs.tristate_from_bool value }
+        ensures roundtrip { specs.tristate_as_bool result ≡ value }
+    {
+        if value {
+            Tristate::True
+        } else {
+            Tristate::False
+        }
+    }
+
+    pub const fn from_option(value: Option<bool>) -> Tristate
+        ensures exact { result ≡ specs.tristate_from_option value }
+        ensures roundtrip { specs.tristate_to_option result ≡ value }
+    {
+        match value {
+            Some(true) => Tristate::True,
+            Some(false) => Tristate::False,
+            None => Tristate::Undefined,
+        }
+    }
+
+    pub const fn to_option(self) -> Option<bool>
+        ensures exact { result ≡ specs.tristate_to_option self }
+        ensures roundtrip { specs.tristate_from_option result ≡ self }
+    {
+        match self {
+            Tristate::True => Some(true),
+            Tristate::False => Some(false),
+            Tristate::Undefined => None,
+        }
+    }
+}

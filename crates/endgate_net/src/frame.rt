@@ -1,0 +1,110 @@
+pub const MAX_PACKET: usize = 8 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameError {
+    TooManyFragments,
+    EmptyFrame,
+    OutOfSequence,
+    MessageTooLarge,
+}
+
+pub fn fragment_message(msg: &[u8], max_message: usize) -> Result<Vec<Vec<u8>>, FrameError> {
+    let chunk = if max_message > 1 { max_message - 1 } else { 1 };
+    let count = if msg.is_empty() {
+        1
+    } else {
+        (msg.len() - 1) / chunk + 1
+    };
+    if count > 256 {
+        return Err(FrameError::TooManyFragments);
+    }
+    let mut out: Vec<Vec<u8>> = Vec::with_capacity(count);
+    let mut idx: usize = 0;
+    let mut off: usize = 0;
+    'frag: while idx < count {
+        let remaining = (count - 1 - idx) as u8;
+        let rem_bytes = msg.len() - off;
+        let take = if rem_bytes < chunk { rem_bytes } else { chunk };
+        let mut frame = Vec::with_capacity(take + 1);
+        frame.push(remaining);
+        frame.extend_from_copies(&msg[off..off + take]);
+        out.push(frame);
+        off += take;
+        idx += 1;
+    }
+    Ok(out)
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct Reassembler {
+    buf: Vec<u8>,
+    remaining: Option<u8>,
+    ghost bounded: { length buf ≤ 8388608 },
+}
+
+impl Reassembler {
+    pub fn new() -> Reassembler {
+        Reassembler {
+            buf: Vec::new(),
+            remaining: None,
+        }
+    }
+
+    pub fn push(&mut self, frame: &[u8]) -> Result<Option<Vec<u8>>, FrameError>
+        ensures len { (m : _) → result ≡ Ok (Some m) → length m ≤ 8388608 }
+        ensures reset { (m : _) → result ≡ Ok (Some m) → (self.new.buf ≡ []) × (self.new.remaining ≡ None) }
+    {
+        if frame.is_empty() {
+            return Err(FrameError::EmptyFrame);
+        }
+        let rem = frame[0];
+        let payload = &frame[1..frame.len()];
+        if let Some(expected) = self.remaining {
+            if expected == 0 || expected - 1 != rem {
+                return Err(FrameError::OutOfSequence);
+            }
+        }
+        if self.buf.len() > MAX_PACKET || payload.len() > MAX_PACKET - self.buf.len() {
+            return Err(FrameError::MessageTooLarge);
+        }
+        self.buf.extend_from_copies(payload);
+        if rem > 0 {
+            self.remaining = Some(rem);
+            return Ok(None);
+        }
+        self.remaining = None;
+        let out = core::mem::take(&mut self.buf);
+        Ok(Some(out))
+    }
+
+    pub fn push_framed(&mut self, rem: u8, payload: Vec<u8>) -> Result<Option<Vec<u8>>, FrameError>
+        ensures len { (m : _) → result ≡ Ok (Some m) → length m ≤ 8388608 }
+        ensures reset { (m : _) → result ≡ Ok (Some m) → (self.new.buf ≡ []) × (self.new.remaining ≡ None) }
+    {
+        if let Some(expected) = self.remaining {
+            if expected == 0 || expected - 1 != rem {
+                return Err(FrameError::OutOfSequence);
+            }
+        }
+        if self.buf.len() > MAX_PACKET || payload.len() > MAX_PACKET - self.buf.len() {
+            return Err(FrameError::MessageTooLarge);
+        }
+        if self.buf.is_empty() && rem == 0 {
+            self.remaining = None;
+            return Ok(Some(payload));
+        }
+        if self.buf.is_empty() {
+            self.buf = payload;
+            self.remaining = Some(rem);
+            return Ok(None);
+        }
+        self.buf.extend_from_copies(payload.as_slice());
+        if rem > 0 {
+            self.remaining = Some(rem);
+            return Ok(None);
+        }
+        self.remaining = None;
+        let out = core::mem::take(&mut self.buf);
+        Ok(Some(out))
+    }
+}
