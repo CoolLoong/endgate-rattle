@@ -33,10 +33,12 @@ def _rattle_compiler_impl(rctx):
         res = rctx.execute([
             "sh",
             "-c",
-            "zstd -dc archive.tar.zst | tar -xOf - rattle-x86_64-linux/bin/rattle > rattle_bin && chmod +x rattle_bin && rm -f archive.tar.zst",
+            "zstd -dc archive.tar.zst | tar -xOf - \"$1\" > rattle_bin && chmod +x rattle_bin && rm -f archive.tar.zst",
+            "_",
+            rctx.attr.archive_member,
         ])
         if res.return_code != 0:
-            fail("failed to extract rattle binary from rattleup archive: %s" % res.stderr)
+            fail("failed to extract rattle binary from prebuilt rattle archive: %s" % res.stderr)
         if not _sha256_matches(rctx, rctx.path("rattle_bin"), rctx.attr.compiler_sha256):
             fail("extracted rattle binary sha256 mismatch; expected %s" % rctx.attr.compiler_sha256)
     rctx.file(
@@ -72,6 +74,7 @@ rattle_compiler = repository_rule(
     attrs = {
         "archive_url": attr.string(mandatory = True),
         "archive_sha256": attr.string(mandatory = True),
+        "archive_member": attr.string(default = "rattle"),
         "compiler_sha256": attr.string(mandatory = True),
     },
     environ = ["HOME", "RATTLE_HOME"],
