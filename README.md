@@ -2,9 +2,9 @@
 
 ![Minecraft Bedrock](https://img.shields.io/badge/Minecraft%20Bedrock-1.26.40--1.26.71-62B47A?style=flat-square)
 [![Language: Rattle](https://img.shields.io/badge/Language-Rattle-D97757?style=flat-square)](https://github.com/anthropics/rattle)
-[![CI & Tests](https://img.shields.io/github/actions/workflow/status/CoolLoong/endgate-rattle/ci.yml?branch=main&style=flat-square&label=CI%20%26%20Tests)](https://github.com/CoolLoong/endgate-rattle/actions/workflows/ci.yml)
+[![CI & Tests](https://img.shields.io/github/actions/workflow/status/CoolLoong/endgate-rattle/ci.yml?branch=rattle&style=flat-square&label=CI%20%26%20Tests)](https://github.com/CoolLoong/endgate-rattle/actions/workflows/ci.yml)
 ![Formal Verification](https://img.shields.io/badge/Verified-10%2F12%20crates%20%23!%5Btotal%5D%20%C2%B7%200%20axioms-099268?style=flat-square)
-[![License: AGPL-3.0-only](https://img.shields.io/badge/License-AGPL--3.0--only-3B82F6?style=flat-square)](https://www.gnu.org/licenses/agpl-3.0.en.html)
+[![License: AGPL-3.0-only](https://img.shields.io/badge/License-AGPL--3.0--only-3B82F6?style=flat-square)](LICENSE)
 
 > **Notice**: The [Rattle](https://github.com/anthropics/rattle) language, compiler, and standard library have not undergone an independent security audit. Even though this project is formally verified, overall security cannot be guaranteed, so running it directly in production is not recommended.
 
@@ -67,4 +67,4 @@ The release binary is output to `target/bazel-bin/crates/endgate_bin/endgate.o3`
 
 ## License
 
-This project is licensed under the [GNU Affero General Public License v3.0 only](https://www.gnu.org/licenses/agpl-3.0.en.html) (`AGPL-3.0-only`).
+This project is licensed under the [GNU Affero General Public License v3.0 only](LICENSE) (`AGPL-3.0-only`).

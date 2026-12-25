@@ -1,0 +1,75 @@
+name: Setup Rattle and Bazel Cache
+description: Restores split Rattle toolchain and Bazel disk caches and configures user.bazelrc
+
+outputs:
+  toolchain-cache-hit:
+    description: Whether the toolchain cache was an exact hit
+    value: ${{ steps.restore-toolchain.outputs.cache-hit }}
+  toolchain-cache-key:
+    description: Exact key for the toolchain cache
+    value: ${{ steps.keys.outputs.toolchain-key }}
+  disk-cache-hit:
+    description: Whether the Bazel disk cache was an exact hit
+    value: ${{ steps.restore-disk.outputs.cache-hit }}
+  disk-cache-key:
+    description: Exact key for the Bazel disk cache
+    value: ${{ steps.keys.outputs.disk-key }}
+
+runs:
+  using: composite
+  steps:
+    - name: Compute cache keys
+      id: keys
+      shell: bash
+      run: |
+        TOOLCHAIN_HASH="${{ hashFiles('.bazelversion', 'MODULE.bazel', 'MODULE.bazel.lock', 'bazel/rattle_compiler.bzl', 'bazel/rattle_ds.bzl') }}"
+        DISK_HASH="${{ hashFiles('.bazelversion', 'MODULE.bazel', 'MODULE.bazel.lock', 'bazel/rattle_compiler.bzl', 'bazel/rattle_ds.bzl', '.bazelrc') }}"
+        echo "toolchain-key=rattle-toolchain-v2-linux-x86_64-${TOOLCHAIN_HASH}" >> "$GITHUB_OUTPUT"
+        echo "disk-key=rattle-disk-v2-linux-x86_64-${DISK_HASH}" >> "$GITHUB_OUTPUT"
+
+    - name: Restore toolchain and download cache
+      id: restore-toolchain
+      uses: actions/cache/restore@v4
+      with:
+        path: |
+          ~/.cache/bazelisk
+          ~/.cache/bazelisk-bin
+          ~/.cache/bazel-repo
+          ~/.rattle/bin
+        key: ${{ steps.keys.outputs.toolchain-key }}
+        restore-keys: |
+          rattle-toolchain-v2-linux-x86_64-
+
+    - name: Restore Bazel disk cache
+      id: restore-disk
+      uses: actions/cache/restore@v4
+      with:
+        path: ~/.cache/rattle-bazel-disk-cache
+        key: ${{ steps.keys.outputs.disk-key }}
+        restore-keys: |
+          rattle-disk-v2-linux-x86_64-
+
+    - name: Ensure build dependencies and Bazelisk
+      shell: bash
+      run: |
+        if ! command -v objcopy >/dev/null || ! command -v gcc >/dev/null || ! command -v python3 >/dev/null || ! command -v zstd >/dev/null; then
+          sudo apt-get update -y -qq
+          sudo apt-get install -y -qq --no-install-recommends binutils build-essential python3 zstd
+        fi
+        mkdir -p "$HOME/.cache/bazelisk-bin"
+        if [ ! -x "$HOME/.cache/bazelisk-bin/bazel" ]; then
+          curl -fsSL "https://github.com/bazelbuild/bazelisk/releases/download/v1.26.0/bazelisk-linux-amd64" \
+            -o "$HOME/.cache/bazelisk-bin/bazel"
+          chmod +x "$HOME/.cache/bazelisk-bin/bazel"
+        fi
+        echo "$HOME/.cache/bazelisk-bin" >> "$GITHUB_PATH"
+
+    - name: Configure isolated Rattle disk cache
+      shell: bash
+      run: |
+        mkdir -p "$HOME/.cache/rattle-bazel-disk-cache" "$HOME/.cache/bazel-repo" "$HOME/.rattle/bin"
+        {
+          printf 'build --disk_cache=%s/.cache/rattle-bazel-disk-cache\n' "$HOME"
+          printf 'build --experimental_disk_cache_gc_max_size=4G\n'
+          printf 'build --repository_cache=%s/.cache/bazel-repo\n' "$HOME"
+        } > user.bazelrc

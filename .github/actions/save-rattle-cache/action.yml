@@ -1,0 +1,51 @@
+name: Save Rattle and Bazel Cache
+description: Persists extracted Rattle compiler binary and Bazel disk cache after a green build
+
+inputs:
+  toolchain-cache-hit:
+    required: true
+    type: string
+  toolchain-cache-key:
+    required: true
+    type: string
+  disk-cache-hit:
+    required: true
+    type: string
+  disk-cache-key:
+    required: true
+    type: string
+
+runs:
+  using: composite
+  steps:
+    - name: Stage extracted Rattle compiler binary
+      if: inputs.toolchain-cache-hit != 'true'
+      shell: bash
+      run: |
+        OUT_BASE="$(bazel info output_base)"
+        SRC="$(find "${OUT_BASE}/external" -maxdepth 2 -name 'rattle_bin' -type f ! -type l 2>/dev/null | head -n 1)"
+        if [ -n "$SRC" ] && [ -f "$SRC" ]; then
+          mkdir -p "$HOME/.rattle/bin"
+          cp -f "$SRC" "$HOME/.rattle/bin/rattle"
+          chmod +x "$HOME/.rattle/bin/rattle"
+        fi
+
+    - name: Save toolchain and download cache
+      if: inputs.toolchain-cache-hit != 'true'
+      continue-on-error: true
+      uses: actions/cache/save@v4
+      with:
+        path: |
+          ~/.cache/bazelisk
+          ~/.cache/bazelisk-bin
+          ~/.cache/bazel-repo
+          ~/.rattle/bin
+        key: ${{ inputs.toolchain-cache-key }}
+
+    - name: Save Bazel disk cache
+      if: inputs.disk-cache-hit != 'true'
+      continue-on-error: true
+      uses: actions/cache/save@v4
+      with:
+        path: ~/.cache/rattle-bazel-disk-cache
+        key: ${{ inputs.disk-cache-key }}

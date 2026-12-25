@@ -1,0 +1,150 @@
+name: Nightly Release
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 0 * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Check for new commits
+    runs-on: ubuntu-24.04
+    outputs:
+      should_run: ${{ steps.check.outputs.should_run }}
+      sha: ${{ steps.check.outputs.sha }}
+      short_sha: ${{ steps.check.outputs.short_sha }}
+      date_tag: ${{ steps.check.outputs.date_tag }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: rattle
+          fetch-depth: 1
+
+      - name: Compare HEAD with nightly tag
+        id: check
+        run: |
+          HEAD_SHA="$(git rev-parse HEAD)"
+          SHORT_SHA="$(git rev-parse --short HEAD)"
+          DATE_TAG="$(date -u +%Y-%m-%d)"
+          echo "sha=${HEAD_SHA}" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "date_tag=${DATE_TAG}" >> "$GITHUB_OUTPUT"
+
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          NIGHTLY_SHA="$(git ls-remote origin refs/tags/nightly | awk '{print $1}')"
+          if [ -n "$NIGHTLY_SHA" ] && [ "$NIGHTLY_SHA" = "$HEAD_SHA" ]; then
+            echo "Nightly tag already points to ${SHORT_SHA}; skipping scheduled build."
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    name: Build nightly binary (linux-x86_64)
+    if: needs.check.outputs.should_run == 'true'
+    runs-on: ubuntu-24.04
+    needs: [ check ]
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.check.outputs.sha }}
+
+      - name: Setup Rattle and caches
+        id: setup
+        uses: ./.github/actions/setup-rattle
+
+      - name: Enforce zero axioms
+        run: |
+          AXIOMS=$(find crates test -name '*.axioms')
+          if [ -n "$AXIOMS" ]; then
+            echo "::error::Found .axioms files: $AXIOMS"
+            exit 1
+          fi
+
+      - name: Run full test suite
+        run: bazel test :all --nocache_test_results
+
+      - name: Build proved release binary
+        run: bazel build :endgate
+
+      - name: Smoke check release binary
+        run: |
+          file target/bazel-bin/crates/endgate_bin/endgate.o3
+          ldd target/bazel-bin/crates/endgate_bin/endgate.o3
+
+      - name: Save Rattle and Bazel caches
+        uses: ./.github/actions/save-rattle-cache
+        with:
+          toolchain-cache-hit: ${{ steps.setup.outputs.toolchain-cache-hit }}
+          toolchain-cache-key: ${{ steps.setup.outputs.toolchain-cache-key }}
+          disk-cache-hit: ${{ steps.setup.outputs.disk-cache-hit }}
+          disk-cache-key: ${{ steps.setup.outputs.disk-cache-key }}
+
+      - name: Package nightly archive
+        run: |
+          mkdir -p stage dist
+          install -m 0755 target/bazel-bin/crates/endgate_bin/endgate.o3 stage/endgate
+          if [ -f LICENSE ]; then cp LICENSE stage/; fi
+          ARCHIVE="endgate-nightly-linux-x86_64.tar.gz"
+          tar -C stage -czf "dist/${ARCHIVE}" .
+          (cd dist && sha256sum "${ARCHIVE}" > SHA256SUMS.txt)
+
+      - name: Upload nightly artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-dist
+          path: dist/*
+          retention-days: 7
+
+  release:
+    name: Publish Nightly Pre-release
+    if: needs.check.outputs.should_run == 'true'
+    runs-on: ubuntu-24.04
+    needs: [ check, build ]
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.check.outputs.sha }}
+
+      - name: Download nightly artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: nightly-dist
+          path: dist
+
+      - name: Update nightly tag
+        run: |
+          git tag -f nightly "${{ needs.check.outputs.sha }}"
+          git push -f origin refs/tags/nightly
+
+      - name: Publish Nightly Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: nightly
+          name: Nightly (${{ needs.check.outputs.date_tag }} · ${{ needs.check.outputs.short_sha }})
+          prerelease: true
+          make_latest: false
+          body: |
+            Automated nightly build from branch `rattle` at commit `${{ needs.check.outputs.sha }}`.
+
+            Built on ${{ needs.check.outputs.date_tag }} (UTC) with `bazel build :endgate` (`-O3`, `x86-64-v3`, `proved=True`, `0 .axioms`).
+          files: dist/*

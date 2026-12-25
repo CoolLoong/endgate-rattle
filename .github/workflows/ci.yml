@@ -17,7 +17,7 @@ on:
       - 'LICENSE'
   push:
     branches:
-      - main
+      - rattle
     paths-ignore: *ignored-paths
 
 permissions:
@@ -37,31 +37,9 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install build dependencies
-        run: |
-          sudo apt-get update -y -qq
-          sudo apt-get install -y -qq --no-install-recommends binutils build-essential python3 zstd
-          curl -fsSL "https://github.com/bazelbuild/bazelisk/releases/download/v1.26.0/bazelisk-linux-amd64" \
-            -o /tmp/bazel
-          sudo install -m 0755 /tmp/bazel /usr/local/bin/bazel
-          rm -f /tmp/bazel
-
-      - name: Cache Rattle toolchain and Bazel repository
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cache/rattle-bazel-disk-cache
-            ~/.cache/bazel-repo
-            ~/.cache/bazelisk
-          key: linux-x86_64-rattle-${{ hashFiles('MODULE.bazel', '.bazelversion', 'bazel/rattle_compiler.bzl', 'bazel/rattle_ds.bzl') }}
-          restore-keys: |
-            linux-x86_64-rattle-
-
-      - name: Configure isolated Rattle disk cache
-        run: |
-          mkdir -p "$HOME/.cache/rattle-bazel-disk-cache" "$HOME/.cache/bazel-repo"
-          printf 'build --disk_cache=%s/.cache/rattle-bazel-disk-cache\nbuild --repository_cache=%s/.cache/bazel-repo\n' \
-            "$HOME" "$HOME" > user.bazelrc
+      - name: Setup Rattle and caches
+        id: setup
+        uses: ./.github/actions/setup-rattle
 
       - name: Enforce zero axioms
         run: |
@@ -82,6 +60,14 @@ jobs:
           file target/bazel-bin/crates/endgate_bin/endgate.o3
           ldd target/bazel-bin/crates/endgate_bin/endgate.o3
 
+      - name: Save Rattle and Bazel caches
+        uses: ./.github/actions/save-rattle-cache
+        with:
+          toolchain-cache-hit: ${{ steps.setup.outputs.toolchain-cache-hit }}
+          toolchain-cache-key: ${{ steps.setup.outputs.toolchain-cache-key }}
+          disk-cache-hit: ${{ steps.setup.outputs.disk-cache-hit }}
+          disk-cache-key: ${{ steps.setup.outputs.disk-cache-key }}
+
       - name: Package binary artifact
         run: |
           mkdir -p stage
@@ -95,26 +81,3 @@ jobs:
           name: endgate-linux-x86_64
           path: endgate-linux-x86_64.tar.gz
           retention-days: 7
-
-  docker:
-    name: Docker Build Check
-    runs-on: ubuntu-24.04
-    needs: [ verify ]
-    timeout-minutes: 60
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Build image
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: Dockerfile
-          platforms: linux/amd64
-          push: false
-          cache-from: type=gha,scope=endgate-rattle
-          cache-to: type=gha,scope=endgate-rattle,mode=max
